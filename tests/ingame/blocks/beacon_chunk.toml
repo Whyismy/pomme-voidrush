@@ -1,0 +1,107 @@
+# Beacons built before the player comes near arrive inside the chunk packet,
+# as a server's do, with their block entity in the chunk's list: a plain one,
+# one with powers and a name set, and one under purple glass. All three keep
+# their beams when the chunk is sent again.
+
+[[step]]
+wait_ms = 15000
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+chat = "/time set 13000"
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/forceload add 300 300 320 310"
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/fill 303 -60 303 305 -60 305 minecraft:iron_block"
+
+[[step]]
+chat = "/setblock 304 -59 304 minecraft:beacon"
+
+[[step]]
+chat = "/fill 309 -60 303 311 -60 305 minecraft:iron_block"
+
+[[step]]
+chat = "/setblock 310 -59 304 minecraft:beacon"
+
+[[step]]
+chat = "/data merge block 310 -59 304 {primary_effect:\"minecraft:speed\",secondary_effect:\"minecraft:regeneration\",CustomName:\"Spawn\"}"
+
+[[step]]
+chat = "/fill 315 -60 303 317 -60 305 minecraft:iron_block"
+
+[[step]]
+chat = "/setblock 316 -59 304 minecraft:beacon"
+
+[[step]]
+chat = "/setblock 316 -58 304 minecraft:purple_stained_glass"
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/forceload remove all"
+
+[[step]]
+chat = "/tp @s 310.5 -56.0 290.0 0 -12"
+
+[[step]]
+expect = { block = "beacon", at = [304, -59, 304], block_entity = "beacon" }
+timeout_ms = 10000
+
+[[step]]
+expect = { block = "beacon", at = [310, -59, 304], block_entity = "beacon" }
+
+[[step]]
+expect = { block = "beacon", at = [316, -59, 304], block_entity = "beacon" }
+
+[[step]]
+wait_ms = 2500
+
+[[step]]
+screenshot = "arrived"
+
+# Out of view distance and back: the chunk is sent again.
+[[step]]
+chat = "/tp @s 0.5 -56 0.5"
+
+[[step]]
+expect = { block = "air", at = [304, -59, 304] }
+timeout_ms = 10000
+
+[[step]]
+chat = "/tp @s 310.5 -56.0 290.0 0 -12"
+
+[[step]]
+expect = { block = "beacon", at = [304, -59, 304], block_entity = "beacon" }
+timeout_ms = 10000
+
+[[step]]
+wait_ms = 2500
+
+[[step]]
+screenshot = "returned"
+
+[[step]]
+chat = "/forceload add 300 300 320 310"
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+chat = "/fill 300 -60 300 320 -50 310 minecraft:air"
+
+[[step]]
+chat = "/forceload remove all"
+
+[[step]]
+chat = "/gamemode creative"
