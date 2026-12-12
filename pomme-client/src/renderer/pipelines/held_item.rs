@@ -6,6 +6,7 @@ use crate::assets::AssetIndex;
 use crate::renderer::camera::CameraUniform;
 use crate::renderer::chunk::atlas::TextureAtlas;
 use crate::renderer::chunk::block_lighter::LightLevels;
+use crate::renderer::entity_model::spear::{self, KineticTimings};
 use crate::renderer::pipelines::hand;
 use crate::renderer::pipelines::item_display::{DisplayResolver, DisplayTransform};
 use crate::renderer::pipelines::item_entity::{self, ItemEntityPipeline, ItemPipelineShared};
@@ -45,13 +46,23 @@ pub struct HeldHand<'a> {
     pub use_anim: Option<UseAnim>,
 }
 
-/// First-person use-animation state (eat/drink), the inputs to vanilla
-/// `ItemInHandRenderer.applyEatTransform`.
-#[derive(Clone, Copy)]
-pub struct UseAnim {
-    /// Vanilla `useItemRemaining - partialTick + 1`.
-    pub curr_usage_time: f32,
-    pub duration: f32,
+/// How a hand's use of its item shows in first person.
+#[derive(Clone, Copy, Debug)]
+pub enum UseAnim {
+    /// Eating or drinking (`ItemInHandRenderer.applyEatTransform`).
+    Eat {
+        /// Vanilla `useItemRemaining - partialTick + 1`.
+        curr_usage_time: f32,
+        duration: f32,
+    },
+    /// A spear's charge (`SpearAnimations.firstPersonUse`).
+    Spear {
+        weapon: KineticTimings,
+        /// Ticks into the charge.
+        time_held: f32,
+        /// Ticks since it last landed.
+        hit_ticks: f32,
+    },
 }
 
 /// A map held in first person: its quads, and where the map's own space
@@ -261,7 +272,19 @@ impl HeldItemPipeline {
             let invert = hand::arm_invert(hand.right_arm);
             let lowered = hand.lowered;
             let mut arm = match hand.use_anim {
-                Some(anim) => eat_item_matrix(anim, invert, lowered),
+                Some(UseAnim::Eat {
+                    curr_usage_time,
+                    duration,
+                }) => eat_item_matrix(curr_usage_time, duration, invert, lowered),
+                // Vanilla leaves the hand's rise out of a charge.
+                Some(UseAnim::Spear {
+                    weapon,
+                    time_held,
+                    hit_ticks,
+                }) => {
+                    item_arm_matrix(invert, 0.0)
+                        * spear::first_person_use_matrix(&weapon, time_held, hit_ticks, invert)
+                }
                 None if item.stabs => {
                     item_arm_matrix(invert, lowered) * stab_matrix(hand.swing_progress, invert)
                 }
@@ -408,12 +431,12 @@ fn first_person_item_matrix(swing_progress: f32, invert: f32, lowered: f32) -> M
 
 // Vanilla ItemInHandRenderer: applyEatTransform then applyItemArmTransform
 // (EAT/DRINK skip the usual pre-transform).
-fn eat_item_matrix(anim: UseAnim, invert: f32, lowered: f32) -> Mat4 {
-    let scaled = anim.curr_usage_time / anim.duration;
+fn eat_item_matrix(curr_usage_time: f32, duration: f32, invert: f32, lowered: f32) -> Mat4 {
+    let scaled = curr_usage_time / duration;
     // The chew bob runs after the first 20% of the eat, oscillating every 4
     // ticks; the jiggle shoves the item into the mouth over the last bite.
     let bob = if scaled < 0.8 {
-        ((anim.curr_usage_time / 4.0 * std::f32::consts::PI).cos() * 0.1).abs()
+        ((curr_usage_time / 4.0 * std::f32::consts::PI).cos() * 0.1).abs()
     } else {
         0.0
     };
@@ -506,13 +529,9 @@ mod tests {
                 "swing {swing}"
             );
         }
-        let anim = UseAnim {
-            curr_usage_time: 12.0,
-            duration: 32.0,
-        };
         assert!(
-            eat_item_matrix(anim, -1.0, 0.0)
-                .abs_diff_eq(mirror(eat_item_matrix(anim, 1.0, 0.0)), 1e-5)
+            eat_item_matrix(12.0, 32.0, -1.0, 0.0)
+                .abs_diff_eq(mirror(eat_item_matrix(12.0, 32.0, 1.0, 0.0)), 1e-5)
         );
         let display = default_first_person(false, true);
         assert!(

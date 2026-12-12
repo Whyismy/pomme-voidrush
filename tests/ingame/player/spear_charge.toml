@@ -1,0 +1,133 @@
+# A spear in first person: left click never mines with it, and right click
+# charges (KINETIC_WEAPON), sounding as it starts and when it lands.
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+chat = "/time set noon"
+
+[[step]]
+chat = "/gamemode survival"
+
+[[step]]
+chat = "/effect give @s minecraft:resistance infinite 4 true"
+
+[[step]]
+chat = "/clear @s"
+
+[[step]]
+chat = "/give @s minecraft:iron_spear"
+
+[[step]]
+chat = "/tp @s 460.5 -60 460.5 0 75"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/setblock 460 -61 461 minecraft:dirt"
+
+[[step]]
+expect = { block = "dirt", at = [460, -61, 461] }
+
+# Holding attack never mines with it: dirt would go in 750 ms.
+[[step]]
+mouse_down = "left"
+
+[[step]]
+wait_ms = 2500
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { block = "dirt", at = [460, -61, 461] }
+
+[[step]]
+chat = "/tp @s 460.5 -60 460.5 0 10"
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+screenshot = "held"
+
+# The charge: raised and levelled over its 12 ticks, swaying later on.
+[[step]]
+mouse_down = "right"
+
+[[step]]
+expect = { sound = "item.spear.use" }
+timeout_ms = 2000
+
+[[step]]
+wait_ms = 150
+
+[[step]]
+screenshot = "raising"
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+screenshot = "charged"
+
+[[step]]
+wait_ms = 4500
+
+[[step]]
+screenshot = "swaying"
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+screenshot = "lowered"
+
+[[step]]
+mouse_up = "right"
+
+[[step]]
+wait_ms = 500
+
+# A charge at a sprint lands on the cow, jolting the spear.
+[[step]]
+chat = "/kill @e[type=cow]"
+
+[[step]]
+chat = "/summon minecraft:cow 460.5 -60 474.5 {NoAI:1b,Silent:1b,PersistenceRequired:1b,Health:10f,Rotation:[90f,0f]}"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+mouse_down = "right"
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+press = { action = "key.sprint", hold = true }
+
+[[step]]
+press = { action = "key.forward", hold = true }
+
+[[step]]
+expect = { sound = "item.spear.hit" }
+timeout_ms = 6000
+
+[[step]]
+screenshot = "landed"
+
+[[step]]
+press = { action = "key.forward", hold = false }
+
+[[step]]
+press = { action = "key.sprint", hold = false }
+
+[[step]]
+mouse_up = "right"

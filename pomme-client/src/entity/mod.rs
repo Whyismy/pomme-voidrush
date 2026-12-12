@@ -849,6 +849,17 @@ fn is_ageable_mob(kind: EntityKind) -> bool {
         || is_llama(kind)
 }
 
+/// Vanilla `LivingEntity.onKineticHit`: starts the jolt of a spear whose
+/// charge just landed, unless the last one was within ten ticks. Whether it
+/// did, and so whether the hit sounds.
+pub fn start_kinetic_hit(since: &mut Option<u32>) -> bool {
+    if since.is_some_and(|ticks| ticks <= 10) {
+        return false;
+    }
+    *since = Some(0);
+    true
+}
+
 /// Vanilla `Animal` and its descendants, which sit a little further
 /// forward in a boat: the ageable mobs but for the villagers and the
 /// water creatures.
@@ -1033,6 +1044,9 @@ pub struct LivingEntity {
     /// Ticks the item in use has been (vanilla `getTicksUsingItem`, counted
     /// on the client from the flag): a spear's charge animation reads it.
     pub use_ticks: u32,
+    /// Ticks since its spear's charge last landed (vanilla
+    /// `lastKineticHitFeedbackTime`).
+    pub kinetic_hit_ticks: Option<u32>,
     /// Dye id, wolf/cat collars (vanilla default red).
     pub collar_color: u8,
     pub is_interested: bool,
@@ -1456,6 +1470,7 @@ impl LivingEntity {
             vehicle: None,
             using_hand: None,
             use_ticks: 0,
+            kinetic_hit_ticks: None,
             collar_color: 14,
             is_interested: false,
             anger_end_time: -1,
@@ -3045,6 +3060,9 @@ impl EntityStore {
             }
             if entity.using_hand.is_some() {
                 entity.use_ticks = entity.use_ticks.saturating_add(1);
+            }
+            if let Some(ticks) = &mut entity.kinetic_hit_ticks {
+                *ticks = ticks.saturating_add(1);
             }
             // `Villager.tick` and `Panda.tick` count it down, not the
             // wandering trader.

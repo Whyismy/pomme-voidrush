@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use azalea_block::BlockState;
 use azalea_inventory::ItemStackData;
 use azalea_inventory::components::{
-    BlocksAttacks, ChargedProjectiles, Consumable, Equippable, Food, ItemUseAnimation,
-    KineticWeapon, MinimumAttackCharge, UseEffects,
+    AttackRange, BlocksAttacks, ChargedProjectiles, Consumable, Equippable, Food, ItemUseAnimation,
+    KineticWeapon, MinimumAttackCharge, PiercingWeapon, UseEffects,
 };
 use azalea_inventory::default_components::{DefaultableComponent, get_default_component};
 use azalea_protocol::packets::game::ServerboundGamePacket;
@@ -30,6 +30,7 @@ use crate::physics::aabb::{self, Aabb, Axis, Face};
 use crate::physics::block_shape::{self, LocalBox};
 use crate::player::inventory::item_resource_name;
 use crate::position::BlockPos;
+use crate::renderer::entity_model::spear::KineticTimings;
 use crate::renderer::pipelines::held_item::{HandRenderSelection, UseAnim};
 use crate::tool::{LegacyMiningEnchantments, stack_tool, sword_instantly_mines_legacy};
 use crate::world::block::BlockStateTable;
@@ -140,10 +141,18 @@ struct ActiveUse {
     /// A use that's held and let go (a bow drawn, a shield raised), with no
     /// consume sounds or crumbs.
     held: bool,
+    /// A spear's charge: its `kinetic_weapon`'s timings.
+    kinetic: Option<KineticTimings>,
 }
 
 pub struct InteractionState {
     pub target: Option<HitResult>,
+    /// Whether the target is within the active item's `attack_range`
+    /// (`AttackRange.isInRange`); true for an item that has none.
+    pub target_in_attack_range: bool,
+    /// Ticks since a spear's charge last landed (vanilla
+    /// `LivingEntity.lastKineticHitFeedbackTime`).
+    kinetic_hit_ticks: Option<u32>,
     /// Whether the main hand's item, then the off hand's, is on cooldown
     /// (`ItemCooldowns.isOnCooldown`), as of this tick.
     pub on_cooldown: [bool; 2],
@@ -196,6 +205,8 @@ impl InteractionState {
     pub fn new() -> Self {
         Self {
             target: None,
+            target_in_attack_range: true,
+            kinetic_hit_ticks: None,
             on_cooldown: [false; 2],
             hands_busy: false,
             seq: 0,
@@ -437,6 +448,9 @@ impl InteractionState {
     /// Ports vanilla `LocalPlayer.pick`: block raycast first, entity ray
     /// truncated at the block hit, the entity wins only if strictly closer.
     /// An entity hit beyond entity reach is a miss, not a block fallback.
+    /// The active item's own `attack_range` (a spear's) is tried first, as
+    /// `LocalPlayer.raycastHitResult` does; `movement` is the player's
+    /// velocity, which carries that reach further ahead.
     #[allow(clippy::too_many_arguments)]
     pub fn update_target(
         &mut self,
@@ -449,41 +463,46 @@ impl InteractionState {
         attributes: &AttributeMap,
         creative: bool,
         held_item: Option<&str>,
+        attack_range: Option<&AttackRange>,
+        movement: DVec3,
     ) {
-        // Vanilla `LocalPlayer.pick`: raycast blocks out to the larger normal
-        // interaction range, then filter the winning hit by its own range.
-        let (block_reach, entity_reach) =
-            interaction_ranges(attributes, creative, block_registry.protocol());
-        let max_dist = block_reach.max(entity_reach);
-
-        let from: DVec3 = eye_pos.into();
-        let dir = look_dir.as_vec();
-        let block_hit = raycast(
-            from,
-            dir,
-            max_dist as f32,
-            chunks,
-            block_registry.block_state_table(),
-            held_item,
-        );
-
-        let block_dist_sq = block_hit
-            .map(|h| h.hit_point.distance_squared(from))
-            .unwrap_or(max_dist * max_dist);
-        let to = from + dir.as_dvec3() * block_dist_sq.sqrt();
-
-        if let Some(hit) = nearest_entity_hit(from, to, entities, pickables) {
-            let dist_sq = hit.location.distance_squared(from);
-            if dist_sq < block_dist_sq {
-                self.target =
-                    (dist_sq < entity_reach * entity_reach).then_some(HitResult::Entity(hit));
-                return;
-            }
-        }
-
-        self.target = block_hit
-            .filter(|hit| hit.hit_point.distance_squared(from) < block_reach * block_reach)
-            .map(HitResult::Block);
+        self.target = attack_range
+            .and_then(|range| {
+                pick_in_attack_range(
+                    range,
+                    block_registry,
+                    eye_pos,
+                    look_dir,
+                    chunks,
+                    entities,
+                    pickables,
+                    attributes,
+                    creative,
+                    held_item,
+                    movement,
+                )
+            })
+            .or_else(|| {
+                pick_in_reach(
+                    block_registry,
+                    eye_pos,
+                    look_dir,
+                    chunks,
+                    entities,
+                    pickables,
+                    attributes,
+                    creative,
+                    held_item,
+                )
+            });
+        self.target_in_attack_range = attack_range.is_none_or(|range| {
+            let at = match self.target {
+                Some(HitResult::Entity(hit)) => hit.location,
+                Some(HitResult::Block(hit)) => hit.hit_point,
+                None => return false,
+            };
+            in_attack_range(range, creative, DVec3::from(eye_pos).distance(at))
+        });
     }
 
     /// Vanilla `MultiPlayerGameMode.tick` + `Minecraft.handleKeybinds`; runs
@@ -637,6 +656,9 @@ impl InteractionState {
             self.miss_time -= 1;
         }
         self.tick_attack_cooldown(held_stack);
+        if let Some(ticks) = &mut self.kinetic_hit_ticks {
+            *ticks = ticks.saturating_add(1);
+        }
         self.swing_duration = swing_animation(held_stack).1;
         self.update_swing();
     }
@@ -744,9 +766,7 @@ impl InteractionState {
         // Vanilla `Minecraft.startAttack`'s PIERCING_WEAPON branch: a spear
         // jabs along its own reach whatever the crosshair is on, and the
         // server finds what it pierces (and gives Lunge's push).
-        if let Some(weapon) =
-            held_stack.and_then(stack_component::<azalea_inventory::components::PiercingWeapon>)
-        {
+        if let Some(weapon) = held_stack.and_then(stack_component::<PiercingWeapon>) {
             sender.send_raw(wire::encode_stab());
             // `Player.stabAttack` resets only the attack strength: the
             // spear stays up through its jab (`resetOnlyAttackStrengthTicker`).
@@ -770,6 +790,11 @@ impl InteractionState {
                 // Vanilla `Minecraft.startAttack` MISS branch.
                 self.miss_time = MISS_COOLDOWN;
                 self.reset_attack_strength();
+                self.swing(sender);
+                return;
+            }
+            // Out of the item's `attack_range`: the arm swings at nothing.
+            Some(HitResult::Entity(_)) if !self.target_in_attack_range => {
                 self.swing(sender);
                 return;
             }
@@ -830,6 +855,14 @@ impl InteractionState {
         dirty_chunks: &mut Vec<BlockPos>,
     ) {
         if self.miss_time > 0 {
+            return;
+        }
+
+        // A piercing weapon (a spear) never mines.
+        if held_stack
+            .and_then(stack_component::<PiercingWeapon>)
+            .is_some()
+        {
             return;
         }
 
@@ -1063,6 +1096,7 @@ impl InteractionState {
                     duration: 200,
                     remaining: 200,
                     held: false,
+                    kinetic: None,
                 });
             }
             return UseResult::Success { swing: true };
@@ -1072,6 +1106,19 @@ impl InteractionState {
         // spear, spyglass or goat horn: the use is held, and letting go
         // (RELEASE_USE_ITEM) is what shoots, throws or lowers it.
         if let Some((anim, duration)) = held_use(stack) {
+            let kinetic = kinetic_weapon(stack);
+            // `KineticWeapon.makeSound`: the server leaves the player's own
+            // to the client.
+            if let Some(sound) = kinetic.as_ref().and_then(|weapon| weapon.sound.as_ref()) {
+                audio.play_world_sound(
+                    &SoundRef::resolve(sound),
+                    CATEGORY_PLAYERS,
+                    Position::new(player_pos.x, player_pos.y, player_pos.z),
+                    1.0,
+                    1.0,
+                    fastrand::u64(..),
+                );
+            }
             self.using_item = Some(ActiveUse {
                 hand,
                 kind: stack.kind,
@@ -1084,6 +1131,7 @@ impl InteractionState {
                 duration,
                 remaining: duration,
                 held: true,
+                kinetic: kinetic.as_ref().map(KineticTimings::from),
             });
             return item_use_result(stack, worn);
         }
@@ -1113,6 +1161,7 @@ impl InteractionState {
             duration,
             remaining: duration,
             held: false,
+            kinetic: None,
         };
         if duration > 0 {
             self.using_item = Some(active);
@@ -1336,21 +1385,44 @@ impl InteractionState {
         hand_render_selection(main, off, using)
     }
 
-    /// First-person use-animation state for the held-item renderer, vanilla
-    /// `ItemInHandRenderer.applyEatTransform` inputs. `None` unless `hand`
-    /// is in an eat/drink use with ticks remaining.
+    /// First-person use-animation state for the held-item renderer: the
+    /// inputs of vanilla `ItemInHandRenderer.applyEatTransform` and
+    /// `SpearAnimations.firstPersonUse`. `None` unless `hand` is eating,
+    /// drinking or charging a spear with ticks remaining.
+    // TODO: the other uses' poses (bow, crossbow, trident, shield, brush).
     pub fn use_animation(&self, hand: InteractionHand, partial_tick: f32) -> Option<UseAnim> {
         let active = self.using_item.as_ref()?;
-        if active.hand != hand
-            || active.remaining <= 0
-            || !matches!(active.anim, ItemUseAnimation::Eat | ItemUseAnimation::Drink)
-        {
+        if active.hand != hand || active.remaining <= 0 {
             return None;
         }
-        Some(UseAnim {
-            curr_usage_time: active.remaining as f32 - partial_tick + 1.0,
-            duration: active.duration as f32,
-        })
+        let curr_usage_time = active.remaining as f32 - partial_tick + 1.0;
+        let duration = active.duration as f32;
+        if let Some(weapon) = active.kinetic {
+            return Some(UseAnim::Spear {
+                weapon,
+                time_held: duration - curr_usage_time,
+                hit_ticks: self.ticks_since_kinetic_hit(partial_tick),
+            });
+        }
+        matches!(active.anim, ItemUseAnimation::Eat | ItemUseAnimation::Drink).then_some(
+            UseAnim::Eat {
+                curr_usage_time,
+                duration,
+            },
+        )
+    }
+
+    /// Vanilla `LivingEntity.getTicksSinceLastKineticHitFeedback`: 0 before
+    /// the first hit.
+    pub fn ticks_since_kinetic_hit(&self, partial_tick: f32) -> f32 {
+        self.kinetic_hit_ticks
+            .map_or(0.0, |ticks| ticks as f32 + partial_tick)
+    }
+
+    /// Entity event 2 on the local player (`LivingEntity.onKineticHit`): the
+    /// charge landed. Whether the hit is to be heard.
+    pub fn on_kinetic_hit(&mut self) -> bool {
+        crate::entity::start_kinetic_hit(&mut self.kinetic_hit_ticks)
     }
 
     /// Predicts placement locally for unambiguous single-state blocks,
@@ -1989,6 +2061,11 @@ pub(crate) fn swing_animation(stack: Option<&ItemStackData>) -> (bool, i32) {
         })
 }
 
+/// The stack's `attack_range` (a spear's reach), if it has its own.
+pub(crate) fn attack_range(stack: &ItemStackData) -> Option<AttackRange> {
+    stack_component::<AttackRange>(stack)
+}
+
 /// The stack's `kinetic_weapon` (a spear's charge), if it has one.
 pub(crate) fn kinetic_weapon(stack: &ItemStackData) -> Option<KineticWeapon> {
     stack_component::<KineticWeapon>(stack)
@@ -2170,10 +2247,6 @@ pub fn raycast_shapes(
     None
 }
 
-/// Ports vanilla `ProjectileUtil.getEntityHitResult`: clips the ray against
-/// each pickable entity's bounding box (living ones and `Interaction`
-/// boxes; display entities aren't pickable) and keeps the nearest hit. A
-/// box containing the ray origin counts as distance zero.
 /// A non-living entity the crosshair can pick (vanilla `isPickable`): an
 /// interaction, an end crystal.
 pub struct Pickable {
@@ -2184,11 +2257,169 @@ pub struct Pickable {
     pub swing_on_use: bool,
 }
 
-fn nearest_entity_hit(
-    from: DVec3,
-    to: DVec3,
+/// Vanilla `LocalPlayer.pick`: what is under the crosshair within the
+/// player's ordinary block and entity reach.
+#[allow(clippy::too_many_arguments)]
+fn pick_in_reach(
+    block_registry: &BlockRegistry,
+    eye_pos: Position,
+    look_dir: LookDirection,
+    chunks: &ChunkStore,
     entities: &EntityStore,
     pickables: &[Pickable],
+    attributes: &AttributeMap,
+    creative: bool,
+    held_item: Option<&str>,
+) -> Option<HitResult> {
+    // Raycast blocks out to the larger normal interaction range, then filter
+    // the winning hit by its own range.
+    let (block_reach, entity_reach) =
+        interaction_ranges(attributes, creative, block_registry.protocol());
+    let max_dist = block_reach.max(entity_reach);
+
+    let from: DVec3 = eye_pos.into();
+    let dir = look_dir.as_vec();
+    let block_hit = raycast(
+        from,
+        dir,
+        max_dist as f32,
+        chunks,
+        block_registry.block_state_table(),
+        held_item,
+    );
+
+    let block_dist_sq = block_hit
+        .map(|h| h.hit_point.distance_squared(from))
+        .unwrap_or(max_dist * max_dist);
+    let to = from + dir.as_dvec3() * block_dist_sq.sqrt();
+
+    if let Some(hit) = nearest_entity_hit(from, entities, pickables, |aabb| {
+        clip_entity_box(aabb, from, to)
+    }) {
+        let dist_sq = hit.location.distance_squared(from);
+        if dist_sq < block_dist_sq {
+            return (dist_sq < entity_reach * entity_reach).then_some(HitResult::Entity(hit));
+        }
+    }
+
+    block_hit
+        .filter(|hit| hit.hit_point.distance_squared(from) < block_reach * block_reach)
+        .map(HitResult::Block)
+}
+
+/// `AttackRange.effectiveMinRange` and `effectiveMaxRange` for a player.
+fn attack_reach(range: &AttackRange, creative: bool) -> (f64, f64) {
+    let (min, max) = if creative {
+        (range.min_creative_reach, range.max_creative_reach)
+    } else {
+        (range.min_reach, range.max_reach)
+    };
+    (f64::from(min), f64::from(max))
+}
+
+/// Vanilla `AttackRange.isInRange` of a point `distance` from the eye.
+fn in_attack_range(range: &AttackRange, creative: bool, distance: f64) -> bool {
+    let (min, max) = attack_reach(range, creative);
+    let margin = f64::from(range.hitbox_margin);
+    (min - margin..=max + margin).contains(&distance)
+}
+
+/// Vanilla `AttackRange.getClosesetHit` (`ProjectileUtil.getHitEntitiesAlong`
+/// against outlines): the nearest entity between the item's least and
+/// greatest reach, the latter pushed on by how fast the player moves toward
+/// it, or the block in its way. `None` is a miss, for the ordinary pick to
+/// take over.
+#[allow(clippy::too_many_arguments)]
+fn pick_in_attack_range(
+    range: &AttackRange,
+    block_registry: &BlockRegistry,
+    eye_pos: Position,
+    look_dir: LookDirection,
+    chunks: &ChunkStore,
+    entities: &EntityStore,
+    pickables: &[Pickable],
+    attributes: &AttributeMap,
+    creative: bool,
+    held_item: Option<&str>,
+    movement: DVec3,
+) -> Option<HitResult> {
+    let (min, max) = attack_reach(range, creative);
+    let eye: DVec3 = eye_pos.into();
+    let dir = look_dir.as_vec();
+    let look = dir.as_dvec3();
+    let reach = max + movement.dot(look).max(0.0);
+    let table = block_registry.block_state_table();
+    let clip = |from: DVec3, to: DVec3| {
+        let ray = to - from;
+        raycast(
+            from,
+            ray.normalize_or_zero().as_vec3(),
+            ray.length() as f32,
+            chunks,
+            table,
+            held_item,
+        )
+    };
+    let block_hit = raycast(eye, dir, reach as f32, chunks, table, held_item);
+    let block = block_hit
+        .filter(|hit| {
+            let (block_reach, _) =
+                interaction_ranges(attributes, creative, block_registry.protocol());
+            hit.hit_point.distance_squared(eye) < block_reach * block_reach
+        })
+        .map(HitResult::Block);
+    if block_hit.is_some_and(|hit| hit.hit_point.distance_squared(eye) < min * min) {
+        return block;
+    }
+    let from = eye + look * min;
+    let to = block_hit.map_or(eye + look * reach, |hit| hit.hit_point);
+    let margin = f64::from(range.hitbox_margin);
+    let entity = nearest_entity_hit(eye, entities, pickables, |aabb| {
+        clip_entity_box_within(aabb, from, to, margin, |from, to| {
+            clip(from, to).map_or(to, |hit| hit.hit_point)
+        })
+    });
+    entity.map(HitResult::Entity).or(block)
+}
+
+/// Where the ray `from`..`to` meets an entity's box; `from` itself when it
+/// starts inside.
+fn clip_entity_box(aabb: &Aabb, from: DVec3, to: DVec3) -> Option<DVec3> {
+    if aabb.contains(from) {
+        Some(from)
+    } else {
+        aabb.clip(from, to)
+    }
+}
+
+/// Vanilla `ProjectileUtil.getManyEntityHitResult` for one entity: as
+/// [`clip_entity_box`], but a ray passing within `margin` of the box hits it
+/// too, provided no block stands between (`clear_to`: how far a line gets).
+fn clip_entity_box_within(
+    aabb: &Aabb,
+    from: DVec3,
+    to: DVec3,
+    margin: f64,
+    clear_to: impl Fn(DVec3, DVec3) -> DVec3,
+) -> Option<DVec3> {
+    if let Some(at) = clip_entity_box(aabb, from, to) {
+        return Some(at);
+    }
+    if margin <= 0.0 {
+        return None;
+    }
+    let near = aabb.deflate(-margin).clip(from, to)?;
+    let center = (aabb.min + aabb.max) / 2.0;
+    aabb.clip(near, clear_to(near, center))
+}
+
+/// The entity whose box `clip` hits nearest to `eye`: the living ones and
+/// `pickables` (display entities aren't pickable).
+fn nearest_entity_hit(
+    eye: DVec3,
+    entities: &EntityStore,
+    pickables: &[Pickable],
+    clip: impl Fn(&Aabb) -> Option<DVec3>,
 ) -> Option<EntityHitResult> {
     // `ArmorStand.isPickable`: never a marker.
     let living = entities
@@ -2206,14 +2437,10 @@ fn nearest_entity_hit(
     let mut nearest_dist_sq = f64::MAX;
     let mut nearest = None;
     for (entity_id, aabb, entity_pos, swing_on_use) in living.chain(others) {
-        let (location, dist_sq) = if aabb.contains(from) {
-            (from, 0.0)
-        } else if let Some(clip) = aabb.clip(from, to) {
-            (clip, clip.distance_squared(from))
-        } else {
+        let Some(location) = clip(&aabb) else {
             continue;
         };
-
+        let dist_sq = location.distance_squared(eye);
         if dist_sq < nearest_dist_sq {
             nearest_dist_sq = dist_sq;
             nearest = Some(EntityHitResult {
@@ -2413,6 +2640,52 @@ mod tests {
         }
     }
 
+    /// `AttackRange` of a spear: 2 to 4.5 blocks, an eighth of a block
+    /// either way, and a ray passing that near an entity's box hits it
+    /// unless a block is between.
+    #[test]
+    fn a_spear_reaches_by_its_own_range() {
+        let range = attack_range(&ItemStackData::new(ItemKind::IronSpear, 1)).unwrap();
+        assert_eq!(attack_reach(&range, false), (2.0, 4.5));
+        assert_eq!(attack_reach(&range, true), (2.0, 6.5));
+        for (distance, survival, creative) in [
+            (1.8, false, false),
+            (1.9, true, true),
+            (4.6, true, true),
+            (4.7, false, true),
+            (6.7, false, false),
+        ] {
+            assert_eq!(in_attack_range(&range, false, distance), survival);
+            assert_eq!(in_attack_range(&range, true, distance), creative);
+        }
+        assert!(attack_range(&ItemStackData::new(ItemKind::IronSword, 1)).is_none());
+
+        let aabb = Aabb::new(DVec3::new(0.0, 0.0, 3.0), DVec3::new(1.0, 1.0, 4.0));
+        let (from, to) = (DVec3::new(1.1, 0.5, 2.0), DVec3::new(1.1, 0.5, 4.5));
+        let open = |_, to| to;
+        assert!(clip_entity_box(&aabb, from, to).is_none());
+        let hit = clip_entity_box_within(&aabb, from, to, 0.125, open).unwrap();
+        assert!((hit.z - 3.0).abs() < 0.2, "{hit}");
+        assert!(clip_entity_box_within(&aabb, from, to, 0.05, open).is_none());
+        assert!(clip_entity_box_within(&aabb, from, to, 0.125, |from, _| from).is_none());
+    }
+
+    /// `LivingEntity.onKineticHit`: a hit within ten ticks of the last is
+    /// neither felt nor heard.
+    #[test]
+    fn a_landed_charge_is_felt_every_half_second() {
+        let mut state = InteractionState::new();
+        assert_eq!(state.ticks_since_kinetic_hit(0.5), 0.0);
+        assert!(state.on_kinetic_hit());
+        assert_eq!(state.ticks_since_kinetic_hit(0.5), 0.5);
+        for _ in 0..10 {
+            state.tick_player_state(true, None);
+        }
+        assert!(!state.on_kinetic_hit());
+        state.tick_player_state(true, None);
+        assert!(state.on_kinetic_hit());
+    }
+
     fn eating_apple(hand: InteractionHand) -> ActiveUse {
         ActiveUse {
             hand,
@@ -2426,6 +2699,7 @@ mod tests {
             duration: 32,
             remaining: 12,
             held: false,
+            kinetic: None,
         }
     }
 

@@ -56,6 +56,9 @@ pub const CATEGORY_BLOCKS: u8 = SoundCategory::Blocks as u8;
 /// pickup).
 pub const CATEGORY_PLAYERS: u8 = SoundCategory::Players as u8;
 
+/// `SoundSource::HOSTILE` index, for client-side monster sounds.
+pub const CATEGORY_HOSTILE: u8 = SoundCategory::Hostile as u8;
+
 /// `SoundSource::NEUTRAL` index, for client-side mob sounds.
 pub const CATEGORY_NEUTRAL: u8 = SoundCategory::Neutral as u8;
 
@@ -205,6 +208,9 @@ pub struct AudioEngine {
     volumes: [f32; SoundCategory::COUNT],
     subtitles_enabled: bool,
     subtitle_events: std::sync::Mutex<Vec<QueuedSubtitle>>,
+    /// World sounds played since the harness last took them.
+    #[cfg(feature = "test-harness")]
+    played: std::sync::Mutex<Vec<SoundRef>>,
     next_id: AtomicU64,
     /// Entity ids to the number of dispatched sounds the worker has not yet
     /// reported ended. Only these entities get position updates. The worker
@@ -306,6 +312,8 @@ impl AudioEngine {
             volumes,
             subtitles_enabled: false,
             subtitle_events: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "test-harness")]
+            played: std::sync::Mutex::default(),
             next_id: AtomicU64::new(1),
             entity_sound_targets: HashMap::new(),
             music_id: None,
@@ -480,6 +488,15 @@ impl AudioEngine {
         Some(id)
     }
 
+    /// The world sounds played since the last call, for the harness.
+    #[cfg(feature = "test-harness")]
+    pub fn take_played(&self) -> Vec<SoundRef> {
+        self.played
+            .lock()
+            .map(|mut played| std::mem::take(&mut *played))
+            .unwrap_or_default()
+    }
+
     /// The instance id if the sound resolved and was handed to the worker.
     #[allow(clippy::too_many_arguments)]
     fn play_positioned_sound(
@@ -492,6 +509,10 @@ impl AudioEngine {
         seed: u64,
         entity_id: Option<i32>,
     ) -> Option<u64> {
+        #[cfg(feature = "test-harness")]
+        if let Ok(mut played) = self.played.lock() {
+            played.push(sound_ref.clone());
+        }
         let sound = self.resolve_sound(sound_ref, Some(seed))?;
         let instance_volume = volume * sound.entry_volume;
 

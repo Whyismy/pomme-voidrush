@@ -4580,7 +4580,13 @@ impl EntityRenderer {
                 &mut anim,
                 &info.spear,
                 &entity_model::spear::ArmInput {
-                    head_x_rot_deg: info.head_x_rot_deg,
+                    // A glider's head is held up an eighth of a turn.
+                    head_x_rot_deg: if info.fall_flying.is_some() {
+                        -45.0
+                    } else {
+                        info.head_x_rot_deg
+                    },
+                    is_gliding: info.fall_flying.is_some(),
                     local_head_y_rot_deg: crate::entity::wrap_degrees(
                         info.head_y_rot_deg - info.body_y_rot_deg,
                     ),

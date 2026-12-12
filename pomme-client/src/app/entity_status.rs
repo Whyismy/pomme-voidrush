@@ -177,6 +177,68 @@ fn break_sound(kind: ItemKind) -> &'static str {
     }
 }
 
+/// `LivingEntity.onKineticHit`: the jolt of `id`'s spear, and the hit sound
+/// of the one it charges with.
+fn kinetic_hit(audio: &AudioEngine, game: &mut GameState, id: i32, at: DVec3, selected_slot: u8) {
+    let slot = |off: bool| {
+        if off {
+            EquipmentSlot::Offhand
+        } else {
+            EquipmentSlot::Mainhand
+        }
+    };
+    let (stack, category) = if id == game.player.entity_id {
+        if !game.interaction.on_kinetic_hit() {
+            return;
+        }
+        let Some(hand) = game.interaction.using_hand() else {
+            return;
+        };
+        let stacks = game.player.inventory.hand_stacks(selected_slot);
+        (
+            stacks[hand as usize].cloned(),
+            crate::audio::CATEGORY_PLAYERS,
+        )
+    } else {
+        let Some(entity) = game.entity_store.living.get_mut(&id) else {
+            return;
+        };
+        if !crate::entity::start_kinetic_hit(&mut entity.kinetic_hit_ticks) {
+            return;
+        }
+        let Some(hand) = entity.using_hand else {
+            return;
+        };
+        // Every mob that charges with a spear is a `Monster`.
+        let category = if entity.entity_type == EntityKind::Player {
+            crate::audio::CATEGORY_PLAYERS
+        } else {
+            crate::audio::CATEGORY_HOSTILE
+        };
+        (
+            entity
+                .equipment(slot(hand != 0))
+                .and_then(|stack| stack.as_present())
+                .cloned(),
+            category,
+        )
+    };
+    let sound = stack
+        .as_ref()
+        .and_then(crate::player::interaction::kinetic_weapon)
+        .and_then(|weapon| weapon.hit_sound);
+    if let Some(sound) = sound {
+        audio.play_world_sound(
+            &crate::audio::SoundRef::resolve(&sound),
+            category,
+            Position::new(at.x, at.y, at.z),
+            1.0,
+            1.0,
+            fastrand::u64(..),
+        );
+    }
+}
+
 /// Answers `status` for entity `id`. `selected_slot` is the local player's
 /// hotbar slot, for what it holds.
 pub(super) fn apply(
@@ -195,6 +257,7 @@ pub(super) fn apply(
     let villager = body.kind == EntityKind::Villager;
     match status {
         EntityStatus::DeathPoof => poof(game, camera, body),
+        EntityStatus::KineticHit => kinetic_hit(audio, game, id, body.pos, selected_slot),
         EntityStatus::SpawnPoof if !local => poof(game, camera, body),
         EntityStatus::LoveHearts | EntityStatus::TameHearts if animal => {
             around(game, camera, body, ServerParticleKind::Heart, 7, 0.5);

@@ -3705,13 +3705,13 @@ pub fn update_game(
         };
         // Vanilla `renderMaxAttackIndicator`: the picked entity is living (not
         // an interaction or end crystal) and alive, at full charge, and the weapon is
-        // slow enough to matter (delay > 5). TODO: vanilla also skips it when
-        // the active item's ATTACK_RANGE component says the hit is out of range
-        // (spears).
+        // slow enough to matter (delay > 5), and a spear's target is neither
+        // too near nor too far for it.
         let delay = crate::player::interaction::attack_strength_delay(&game.player.attributes);
         let scale = game.interaction.attack_strength_scale(delay);
         let show_full = scale >= 1.0
             && delay > 5.0
+            && game.interaction.target_in_attack_range
             && matches!(game.interaction.target, Some(HitResult::Entity(hit))
                 if game
                     .entity_store
@@ -5724,6 +5724,8 @@ pub fn update_game(
                         .map(|slot| e.equipment(slot).and_then(|stack| stack.as_present())),
                         e.using_hand,
                         e.use_ticks as f32 + partial_tick,
+                        e.kinetic_hit_ticks
+                            .map_or(0.0, |ticks| ticks as f32 + partial_tick),
                         e.swing_time > 0,
                     ),
                     crossbow: crossbow_pose(
@@ -6175,6 +6177,7 @@ pub fn update_game(
                     .using_hand()
                     .map(|hand| u8::from(hand != crate::player::interaction::HANDS[0])),
                 game.interaction.ticks_using(partial_tick),
+                game.interaction.ticks_since_kinetic_hit(partial_tick),
                 swing_progress[0].max(swing_progress[1]) > 0.0,
             ),
             crossbow: crossbow_pose(
@@ -9839,6 +9842,7 @@ fn spear_item_matrix(
             &spear::KineticTimings::from(&weapon),
             ticks,
             info.attack_time,
+            info.spear.hit_ticks,
             right,
         );
     }
@@ -9998,13 +10002,15 @@ fn holds_items(kind: EntityKind) -> bool {
 // y; particle quads are square and face the camera fully.
 /// How a humanoid of `kind` holds a spear (`hands`: main, then off): the
 /// arms its renderer's `getArmPose` puts in `ArmPose.SPEAR`, and the charge
-/// the hand in `using` (0 main, 1 off) is `use_ticks` into.
+/// the hand in `using` (0 main, 1 off) is `use_ticks` into, the last having
+/// landed `hit_ticks` ago.
 fn spear_pose(
     kind: EntityKind,
     aggressive: bool,
     hands: [Option<&azalea_inventory::ItemStackData>; 2],
     using: Option<u8>,
     use_ticks: f32,
+    hit_ticks: f32,
     swinging: bool,
 ) -> crate::renderer::entity_model::spear::SpearPose {
     use crate::renderer::entity_model::spear;
@@ -10025,6 +10031,7 @@ fn spear_pose(
         arms,
         hanging,
         using,
+        hit_ticks,
     }
 }
 

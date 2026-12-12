@@ -73,6 +73,13 @@ impl Harness {
             let _ = reply.send(result.map(|()| json!(path)));
             false
         });
+        // What the client plays itself, beside the server's sounds.
+        let played = core.audio.take_played();
+        if let AppPhase::InGame { game, .. } = phase {
+            for sound in &played {
+                game.record_sound(sound);
+            }
+        }
         if self.exit_code.is_none()
             && let Some(script) = &mut self.script
         {

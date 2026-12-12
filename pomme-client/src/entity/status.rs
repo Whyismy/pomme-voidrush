@@ -8,6 +8,8 @@ use azalea_inventory::components::EquipmentSlot;
 /// A status event, by what it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityStatus {
+    /// 2, `LivingEntity.onKineticHit`: its spear's charge landed.
+    KineticHit,
     /// 60, `LivingEntity.makePoofParticles`: a dead mob's puff of smoke.
     DeathPoof,
     /// 20, `Mob.spawnAnim`: the same puff about a mob a spawner made.
@@ -43,6 +45,7 @@ impl EntityStatus {
     /// The status of event `event`, where it is one of these.
     pub fn from_event(event: i8) -> Option<Self> {
         Some(match event {
+            2 => Self::KineticHit,
             6 => Self::TameSmoke,
             7 => Self::TameHearts,
             12 => Self::VillagerHearts,

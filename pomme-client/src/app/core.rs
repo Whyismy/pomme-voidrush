@@ -4552,6 +4552,9 @@ impl AppCore {
         let held_item = held_stack
             .as_ref()
             .map(|data| crate::player::inventory::item_resource_name(data.kind));
+        // `LivingEntity.getActiveItem`: what is in use, or else in hand.
+        let attack_range = hand_stacks[game.interaction.using_hand().map_or(0, |h| h as usize)]
+            .and_then(crate::player::interaction::attack_range);
         game.interaction.update_target(
             &game.block_registry,
             game.player.eye_pos(),
@@ -4562,6 +4565,8 @@ impl AppCore {
             &game.player.attributes,
             creative,
             held_item.as_deref(),
+            attack_range.as_ref(),
+            *game.player.velocity,
         );
         let legacy_mining = crate::tool::legacy_mining(
             held_stack,
