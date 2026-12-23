@@ -1218,9 +1218,11 @@ async fn game_loop(
             match login {
                 Ok(mut login) => {
                     inbound_chat.reset();
-                    if crate::version::session_protocol() < 776 {
-                        login.online_mode = conn.is_encrypted();
-                    }
+                    login.online_mode = online_mode(
+                        crate::version::session_protocol(),
+                        login.online_mode,
+                        conn.is_encrypted(),
+                    );
                     super::lifecycle_wire::login_events(&login, &configured.registries, event_tx);
                 }
                 Err(e) => tracing::warn!("Skipping malformed login packet: {e}"),
@@ -1308,6 +1310,12 @@ async fn game_loop(
             Err(e) => skip_malformed_packet(e)?,
         }
     }
+}
+
+/// Whether the login readies the chat key pair (`handleLogin`): up to 26.1 on
+/// an encrypted connection, from 26.2 as the packet's own `onlineMode` says.
+fn online_mode(protocol: i32, said: bool, encrypted: bool) -> bool {
+    if protocol < 776 { encrypted } else { said }
 }
 
 /// Writes one queued outbound item.
@@ -1506,6 +1514,20 @@ mod tests {
     /// A server that accepts pomme's known-pack claim sends the biomes as ids
     /// alone; the climate the mesher colours with then comes entirely from the
     /// embedded elements.
+    #[test]
+    fn the_chat_session_waits_for_an_online_login() {
+        for protocol in [774, 775] {
+            assert!(online_mode(protocol, false, true));
+            assert!(!online_mode(protocol, true, false));
+        }
+        // A proxy's backend may be online without encrypting, or encrypt
+        // and be offline.
+        for protocol in [776, 777] {
+            assert!(online_mode(protocol, true, false));
+            assert!(!online_mode(protocol, false, true));
+        }
+    }
+
     #[test]
     fn filled_biome_entries_carry_their_climate() {
         use azalea_registry::identifier::Identifier;

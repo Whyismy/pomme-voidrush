@@ -4150,19 +4150,25 @@ impl AppCore {
         let outside_build_height = |y: i32| y < min_y || y > max_y;
         // Vanilla reads `gameRenderer.mainCamera().blockPosition()`.
         let camera_block = camera.floor().as_ivec3();
+        let player_block = glam::DVec3::from(game.player.position).floor().as_ivec3();
+        let (by_player, by_camera) =
+            crate::app::level_load::ready_blocks(crate::version::session_protocol());
 
         tracker.tick_client_load(
             now,
             &ReadyInputs {
-                // 26.3's `isLevelReady` checks only the camera's height.
-                player_outside_build_height: crate::version::session_protocol() < 777
-                    && outside_build_height(game.player.position.y.floor() as i32),
-                camera_outside_build_height: outside_build_height(camera_block.y),
+                player_outside_build_height: by_player && outside_build_height(player_block.y),
+                camera_outside_build_height: by_camera && outside_build_height(camera_block.y),
                 spectator: crate::player::is_spectator(game.player.game_mode),
                 alive: !game.dead,
                 // Until the server's first position the camera sits at the
                 // origin, whose section says nothing about where we spawn.
-                player_section_ready: game.position_set && game.camera_section_ready(camera_block),
+                player_section_ready: game.position_set
+                    && game.camera_section_ready(if by_camera {
+                        camera_block
+                    } else {
+                        player_block
+                    }),
             },
         );
 
