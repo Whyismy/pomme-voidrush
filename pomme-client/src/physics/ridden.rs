@@ -61,13 +61,12 @@ pub fn tick(
     };
 
     if horse.on_ground && *jump_pending > 0.0 {
-        // `executeRidersJump`.
-        let power = horse
+        // `executeRidersJump`, whose `getJumpPower` is a float.
+        let strength = horse
             .attributes
             .value(AttributeKind::JumpStrength)
-            .unwrap_or(0.7)
-            * f64::from(*jump_pending);
-        horse.velocity.y = power;
+            .unwrap_or(0.7) as f32;
+        horse.velocity.y = f64::from(strength * *jump_pending);
         if forward > 0.0 {
             let (sin, cos) = vanilla_yaw_sin_cos(y_rot);
             horse.velocity.x += f64::from(-0.4 * sin * *jump_pending);
@@ -138,7 +137,7 @@ pub fn tick(
     horse.velocity.y -= GRAVITY;
     horse.velocity.x *= f64::from(friction);
     horse.velocity.z *= f64::from(friction);
-    horse.velocity.y *= 0.98;
+    horse.velocity.y *= f64::from(0.98_f32);
     // `aiStep` drops what's too small to see.
     if horse.velocity.x.abs() < 0.003 {
         horse.velocity.x = 0.0;

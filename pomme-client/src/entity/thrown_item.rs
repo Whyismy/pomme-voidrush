@@ -64,6 +64,20 @@ impl ThrownItem {
     }
 }
 
+impl ThrownItem {
+    /// The box the crosshair picks it by, if a hit can send it back
+    /// (`#redirectable_projectile`): a block wider all round than it is
+    /// (`Projectile.getPickRadius`).
+    pub fn pick_box(&self) -> Option<crate::physics::aabb::Aabb> {
+        let half = match self.kind {
+            EntityKind::Fireball => 0.5,
+            kind if is_wind_charge(kind) => 0.15625,
+            _ => return None,
+        };
+        Some(crate::physics::aabb::Aabb::from_center(*self.position, half, half).deflate(-1.0))
+    }
+}
+
 /// The kinds [`ThrownItemStore`] tracks.
 pub fn is_thrown_item(kind: EntityKind) -> bool {
     matches!(

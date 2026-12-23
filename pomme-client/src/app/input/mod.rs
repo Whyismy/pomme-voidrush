@@ -309,6 +309,7 @@ impl InputState {
                                 ));
                         } else {
                             game.open_inventory();
+                            game.key_opened_screen = true;
                             should_apply_cursor_grab = true;
                         }
                     }
@@ -327,6 +328,7 @@ impl InputState {
                         && !game.gui_open()
                     {
                         game.advancements_ui = Some(Default::default());
+                        game.key_opened_screen = true;
                         should_apply_cursor_grab = true;
                     }
                     self.recent_actions.remove(&Action::Advancements);
@@ -436,6 +438,7 @@ impl InputState {
                         && !game.gui_open()
                         && !game.chat.is_open()
                     {
+                        game.key_opened_screen = true;
                         game.chat.open(
                             crate::ui::chat::ChatMethod::Message,
                             game.command_tree.as_deref(),
@@ -454,6 +457,7 @@ impl InputState {
                         && !game.gui_open()
                         && !game.chat.is_open()
                     {
+                        game.key_opened_screen = true;
                         game.chat.open(
                             crate::ui::chat::ChatMethod::Command,
                             game.command_tree.as_deref(),

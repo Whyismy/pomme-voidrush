@@ -127,6 +127,23 @@ pub fn is_collision_shape_full_block(block_state_data: &BlockStateData) -> bool 
     collision_shape(block_state_data, 0, &CollisionContext::EMPTY).is_none()
 }
 
+/// Vanilla `BlockState.isSuffocating`: a whole block that stops movement,
+/// but for the see-through ones, and the few that count without being whole.
+pub fn is_suffocating(block_state_data: &BlockStateData) -> bool {
+    let id = block_state_data.id();
+    match id {
+        "farmland" | "dirt_path" | "soul_sand" | "mud" => true,
+        "glass" | "tinted_glass" | "mangrove_roots" | "moving_piston" => false,
+        _ if id.ends_with("_leaves")
+            || id.ends_with("stained_glass")
+            || id.ends_with("copper_grate") =>
+        {
+            false
+        }
+        _ => block_state_data.blocks_motion() && is_collision_shape_full_block(block_state_data),
+    }
+}
+
 /// Vanilla `getVisualShape`, which the third-person camera stops at: the
 /// collision shape, but glass, bars and powder snow let the camera through
 /// (`TransparentBlock`, `IronBarsBlock`, `PowderSnowBlock`), a fence and
@@ -168,6 +185,28 @@ pub(crate) fn outline_shape_holding_data(
         FULL_CUBE_SHAPE
     } else {
         outline_shape(block_state_data)
+    }
+}
+
+/// Vanilla `BlockBehaviour.getInteractionShape`: a click that meets this
+/// shape before the block's outline has the face it met there. Empty for all
+/// but these few hollow blocks.
+pub(crate) fn interaction_shape(block_state_data: &BlockStateData) -> &'static [LocalBox] {
+    /// The bowl of a hopper, and with it the spout's end by its facing.
+    const BOWL: LocalBox = [0.125, 0.6875, 0.125, 0.875, 1.0, 0.875];
+    match block_state_data.id() {
+        "composter" | "scaffolding" => FULL_CUBE_SHAPE,
+        "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron" => {
+            &[[0.125, 0.25, 0.125, 0.875, 1.0, 0.875]]
+        }
+        "hopper" => match block_state_data.properties().get("facing") {
+            Some("north") => &[BOWL, [0.375, 0.5, 0.0, 0.625, 0.625, 0.25]],
+            Some("south") => &[BOWL, [0.375, 0.5, 0.75, 0.625, 0.625, 1.0]],
+            Some("west") => &[BOWL, [0.0, 0.5, 0.375, 0.25, 0.625, 0.625]],
+            Some("east") => &[BOWL, [0.75, 0.5, 0.375, 1.0, 0.625, 0.625]],
+            _ => &[BOWL],
+        },
+        _ => &[],
     }
 }
 

@@ -221,6 +221,32 @@ impl ModelEntity {
         }
     }
 
+    /// The box of a boat or raft, which entities bump into and stand on.
+    pub fn boat_box(&self) -> Option<crate::physics::aabb::Aabb> {
+        use crate::physics::boat::{HEIGHT, WIDTH};
+        boat(self.kind)?;
+        Some(crate::physics::aabb::Aabb::from_center(
+            *self.position,
+            WIDTH * 0.5,
+            HEIGHT * 0.5,
+        ))
+    }
+
+    /// What a boat's own tick pushes the local player by, who is at
+    /// `player` with the box `local` (`AbstractBoat.tick` and `push`): one
+    /// that isn't above the boat's floor and comes near it.
+    pub fn push(&self, player: Position, local: &crate::physics::aabb::Aabb) -> Option<DVec3> {
+        let boat = self.boat_box()?;
+        let mut near = boat;
+        let reach = DVec3::new(f64::from(0.2_f32), f64::from(-0.01_f32), f64::from(0.2_f32));
+        near.min -= reach;
+        near.max += reach;
+        if !near.intersects(local) || local.min.y > boat.min.y {
+            return None;
+        }
+        super::living_push_impulses(player, self.position).map(|(push, _)| push)
+    }
+
     /// The box the crosshair picks a vehicle by (its `EntityType`'s size),
     /// and what a click on it does.
     pub fn pick_box(&self) -> Option<(crate::physics::aabb::Aabb, Thing)> {
@@ -231,6 +257,17 @@ impl ModelEntity {
                 Aabb::from_center(*self.position, WIDTH * 0.5, HEIGHT * 0.5),
                 Thing::Boat { chest },
             ));
+        }
+        match self.kind {
+            EntityKind::LeashKnot => {
+                let aabb = Aabb::from_center(*self.position, 0.1875, 0.25);
+                return Some((aabb, Thing::LeashKnot));
+            }
+            EntityKind::ShulkerBullet => {
+                let aabb = Aabb::from_center(*self.position, 0.15625, 0.15625);
+                return Some((aabb, Thing::Inert));
+            }
+            _ => {}
         }
         minecart(self.kind)?;
         let thing = match self.kind {
@@ -715,6 +752,11 @@ impl ModelEntityStore {
                             super::wrap_degrees(entity.server_y_rot - entity.y_rot) / steps;
                         entity.x_rot += (entity.server_x_rot - entity.x_rot) / steps;
                         entity.lerp_steps -= 1;
+                    }
+                    // A boat nobody rows here is at rest whatever speed the
+                    // server gives it, and at rest when it is boarded.
+                    if boat(kind).is_some() && driven != Some(id) {
+                        entity.velocity = DVec3::ZERO;
                     }
                     // `AbstractBoat.tickBubbleColumn`: over a column the
                     // rocking builds, and off it dies away faster.

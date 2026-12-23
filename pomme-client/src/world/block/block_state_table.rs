@@ -8,8 +8,7 @@ use azalea_block::BlockState;
 
 use super::{
     BEDROCK_LIGHT, BLOCK_DATA, BLOCK_TABLES, BlockStateData, FIRST_STATES, Fluid, FluidKind,
-    NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
-    block_data_slot, build_table,
+    NATIVE_SLOT, NO_FLUID, PropMap, PushReaction, SpecialCollision, block_data_slot, build_table,
 };
 
 /// A cheap, immutable handle to one cached version-selected state-ID table.
@@ -60,6 +59,13 @@ impl BlockStateTable {
             first
         });
         map.get(name).copied()
+    }
+
+    /// Vanilla `Block.defaultBlockState`.
+    pub(crate) fn default_state(self, name: &str) -> Option<BlockState> {
+        let first = u32::from(self.first_state_of(name)?) as usize;
+        let offset = self.table[first..].iter().position(|d| d.is_default)?;
+        Some(state_at(first + offset))
     }
 
     /// How many block states the table holds (vanilla
@@ -145,23 +151,6 @@ impl BlockStateTable {
         self.table
     }
 
-    /// Only single-state blocks support placement prediction by item name.
-    /// Names are unprefixed, matching the item registry.
-    pub(crate) fn placeable_block_for_item(self, item_name: &str) -> Option<BlockState> {
-        let map = PLACEABLE_BLOCKS[self.slot].get_or_init(|| {
-            let mut seen: HashMap<&'static str, Option<BlockState>> = HashMap::new();
-            for (id, data) in self.table.iter().enumerate() {
-                seen.entry(data.id)
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(state_at(id)));
-            }
-            seen.into_iter()
-                .filter_map(|(name, state)| state.map(|s| (name, s)))
-                .collect()
-        });
-        map.get(item_name).copied()
-    }
-
     /// Unknown state ids use a solid, unlit fallback.
     pub(crate) fn block_state_data(self, state: BlockState) -> &'static BlockStateData {
         static UNKNOWN: std::sync::LazyLock<BlockStateData> =
@@ -176,6 +165,7 @@ impl BlockStateTable {
                 blocks_motion: None,
                 legacy_solid: None,
                 replaceable: None,
+                is_default: false,
                 full_face_sturdy: None,
                 large_collision_shape: false,
                 collision_shape_uses_offset: false,

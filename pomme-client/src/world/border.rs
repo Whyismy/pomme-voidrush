@@ -67,6 +67,12 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// `WorldBorder.isWithinBounds` of a block.
+    pub fn contains_block(&self, pos: crate::position::BlockPos) -> bool {
+        let (x, z) = (f64::from(pos.x), f64::from(pos.z));
+        x >= self.min_x && x < self.max_x && z >= self.min_z && z < self.max_z
+    }
+
     /// `WorldBorder.getDistanceToBorder`: how far inside the nearest wall
     /// a point is; negative outside.
     pub fn distance(&self, x: f64, z: f64) -> f64 {

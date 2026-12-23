@@ -209,8 +209,9 @@ pub(crate) struct BlockStateData {
     blocks_motion: Option<bool>,
     #[allow(dead_code)]
     legacy_solid: Option<bool>,
-    #[allow(dead_code)]
     replaceable: Option<bool>,
+    /// The block's `defaultBlockState`.
+    pub(super) is_default: bool,
     /// Direction ordinal bits for `isFaceSturdy(..., SupportType.FULL)`.
     // TODO: CENTER/RIGID support types and the interaction shape aren't dumped.
     #[allow(dead_code)]
@@ -313,6 +314,11 @@ impl BlockStateData {
             .unwrap_or_else(|| calculate_solid(self.shape))
     }
 
+    /// Vanilla `BlockStateBase.canBeReplaced()`, the state's own flag.
+    pub(crate) fn replaceable(&self) -> bool {
+        self.replaceable.unwrap_or(self.is_air)
+    }
+
     /// Vanilla `BlockState.getOffset(pos)`; zero for states without one.
     pub(crate) fn block_position_offset(&self, x: i32, z: i32) -> DVec3 {
         self.position_offset
@@ -388,6 +394,17 @@ impl BlockStateData {
             .map(|mask| mask & (1 << direction as u8) != 0)
     }
 
+    /// Vanilla `Block.getBounceRestitution` (26.2 and later): how much of its
+    /// fall whatever lands on the block keeps.
+    pub(crate) fn bounce_restitution(&self) -> f32 {
+        match self.id() {
+            "slime_block" => 1.0,
+            "shelf_mushroom" => 0.75,
+            id if id.ends_with("_bed") => 0.75,
+            _ => 0.0,
+        }
+    }
+
     // TODO: read friction, speed and jump factors from the generated state table.
     pub(crate) fn movement_friction(&self) -> f32 {
         match self.id() {
@@ -421,12 +438,11 @@ struct BlockFile {
     blocks: Vec<BlockEntry>,
 }
 
-// The data files also carry a `default_id` per block; nothing client-side
-// consumes it yet, so serde skips it.
 #[derive(serde::Deserialize)]
 struct BlockEntry {
     name: String,
     first_id: u32,
+    default_id: u32,
     /// `(key, values)` in state-enumeration order; the last property varies
     /// fastest across consecutive state ids.
     #[serde(default)]
@@ -644,11 +660,6 @@ const SHARED_BLOCK_DATA: &[(i32, i32)] = &[
 static BLOCK_TABLES: [OnceLock<Vec<BlockStateData>>; BLOCK_DATA.len()] =
     [const { OnceLock::new() }; BLOCK_DATA.len()];
 
-/// Per table slot, each single-state block's one state, for placement
-/// prediction.
-static PLACEABLE_BLOCKS: [OnceLock<HashMap<&'static str, BlockState>>; BLOCK_DATA.len()] =
-    [const { OnceLock::new() }; BLOCK_DATA.len()];
-
 /// Per table slot, each block's first state.
 static FIRST_STATES: [OnceLock<HashMap<&'static str, BlockState>>; BLOCK_DATA.len()] =
     [const { OnceLock::new() }; BLOCK_DATA.len()];
@@ -843,6 +854,7 @@ fn build_table(data: &EmbeddedBlocks) -> Vec<BlockStateData> {
                 blocks_motion: flag(&state_entry.m),
                 legacy_solid: flag(&state_entry.l),
                 replaceable: flag(&state_entry.v),
+                is_default: block.first_id + offset == block.default_id,
                 full_face_sturdy: state_entry.t.as_ref().map(|t| t.get(i)),
                 // Dynamic-shape blocks have no shape cache, which vanilla
                 // reports as large.
@@ -2083,19 +2095,23 @@ mod tests {
         assert_eq!(block_data_slot(native), Some(NATIVE_SLOT));
     }
 
-    /// Placement prediction reads the explicitly selected version's table.
+    /// Placement reads the explicitly selected version's table.
     #[test]
-    fn placeable_block_follows_the_table_slot() {
+    fn default_state_follows_the_table_slot() {
         let native = BlockStateTable::native();
         let newer = BlockStateTable::for_protocol(777);
         for name in ["obsidian", "blackstone", "redstone_block"] {
             let [native_state, newer_state] = [native, newer].map(|table| {
-                let state = table.placeable_block_for_item(name).expect(name);
+                let state = table.default_state(name).expect(name);
                 assert_eq!(table.table()[u32::from(state) as usize].id, name);
                 state
             });
             // 26.3's added blocks shift these ids.
             assert_ne!(native_state, newer_state, "{name}");
         }
+        let stairs = native.default_state("oak_stairs").unwrap();
+        let data = native.block_state_data(stairs);
+        assert_eq!(data.properties.get("half"), Some("bottom"));
+        assert_eq!(data.properties.get("waterlogged"), Some("false"));
     }
 }

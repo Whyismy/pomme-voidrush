@@ -143,6 +143,8 @@ pub enum NetworkEvent {
     },
     /// `LEVEL_CHUNKS_LOAD_START`: the server has started sending the level.
     LevelChunksLoadStart,
+    /// The `immediate_respawn` game rule changed: whether dying shows a screen.
+    ShowDeathScreen(bool),
     DimensionInfo(DimensionInfo),
     ChunkLoaded {
         pos: ChunkPos,

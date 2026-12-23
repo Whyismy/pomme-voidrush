@@ -1365,15 +1365,19 @@ fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
 
 /// Per-kind `pushEntities` / `doPush` overrides. Team rules, spectators and
 /// shared vehicles are the caller's `pusher_allowed` filter.
-// TODO: once these kinds are modeled: Vex ticks with noPhysics (no push),
-// and Warden / Creaking gate the reciprocal impulse in isPushable.
+// TODO: Warden / Creaking gate the reciprocal impulse in isPushable.
 fn pushes_local_player(entity: &LivingEntity) -> bool {
     // `Parrot.doPush` skips players; `ArmorStand.pushEntities` only pushes
     // rideable minecarts (servers park invisible stands as holograms and
-    // pets on blocks people stand on).
+    // pets on blocks people stand on). `EnderDragon.aiStep` never reaches
+    // `pushEntities`, and a vex has no physics while it ticks.
     !matches!(
         entity.entity_type,
-        EntityKind::Bat | EntityKind::Parrot | EntityKind::ArmorStand
+        EntityKind::Bat
+            | EntityKind::Parrot
+            | EntityKind::ArmorStand
+            | EntityKind::EnderDragon
+            | EntityKind::Vex
     )
 }
 
@@ -1385,7 +1389,7 @@ fn accepts_reciprocal_push(entity: &LivingEntity) -> bool {
 }
 
 /// `Entity.push(Entity)` impulses as (local player, remote entity).
-fn living_push_impulses(local: Position, remote: Position) -> Option<(DVec3, DVec3)> {
+pub(crate) fn living_push_impulses(local: Position, remote: Position) -> Option<(DVec3, DVec3)> {
     let mut x = remote.x - local.x;
     let mut z = remote.z - local.z;
     let mut distance = x.abs().max(z.abs()); // Mth.absMax

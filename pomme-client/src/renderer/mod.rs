@@ -1431,9 +1431,9 @@ impl Renderer {
     }
 
     /// Turns the player's view `degrees` round, as a boat turns its rower.
-    pub fn turn_camera(&mut self, degrees: f32) {
+    pub fn turn_camera_to(&mut self, y_rot_deg: f32) {
         let look = self.camera.look_dir;
-        self.camera.look_dir = LookDirection::new(look.y_rot_deg() + degrees, look.x_rot_deg());
+        self.camera.look_dir = LookDirection::new(y_rot_deg, look.x_rot_deg());
     }
 
     /// Rotation-only view-projection for the locator bar's waypoint pitch test.

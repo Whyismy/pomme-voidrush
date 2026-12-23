@@ -419,6 +419,7 @@ pub struct GameState {
     /// Last frame's switcher presence, to re-apply the cursor grab on change.
     switcher_was_open: bool,
     pub last_sent_input: PlayerInputState,
+    pub pending_sync: Option<crate::app::core::PendingSync>,
     pub last_sent_pos: Position,
     pub last_sent_look_dir: LookDirection,
     pub last_sent_on_ground: bool,
@@ -478,9 +479,11 @@ pub struct GameState {
     /// The boat the local player rows: what it keeps between ticks.
     pub boat_drive: crate::physics::boat::Drive,
     /// The degrees a rowed boat turns its rower over this tick
-    /// (`AbstractBoat.positionRider`), and how many of them the view has
-    /// turned so far: the frames between ticks share the turn out.
-    pub rider_turn: (f32, f32),
+    /// (`AbstractBoat.positionRider`): the frames between ticks share the
+    /// turn out.
+    pub rider_turn: Option<crate::physics::boat::RiderTurn>,
+    /// A key opened a screen since the last tick.
+    pub key_opened_screen: bool,
     /// Each loaded end gateway's age and teleport cooldown, in ticks
     /// (`TheEndGatewayBlockEntity`), which its beam shows by.
     pub gateways: HashMap<BlockPos, (i64, i32)>,
@@ -692,7 +695,8 @@ impl GameState {
             skull_anims: HashMap::new(),
             pot_wobbles: HashMap::new(),
             firework_twinkles: Vec::new(),
-            rider_turn: (0.0, 0.0),
+            key_opened_screen: false,
+            rider_turn: None,
             spawner_spins: HashMap::new(),
             map_labels: HashMap::new(),
             fishing_hooks: Default::default(),
@@ -825,6 +829,7 @@ impl GameState {
             spectator: Default::default(),
             switcher_was_open: false,
             last_sent_input: PlayerInputState::default(),
+            pending_sync: None,
             last_sent_pos: Position::default(),
             last_sent_look_dir: LookDirection::default(),
             last_sent_on_ground: false,
@@ -1003,8 +1008,6 @@ impl GameState {
             || self.game_master_ui.is_some()
     }
 
-    /// The container menu the player currently has open (0 = survival
-    /// inventory), if any.
     /// Vanilla `Level.isRainingAt`.
     pub fn is_raining_at(&self, pos: glam::DVec3) -> bool {
         use crate::renderer::pipelines::weather::{Precip, precipitation_for};
@@ -1049,6 +1052,8 @@ impl GameState {
         self.container_was_open = open_menu;
     }
 
+    /// The container menu the player currently has open (0 = survival
+    /// inventory), if any.
     pub fn open_menu_id(&self) -> Option<i32> {
         if let Some(c) = &self.open_container {
             Some(c.id)
@@ -2975,6 +2980,8 @@ pub fn update_game(
     // Menus never pause the simulation; tick_physics substitutes neutral input.
     // The whole frame counts, not the clamped `dt`, so a slow frame doesn't
     // lose ticks.
+    #[cfg(feature = "test-harness")]
+    let raw_dt = raw_dt - crate::harness::trace::take_stall();
     let ticks = advance_ticks(&mut core.tick_accumulator, raw_dt, tick_len);
     // Vanilla `Minecraft.runTick` ticks textures once per frame that runs any
     // ticks, before them, unless the game is frozen
@@ -3065,17 +3072,12 @@ pub fn update_game(
         {
             let living = &game.entity_store.living;
             let positions = &game.entity_positions;
-            // The top of the local player's box in its pose and at its
-            // scale (vanilla seats passengers there).
+            // The top of the local player's box (vanilla seats passengers
+            // there).
             let player = (
                 game.player.entity_id,
                 game.player.position,
-                (game.player.height()
-                    * game
-                        .player
-                        .attributes
-                        .value(crate::attribute::AttributeKind::Scale)
-                        .unwrap_or(1.0)) as f32,
+                game.player.height() as f32,
             );
             game.display_store
                 .tick(|vehicle| display_seat(vehicle, living, positions, player));
@@ -3211,6 +3213,7 @@ pub fn update_game(
             ));
         game.block_entity_anim.tick();
         crate::app::core::tick_moving_pistons(game);
+        core.send_pending_changes(connection, game);
         game.title.tick();
         tick_tool_highlight(core, game);
         // LocalPlayer.handlePortalTransitionEffect belongs to aiStep, which is
@@ -3434,10 +3437,10 @@ pub fn update_game(
     // Vanilla `Camera.setup` follows the camera entity: a spectated mob's
     // eye and view rotation, else the local player's.
     // A rowed boat's turn of its rower, as far as this frame is into it.
-    let turned = game.rider_turn.0 * partial_tick;
-    if turned != game.rider_turn.1 {
-        gfx.renderer.turn_camera(turned - game.rider_turn.1);
-        game.rider_turn.1 = turned;
+    if let Some(turn) = &mut game.rider_turn {
+        let look = gfx.renderer.camera_look_dir();
+        gfx.renderer
+            .turn_camera_to(turn.show(look.y_rot_deg(), partial_tick));
     }
     let spectated = game.spectated();
     let camera_pivot = match spectated {
@@ -10748,8 +10751,7 @@ fn add_entity_flames(
                 .player
                 .prev_position
                 .lerp(game.player.position, partial_tick as f64),
-            // `EntityType.PLAYER`'s 0.6 width.
-            0.6,
+            game.player.half_width() as f32 * 2.0,
             game.player.height() as f32,
         )
     });

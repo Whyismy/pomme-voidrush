@@ -107,6 +107,19 @@ enum Line {
     End(u32),
 }
 
+/// How long a held command waits for all the server answers to it.
+const HOLD: std::time::Duration = std::time::Duration::from_millis(130);
+
+/// The time the last tick stood still for a held command, which no ticks
+/// make up for.
+pub fn take_stall() -> f32 {
+    CURRENT.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .map_or(0.0, |trace| std::mem::take(&mut trace.stall))
+    })
+}
+
 pub struct Trace {
     lines: std::collections::VecDeque<Line>,
     out: PathBuf,
@@ -117,6 +130,10 @@ pub struct Trace {
     /// which of them.
     ticks: u64,
     held: std::collections::VecDeque<(u64, crate::net::NetworkEvent)>,
+    /// Whether a command stops the client until the server has answered it,
+    /// as good as running in step with it, and for how long one just did.
+    hold: bool,
+    stall: f32,
     /// Ticks since the recording stopped, for its last frames to be written.
     stopped: Option<u32>,
     result: Option<Result<(), String>>,
@@ -154,6 +171,27 @@ impl Trace {
                 }
             });
         }
+        // Vanilla's recorder runs a command on the server's own thread, in
+        // step with the client; one sent from here takes a tick or so to
+        // get there, which this makes up for.
+        let lead = std::env::var("POMME_PARITY_LEAD").unwrap_or_default();
+        let hold = lead == "hold";
+        if let Ok(lead) = lead.parse::<u32>() {
+            for line in &mut lines {
+                if let Line::Act(Some(at), words) = line
+                    && words[0] == "cmd"
+                {
+                    *at = at.saturating_sub(lead);
+                }
+            }
+            let begin = lines.iter().position(|line| matches!(line, Line::Begin));
+            lines.make_contiguous()[begin.map_or(0, |at| at + 1)..].sort_by_key(
+                |line| match line {
+                    Line::Act(Some(at), _) | Line::End(at) => *at,
+                    _ => 0,
+                },
+            );
+        }
         Ok(Self {
             lines,
             out,
@@ -162,6 +200,8 @@ impl Trace {
             states: Vec::new(),
             ticks: 0,
             held: Default::default(),
+            hold,
+            stall: 0.0,
             stopped: None,
             result: None,
         })
@@ -203,9 +243,24 @@ impl Trace {
                     connection.packet_tx.trace(true);
                     self.tick = Some(0);
                 }
-                Line::Act(_, words) if words[0] == "cmd" => connection
-                    .packet_tx
-                    .send_chat(format!("/{}", words[1..].join(" "))),
+                Line::Act(_, words) if words[0] == "cmd" => {
+                    let command = words[1..].join(" ");
+                    // From where the server's own commands run, as vanilla's
+                    // recorder has it.
+                    let from = if command.contains('~') {
+                        "execute positioned 0.0 -60 0.0 rotated 0 0 run "
+                    } else {
+                        ""
+                    };
+                    connection.packet_tx.send_chat(format!("/{from}{command}"));
+                    if self.hold {
+                        std::thread::sleep(HOLD);
+                        self.stall += HOLD.as_secs_f32();
+                        while let Ok(event) = connection.event_rx.try_recv() {
+                            self.held.push_back((self.ticks, event));
+                        }
+                    }
+                }
                 Line::Act(_, words) => act(core, gfx, game, &words)?,
                 Line::End(_) => {
                     connection.packet_tx.trace(false);
@@ -294,6 +349,7 @@ fn release_all(core: &mut AppCore) {
     for button in [
         winit::event::MouseButton::Left,
         winit::event::MouseButton::Right,
+        winit::event::MouseButton::Middle,
     ] {
         core.input
             .on_mouse_button(button, winit::event::ElementState::Released);
@@ -315,6 +371,7 @@ fn act(
                     game.close_inventory();
                 } else {
                     game.open_inventory();
+                    game.key_opened_screen = true;
                 }
             }
             Ok(())
@@ -322,10 +379,10 @@ fn act(
         ["key", name, state] => key(core, name, state == "down"),
         ["mouse", button, state] => {
             core.input.on_mouse_button(
-                if button == "left" {
-                    MouseButton::Left
-                } else {
-                    MouseButton::Right
+                match button {
+                    "left" => MouseButton::Left,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Right,
                 },
                 if state == "down" {
                     ElementState::Pressed

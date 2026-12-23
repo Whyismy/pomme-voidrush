@@ -48,6 +48,35 @@ pub fn encode_stab() -> Vec<u8> {
     buf
 }
 
+/// `ServerboundSpectatorActionPacket`: a spectator clicked `entity`, or
+/// nothing.
+pub fn encode_spectator_action(entity: Option<i32>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_varint(&mut buf, game_serverbound_id("spectator_action"));
+    write_varint(&mut buf, entity.map_or(0, |id| id as u32 + 1));
+    buf
+}
+
+/// 26.3's `CHANGE_DESTROY_DIRECTION` player action: the dug block is now dug
+/// from another face. The 26.2 layout this is written in has no such action,
+/// so it takes the id after the last (`STAB`), which only 26.3's translation
+/// knows ([`CHANGE_DESTROY_DIRECTION`]).
+pub fn encode_change_destroy_direction([x, y, z]: [i32; 3], face: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_varint(&mut buf, game_serverbound_id("player_action"));
+    write_varint(&mut buf, CHANGE_DESTROY_DIRECTION);
+    let packed = (i64::from(x) & 0x3FF_FFFF) << 38
+        | (i64::from(z) & 0x3FF_FFFF) << 12
+        | i64::from(y) & 0xFFF;
+    buf.extend_from_slice(&packed.to_be_bytes());
+    buf.push(face as u8);
+    write_varint(&mut buf, 0);
+    buf
+}
+
+/// The stand-in id [`encode_change_destroy_direction`] writes.
+pub const CHANGE_DESTROY_DIRECTION: u32 = 8;
+
 /// Vanilla `ServerboundMoveVehiclePacket`: where the vehicle the client
 /// drives now is (a ridden horse), its rotation and whether it's on the
 /// ground. azalea's lacks the ground flag 1.21.4 added.

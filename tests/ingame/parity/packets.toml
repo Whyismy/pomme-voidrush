@@ -8,22 +8,49 @@ wait_ms = 3000
 chat = "/gamerule send_command_feedback false"
 
 [[step]]
+trace = "adventure_dig"
+
+[[step]]
 trace = "attack_sneak"
 
 [[step]]
 trace = "attack_sprint"
 
 [[step]]
+trace = "attributes"
+
+[[step]]
+trace = "attributes26"
+
+[[step]]
+trace = "bed_bounce"
+
+[[step]]
 trace = "blocks"
+
+[[step]]
+trace = "boat_walk"
 
 [[step]]
 trace = "boat_water"
 
 [[step]]
+trace = "border"
+
+[[step]]
+trace = "both_buttons"
+
+[[step]]
 trace = "bounce"
 
 [[step]]
+trace = "bounce_small"
+
+[[step]]
 trace = "bubble"
+
+[[step]]
+trace = "bucket"
 
 [[step]]
 trace = "cow"
@@ -35,7 +62,25 @@ trace = "crawl"
 trace = "creative_break"
 
 [[step]]
+trace = "creative_hit"
+
+[[step]]
+trace = "crossbow"
+
+[[step]]
+trace = "death"
+
+[[step]]
+trace = "dig_water"
+
+[[step]]
 trace = "double_tap"
+
+[[step]]
+trace = "dragon"
+
+[[step]]
+trace = "drop_switch"
 
 [[step]]
 trace = "eat_sprint"
@@ -48,6 +93,9 @@ trace = "elytra"
 
 [[step]]
 trace = "empty_hand_mob"
+
+[[step]]
+trace = "fatigue_dig"
 
 [[step]]
 trace = "fences"
@@ -65,6 +113,15 @@ trace = "fly_glide_land"
 trace = "gamemodes"
 
 [[step]]
+trace = "ghast_stand"
+
+[[step]]
+trace = "glide_ladder"
+
+[[step]]
+trace = "glide_lava"
+
+[[step]]
 trace = "hands"
 
 [[step]]
@@ -72,6 +129,12 @@ trace = "horse"
 
 [[step]]
 trace = "horse_water"
+
+[[step]]
+trace = "in_block"
+
+[[step]]
+trace = "insta_break"
 
 [[step]]
 trace = "inventory"
@@ -89,7 +152,13 @@ trace = "ladder"
 trace = "lava"
 
 [[step]]
+trace = "levels"
+
+[[step]]
 trace = "levitate"
+
+[[step]]
+trace = "mace"
 
 [[step]]
 trace = "mine_menu"
@@ -98,13 +167,34 @@ trace = "mine_menu"
 trace = "mine_place"
 
 [[step]]
+trace = "mine_turn"
+
+[[step]]
 trace = "minecart"
+
+[[step]]
+trace = "mob_items"
+
+[[step]]
+trace = "mob_items2"
+
+[[step]]
+trace = "mount_sprint"
+
+[[step]]
+trace = "pick_block"
 
 [[step]]
 trace = "pig"
 
 [[step]]
 trace = "pig_boat"
+
+[[step]]
+trace = "piston"
+
+[[step]]
+trace = "powder_climb"
 
 [[step]]
 trace = "powder_snow"
@@ -116,7 +206,19 @@ trace = "rocket"
 trace = "scaffold"
 
 [[step]]
+trace = "scale_big"
+
+[[step]]
+trace = "scale_small"
+
+[[step]]
 trace = "shield_bow"
+
+[[step]]
+trace = "shulker_walk"
+
+[[step]]
+trace = "sleep"
 
 [[step]]
 trace = "slow_fall"
@@ -131,6 +233,18 @@ trace = "sneak_gap"
 trace = "sneak_jump"
 
 [[step]]
+trace = "spear"
+
+[[step]]
+trace = "spectate_cow"
+
+[[step]]
+trace = "spectator_act"
+
+[[step]]
+trace = "speed_attr"
+
+[[step]]
 trace = "speed_change"
 
 [[step]]
@@ -143,6 +257,9 @@ trace = "sprint_toggle"
 trace = "stairs"
 
 [[step]]
+trace = "stands"
+
+[[step]]
 trace = "sticky"
 
 [[step]]
@@ -150,6 +267,15 @@ trace = "swim"
 
 [[step]]
 trace = "teleport"
+
+[[step]]
+trace = "teleport_dig"
+
+[[step]]
+trace = "throw_held"
+
+[[step]]
+trace = "throwables"
 
 [[step]]
 trace = "tool_switch"
@@ -164,4 +290,13 @@ trace = "walk"
 trace = "wall"
 
 [[step]]
+trace = "wall_scrape"
+
+[[step]]
 trace = "water_flow"
+
+[[step]]
+trace = "mine_face"
+
+[[step]]
+trace = "step_entity"

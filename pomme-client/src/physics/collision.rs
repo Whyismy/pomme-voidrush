@@ -25,6 +25,9 @@ pub struct CollisionWorld<'a> {
     /// The world border, whose walls stop what is close inside them; `None`
     /// for what the border doesn't hold.
     pub border: Option<&'a crate::world::border::WorldBorder>,
+    /// The boxes of the entities that stop movement like a block does:
+    /// boats, shulkers, a happy ghast to stand on.
+    pub entities: &'a [Aabb],
 }
 
 impl<'a> CollisionWorld<'a> {
@@ -35,6 +38,7 @@ impl<'a> CollisionWorld<'a> {
             block_entity_anim: None,
             piston_noclip: None,
             border: None,
+            entities: &[],
         }
     }
 
@@ -109,6 +113,16 @@ impl CollisionWorld<'_> {
             moved
         };
         state_boxes(blocks, state, pos, empty, piston.extension(), boxes);
+    }
+
+    /// Vanilla `EntityGetter.getEntityCollisions`: the solid entities `region`
+    /// touches.
+    fn entity_boxes(&self, region: &Aabb) -> impl Iterator<Item = Aabb> + '_ {
+        let region = region.deflate(-1.0e-7);
+        self.entities
+            .iter()
+            .filter(move |aabb| aabb.intersects(&region))
+            .copied()
     }
 
     /// Shapes that come from block entity state rather than the block table;
@@ -226,7 +240,17 @@ pub fn collect_block_aabbs(
 }
 
 pub fn no_collision(world: CollisionWorld<'_>, aabb: &Aabb, ctx: &CollisionContext) -> bool {
-    collect_block_aabbs(world, aabb, ctx).is_empty()
+    collect_block_aabbs(world, aabb, ctx).is_empty() && world.entity_boxes(aabb).next().is_none()
+}
+
+/// Vanilla `CollisionGetter.collidesWithSuffocatingBlock`.
+pub fn suffocates_in(world: CollisionWorld<'_>, region: &Aabb, ctx: &CollisionContext) -> bool {
+    let mut found = false;
+    world.for_each_block_collision(region, ctx, |pos, _| {
+        let state = world.chunks.get_block_state(pos.x, pos.y, pos.z);
+        found |= block_shape::is_suffocating(world.block_state_table.block_state_data(state));
+    });
+    found
 }
 
 /// `Vec3i.compareTo` order: Y, then Z, then X.
@@ -339,7 +363,16 @@ pub fn resolve_collision(
     ctx: &CollisionContext,
 ) -> (DVec3, bool) {
     let expanded = player_aabb.expand(*velocity);
+    // `Entity.collide` looks for entities once, for the step up as well: only
+    // along the move until 26.3, from then on as high as a step too.
+    let entity_region = if crate::version::session_protocol() >= 777 {
+        expanded.expand(dvec3(0.0, max_step_height, 0.0))
+    } else {
+        expanded
+    };
+    let entity_aabbs: Vec<Aabb> = world.entity_boxes(&entity_region).collect();
     let mut block_aabbs = collect_block_aabbs(world, &expanded, ctx);
+    block_aabbs.extend_from_slice(&entity_aabbs);
     if let Some(border) = world.border {
         border.add_walls(&player_aabb, &expanded, &mut block_aabbs);
     }
@@ -361,6 +394,7 @@ pub fn resolve_collision(
             step_region = step_region.expand(dvec3(0.0, -f64::from(1.0e-5_f32), 0.0));
         }
         let mut step_aabbs = collect_block_aabbs(world, &step_region, ctx);
+        step_aabbs.extend_from_slice(&entity_aabbs);
         if let Some(border) = world.border {
             border.add_walls(&player_aabb, &step_region, &mut step_aabbs);
         }

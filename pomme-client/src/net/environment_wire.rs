@@ -336,6 +336,19 @@ pub(super) fn environment(
     for (track, _) in &mut moon_phase.tracks {
         track.ease = Ease::Constant;
     }
+    // A boolean is `override` alone, given bare or as its argument.
+    let water_evaporates =
+        match attributes.and_then(|a| a.get("minecraft:gameplay/water_evaporates")) {
+            Some(tag) => tag
+                .byte()
+                .or_else(|| tag.compound()?.byte("argument"))
+                .is_some_and(|on| on != 0),
+            // Before 1.21.11.
+            None => extra
+                .get("ultrawarm")
+                .and_then(NbtTag::byte)
+                .is_some_and(|on| on != 0),
+        };
     Environment {
         block_light_tint: rgb(EnvAttribute::BlockLightTint),
         sky_light_color: rgb(EnvAttribute::SkyLightColor),
@@ -357,6 +370,7 @@ pub(super) fn environment(
         fog_end_distance: float(EnvAttribute::FogEndDistance),
         sky_fog_end_distance: float(EnvAttribute::SkyFogEndDistance),
         has_weather,
+        water_evaporates,
         skybox: match extra
             .get("skybox")
             .and_then(NbtTag::string)
