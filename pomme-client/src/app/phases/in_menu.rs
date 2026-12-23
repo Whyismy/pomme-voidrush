@@ -74,8 +74,7 @@ pub fn connect_args(core: &AppCore, transport: Transport, username: String) -> C
         uuid: core.user.uuid,
         access_token: core.user.access_token.clone(),
         view_distance: core.view_distance(),
-        chat_options: core.menu.chat_options,
-        skin_options: core.menu.skin_options(),
+        options: core.menu.client_options(),
         transferred: false,
         // A signed-in account's token is renewed from where it is kept.
         account_store: core

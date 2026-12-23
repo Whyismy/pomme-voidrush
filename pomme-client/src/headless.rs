@@ -7,8 +7,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use azalea_protocol::packets::game::{ServerboundGamePacket, s_resource_pack};
-
 use crate::app::core::AppCore;
 use crate::app::phases::in_game::{GameState, section_bits};
 use crate::app::{QuickPlay, TICK_RATE};
@@ -16,14 +14,14 @@ use crate::args::LaunchArgs;
 use crate::assets::AssetIndex;
 use crate::benchmark::{BenchMode, CHUNK_LOAD_MIN_RD, ChunkLoadBench, ChunkLoadStep};
 use crate::dirs::DataDirs;
-use crate::net::NetworkEvent;
 use crate::net::connection::{ConnectArgs, ConnectionHandle, Transport, spawn_connection};
+use crate::net::sender::PackStatus;
+use crate::net::{ClientOptions, NetworkEvent};
 use crate::position::ChunkPos;
 use crate::renderer::RenderTimings;
 use crate::renderer::chunk::mesh_source::CpuMeshAssets;
 use crate::singleplayer::World;
-use crate::ui::chat::ChatOptions;
-use crate::ui::menu::{SkinOptions, saved_chunk_detail};
+use crate::ui::menu::saved_chunk_detail;
 use crate::ui::world_list::WorldList;
 use crate::user::UserData;
 use crate::world::block::block_registry::BlockDefinitions;
@@ -70,8 +68,7 @@ pub fn run(
         &dirs.jar_assets_dir,
         AssetIndex::load(&dirs.indexes_dir, &dirs.objects_dir, version),
     );
-    let chat_options = ChatOptions::default();
-    let skin_options = SkinOptions::default();
+    let options = ClientOptions::default();
     let connection = spawn_connection(
         rt,
         ConnectArgs {
@@ -80,8 +77,7 @@ pub fn run(
             uuid: user.uuid,
             access_token: user.access_token,
             view_distance: rd as u8,
-            chat_options,
-            skin_options,
+            options,
             transferred: false,
             account_store: None,
         },
@@ -91,15 +87,14 @@ pub fn run(
         None,
         rd,
         world.is_some(),
-        chat_options,
-        skin_options,
+        &options,
         Rc::new(BlockDefinitions::new()),
         crate::version::selected_protocol(),
     );
 
     let code = drive(
         rd,
-        chat_options,
+        options,
         &assets,
         &connection,
         &mut game,
@@ -149,7 +144,7 @@ fn open(play: QuickPlay, dirs: &DataDirs, rd: u32) -> Result<(Transport, Option<
 /// ticks, light, then the benchmark step.
 fn drive(
     rd: u32,
-    chat_options: ChatOptions,
+    options: ClientOptions,
     assets: &CpuMeshAssets,
     connection: &ConnectionHandle,
     game: &mut GameState,
@@ -157,7 +152,6 @@ fn drive(
     dirs: &DataDirs,
 ) -> i32 {
     let chunk_detail = saved_chunk_detail(&dirs.game_dir);
-    let skin_options = game.last_skin_options;
     // Columns with at least one non-empty section, as the GPU buffers count
     // them.
     let mut drawn: HashMap<ChunkPos, u32> = HashMap::new();
@@ -222,14 +216,7 @@ fn drive(
                     game.set_server_view_distance(distance);
                 }
                 NetworkEvent::ResourcePackPush { id, .. } => {
-                    connection
-                        .packet_tx
-                        .send(ServerboundGamePacket::ResourcePack(
-                            s_resource_pack::ServerboundResourcePack {
-                                id,
-                                action: s_resource_pack::Action::Declined,
-                            },
-                        ));
+                    connection.packet_tx.pack_status(id, PackStatus::Declined);
                 }
                 NetworkEvent::Disconnected { reason } => {
                     tracing::error!("Disconnected: {reason}");
@@ -274,7 +261,7 @@ fn drive(
                 BenchMode::Headless,
                 *game.player.position,
             ));
-            game.sync_client_information(connection, CHUNK_LOAD_MIN_RD, chat_options, skin_options);
+            game.sync_client_information(connection, CHUNK_LOAD_MIN_RD, &options);
         }
         // Taken for the step, as in `update_game`, so a new distance can be
         // sent; `drain_meshes` records the mesh timings into it meanwhile.
@@ -287,7 +274,7 @@ fn drive(
             ) {
                 ChunkLoadStep::Wait => {}
                 ChunkLoadStep::Load(rd) => {
-                    game.sync_client_information(connection, rd, chat_options, skin_options);
+                    game.sync_client_information(connection, rd, &options);
                 }
                 ChunkLoadStep::Done(result) => {
                     result.save(&dirs.game_dir);

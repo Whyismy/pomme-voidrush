@@ -3263,9 +3263,9 @@ fn translate_resource_pack_764(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Rewrites the serverbound `resource_pack` reply for 1.20.2: the pack
-/// UUID 1.20.3 prepended is stripped and the post-1.20.2 action values
-/// clamp to the original four (downloaded -> accepted, failures -> failed
-/// download, discarded -> declined).
+/// UUID 1.20.3 prepended is stripped, the later failures are that version's
+/// failed download, and what it says nothing about (a pack downloaded or
+/// discarded) isn't sent.
 fn translate_resource_pack_response_764(old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
     let rewrite = || {
         let mut cur = Cursor::new(payload);
@@ -3273,9 +3273,8 @@ fn translate_resource_pack_response_764(old_id: u32, payload: &[u8]) -> Vec<Vec<
         let action = var_u32(&mut cur)?;
         let action = match action {
             0..=3 => action,
-            4 => 3,
             5 | 6 => 2,
-            _ => 1,
+            _ => return None,
         };
         let mut out = Vec::with_capacity(4);
         wire::write_varint(&mut out, old_id);

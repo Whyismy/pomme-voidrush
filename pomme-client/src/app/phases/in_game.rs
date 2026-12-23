@@ -258,6 +258,10 @@ pub struct GameState {
     /// Which container menu was open last frame (0 = survival inventory), to
     /// detect the close transition and send a container-close packet.
     pub container_was_open: Option<i32>,
+    /// A container whose screen another replaced without closing it.
+    pub unseen_container: Option<i32>,
+    /// The server's code of conduct is on screen, to be answered.
+    pub code_of_conduct: bool,
     /// Active survival click-drag (button + slots covered), if any.
     pub inv_drag: Option<(azalea_inventory::operations::QuickCraftKind, Vec<u16>)>,
     /// Last survival left click (slot, time) for double-click detection.
@@ -427,8 +431,11 @@ pub struct GameState {
     pub position_send_counter: u32,
     pub options_from_game: bool,
     pub last_render_distance: u32,
-    pub last_chat_visibility: crate::ui::chat::ChatVisibilitySetting,
-    pub last_chat_colors: bool,
+    /// Vanilla `ClientPacketListener.remoteClientInformation`: what was sent
+    /// since the last login. The configuration phase's doesn't count, so the
+    /// first options save after a join always sends it.
+    remote_client_information:
+        Option<azalea_protocol::common::client_information::ClientInformation>,
     pub last_skin_options: crate::ui::menu::SkinOptions,
     pub server_render_distance: u32,
     pub server_simulation_distance: u32,
@@ -622,8 +629,7 @@ impl GameState {
         resource_packs: Option<&ResourcePackManager>,
         render_distance: u32,
         singleplayer: bool,
-        chat_options: crate::ui::chat::ChatOptions,
-        skin_options: crate::ui::menu::SkinOptions,
+        options: &crate::net::ClientOptions,
         block_definitions: Rc<BlockDefinitions>,
         protocol: i32,
     ) -> Self {
@@ -660,9 +666,8 @@ impl GameState {
             client_loaded: false,
             options_from_game: false,
             last_render_distance: render_distance,
-            last_chat_visibility: chat_options.visibility,
-            last_chat_colors: chat_options.colors,
-            last_skin_options: skin_options,
+            remote_client_information: None,
+            last_skin_options: options.skin,
             server_render_distance: 0,
             server_simulation_distance: 0,
             item_entity_store: ItemEntityStore::new(),
@@ -738,6 +743,8 @@ impl GameState {
             cursor_item: azalea_inventory::ItemStack::Empty,
             open_container: None,
             container_was_open: None,
+            unseen_container: None,
+            code_of_conduct: false,
             inv_drag: None,
             inv_last_click: None,
             bundle_selection: None,
@@ -766,7 +773,7 @@ impl GameState {
             item_activation: None,
             chat: {
                 let mut chat = ChatState::new();
-                chat.set_options(chat_options);
+                chat.set_options(options.chat);
                 chat
             },
             server_dialog: None,
@@ -1512,54 +1519,100 @@ impl GameState {
         ]);
     }
 
-    /// Whether the chat or skin options `ClientInformation` carries differ
-    /// from the last ones sent.
-    fn client_options_changed(
-        &self,
-        chat_options: crate::ui::chat::ChatOptions,
-        skin_options: crate::ui::menu::SkinOptions,
-    ) -> bool {
-        self.last_chat_visibility != chat_options.visibility
-            || self.last_chat_colors != chat_options.colors
-            || self.last_skin_options != skin_options
-    }
-
+    /// Vanilla `ClientPacketListener.broadcastClientInformation`: tells the
+    /// server the settings, unless it has been told the same.
     pub fn sync_client_information(
         &mut self,
         connection: &ConnectionHandle,
         render_distance: u32,
-        chat_options: crate::ui::chat::ChatOptions,
-        skin_options: crate::ui::menu::SkinOptions,
+        options: &crate::net::ClientOptions,
     ) {
-        let render_changed = self.last_render_distance != render_distance;
-        let options_changed = self.client_options_changed(chat_options, skin_options);
         self.last_render_distance = render_distance;
-        self.last_chat_visibility = chat_options.visibility;
-        self.last_chat_colors = chat_options.colors;
-        self.last_skin_options = skin_options;
-        if render_changed {
-            tracing::info!("Render distance changed to {render_distance}");
+        self.last_skin_options = options.skin;
+        let information = crate::net::client_information(render_distance as u8, options);
+        if self.remote_client_information.as_ref() == Some(&information) {
+            return;
         }
-        if options_changed {
-            tracing::info!(
-                visibility = ?chat_options.visibility,
-                colors = chat_options.colors,
-                skin = ?skin_options,
-                "Client information options changed"
-            );
-        }
-
+        tracing::info!(?information, "Client information sent");
+        self.remote_client_information = Some(information.clone());
         connection
             .packet_tx
             .send(ServerboundGamePacket::ClientInformation(
                 ServerboundClientInformation {
-                    client_information: crate::net::client_information(
-                        render_distance as u8,
-                        chat_options,
-                        skin_options,
-                    ),
+                    client_information: information,
                 },
             ));
+    }
+
+    /// Vanilla's fresh `LocalPlayer`, which has sent nothing yet. One that
+    /// keeps the old one's entity data (a dimension change) also keeps the
+    /// input and sprint last sent, `handleRespawn`'s `createPlayer`.
+    pub fn reset_sent_state(&mut self, keep_input: bool) {
+        if !keep_input {
+            self.last_sent_input = PlayerInputState::default();
+        }
+        self.was_sprinting = keep_input && self.player.sprinting;
+        self.last_sent_pos = Position::default();
+        self.last_sent_look_dir = LookDirection::default();
+        self.last_sent_on_ground = false;
+        self.last_sent_horizontal_collision = false;
+        self.position_send_counter = 0;
+    }
+
+    /// Vanilla `setScreen` replacing whatever screen is up with one of the
+    /// game's own (the death or level loading screen): a sign being written
+    /// is sent off (`AbstractSignEditScreen.removed`), and a container stays
+    /// the player's open menu, unseen, until [`Self::close_unseen_container`].
+    pub fn replace_screens(&mut self, connection: &ConnectionHandle) {
+        self.paused = false;
+        self.options_from_game = false;
+        if let Some(container) = &self.open_container {
+            self.unseen_container = Some(container.id);
+        }
+        self.close_menu();
+        self.close_creative_inventory();
+        self.container_was_open = None;
+        self.chat
+            .close(crate::ui::chat::ChatExitReason::Interrupted);
+        self.game_mode_switcher = None;
+        if let Some(edit) = self.sign_edit.take() {
+            send_sign(edit, connection);
+        }
+        self.book_view = None;
+        self.book_edit = None;
+        self.advancements_ui = None;
+        self.stats_ui = None;
+        self.game_master_ui = None;
+        self.server_dialog = None;
+    }
+
+    /// `handleRespawn`'s `closeContainer`: the container still open when the
+    /// player is replaced is closed first, and the server told.
+    pub fn close_unseen_container(&mut self, connection: &ConnectionHandle) {
+        let open = self.open_container.as_ref().map(|c| c.id);
+        if let Some(container_id) = open.or(self.unseen_container.take()) {
+            use azalea_protocol::packets::game::s_container_close::ServerboundContainerClose;
+            connection
+                .packet_tx
+                .send(ServerboundGamePacket::ContainerClose(
+                    ServerboundContainerClose { container_id },
+                ));
+        }
+        self.close_menu();
+        self.container_was_open = None;
+        self.unseen_container = None;
+    }
+
+    /// Vanilla `clearClientLevel`: what belonged to the connection's last
+    /// level and player goes without a word to the server.
+    pub fn leave_level(&mut self, connection: &ConnectionHandle) {
+        self.replace_screens(connection);
+        self.unseen_container = None;
+        self.remote_client_information = None;
+        self.code_of_conduct = false;
+        self.dead = false;
+        self.reset_death_screen();
+        self.reset_sent_state(false);
     }
 
     /// Marks a whole column for remeshing as new content.
@@ -2056,6 +2109,19 @@ enum ResultKind {
     ChunkLoad,
 }
 
+/// What was written on a sign, however its screen was closed
+/// (`AbstractSignEditScreen.removed`).
+fn send_sign(edit: crate::ui::sign_edit::SignEditState, connection: &ConnectionHandle) {
+    use azalea_protocol::packets::game::s_sign_update::ServerboundSignUpdate;
+    connection
+        .packet_tx
+        .send(ServerboundGamePacket::SignUpdate(ServerboundSignUpdate {
+            pos: edit.pos.into(),
+            is_front_text: edit.front,
+            lines: edit.into_lines(),
+        }));
+}
+
 fn handle_chat_ui_action(
     action: ChatUiAction,
     core: &mut AppCore,
@@ -2082,6 +2148,18 @@ fn handle_chat_ui_action(
             connection
                 .packet_tx
                 .send_raw(crate::net::chat::encode_outbound_command(&command));
+        }
+        ChatUiAction::Custom { id, .. }
+            if game.code_of_conduct && id == crate::ui::server_dialog::ACCEPT_CONDUCT =>
+        {
+            game.code_of_conduct = false;
+            connection.packet_tx.accept_code_of_conduct();
+        }
+        ChatUiAction::Custom { id, .. }
+            if game.code_of_conduct && id == crate::ui::server_dialog::DECLINE_CONDUCT =>
+        {
+            game.code_of_conduct = false;
+            core.pending_leave = true;
         }
         ChatUiAction::Custom { id, payload } => connection.packet_tx.send_custom_click(id, payload),
         // The chat screen stays as the dialog's `previousScreen`.
@@ -2379,24 +2457,14 @@ fn apply_render_distance(
     rd: u32,
 ) {
     core.menu.set_bench_render_distance(rd);
-    game.sync_client_information(
-        connection,
-        rd,
-        core.menu.chat_options,
-        core.menu.skin_options(),
-    );
+    game.sync_client_information(connection, rd, &core.menu.client_options());
 }
 
 /// Puts back the render distance the chunk-load benchmark replaced, on the
 /// server too.
 fn end_chunk_load(core: &mut AppCore, game: &mut GameState, connection: &ConnectionHandle) {
     if let Some(rd) = core.menu.restore_bench_render_distance() {
-        game.sync_client_information(
-            connection,
-            rd,
-            core.menu.chat_options,
-            core.menu.skin_options(),
-        );
+        game.sync_client_information(connection, rd, &core.menu.client_options());
     }
 }
 
@@ -2773,7 +2841,8 @@ fn tick_rain_particles(core: &AppCore, game: &mut GameState, camera: glam::DVec3
     let [cx, cy, cz] = [camera.x, camera.y, camera.z].map(|c| c.floor() as i32);
     let min_y = game.chunk_store.min_y();
     let mut last = None;
-    for _ in 0..(100.0 * rain * rain) as i32 {
+    let halved = core.menu.particles == crate::particle::ParticleLevel::Decreased;
+    for _ in 0..(100.0 * rain * rain) as i32 / if halved { 2 } else { 1 } {
         let x = cx + fastrand::i32(0..21) - 10;
         let z = cz + fastrand::i32(0..21) - 10;
         let surface = game.chunk_store.motion_blocking_height(x, z);
@@ -2812,7 +2881,9 @@ fn tick_rain_particles(core: &AppCore, game: &mut GameState, camera: glam::DVec3
             || data.id() == "magma_block"
             || lit_campfire;
         let at = glam::DVec3::new(f64::from(x) + fx, f64::from(y) + top, f64::from(z) + fz);
-        game.particle_store.add_rain_splash(at, smoke);
+        if core.menu.particles != crate::particle::ParticleLevel::Minimal {
+            game.particle_store.add_rain_splash(at, smoke);
+        }
     }
     let Some((x, y, z)) = last else {
         return;
@@ -2905,6 +2976,7 @@ pub fn update_game(
     gfx.renderer
         .set_menu_blur_radius(core.menu.menu_background_blurriness);
     game.chat.set_options(core.menu.chat_options);
+    game.particle_store.level = core.menu.particles;
 
     // Vanilla pauseIfInactive: losing OS focus for more than half a second
     // with no screen open pauses the game, which also releases the cursor
@@ -2931,6 +3003,9 @@ pub fn update_game(
         core.drain_network_events(connection, None, &mut gfx.renderer, &gfx.window, game);
     if let Some((host, port)) = core.pending_transfer.take() {
         return GameUpdateResult::Transfer { host, port };
+    }
+    if std::mem::take(&mut core.pending_leave) {
+        return GameUpdateResult::ManualDisconnect;
     }
     if let Some(reason) = disconnect_reason {
         return GameUpdateResult::Disconnected { reason };
@@ -3030,7 +3105,7 @@ pub fn update_game(
         if game.dead && !has_screen {
             match crate::app::core::death_route(game.show_death_screen) {
                 crate::app::core::DeathRoute::ShowDeathScreen => {
-                    core.open_death_screen(&gfx.window, game, None);
+                    core.open_death_screen(&gfx.window, connection, game, None);
                 }
                 crate::app::core::DeathRoute::Respawn => core.send_respawn(connection, game),
             }
@@ -4222,14 +4297,7 @@ pub fn update_game(
     if game.sign_edit.as_ref().is_some_and(|edit| edit.finished())
         && let Some(edit) = game.sign_edit.take()
     {
-        use azalea_protocol::packets::game::s_sign_update::ServerboundSignUpdate;
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::SignUpdate(ServerboundSignUpdate {
-                pos: edit.pos.into(),
-                is_front_text: edit.front,
-                lines: edit.into_lines(),
-            }));
+        send_sign(edit, connection);
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
 
@@ -7053,17 +7121,12 @@ pub fn update_game(
         PauseAction::None => {}
     }
 
-    // Vanilla `Options.broadcastOptions`, which sends only what changed.
-    let (chat_options, skin_options) = (core.menu.chat_options, core.menu.skin_options());
-    if core.menu.take_options_saved()
-        && (core.menu.render_distance != game.last_render_distance
-            || game.client_options_changed(chat_options, skin_options))
-    {
+    // Vanilla `Options.broadcastOptions`.
+    if core.menu.take_options_saved() && !game.configuring {
         game.sync_client_information(
             connection,
             core.menu.render_distance,
-            chat_options,
-            skin_options,
+            &core.menu.client_options(),
         );
     }
     if game.options_from_game {

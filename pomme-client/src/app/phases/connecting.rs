@@ -54,6 +54,9 @@ pub fn update_connecting(
     if let Some((host, port)) = core.pending_transfer.take() {
         return ConnectingUpdateResult::Transfer { host, port };
     }
+    if std::mem::take(&mut core.pending_leave) {
+        return ConnectingUpdateResult::ManualDisconnect;
+    }
     if let Some(reason) = disconnect_reason {
         return ConnectingUpdateResult::Disconnected { reason };
     }

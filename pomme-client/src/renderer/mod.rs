@@ -1808,15 +1808,16 @@ impl Renderer {
     }
 
     /// Swaps in the assets [`Self::begin_asset_reload`] prepared once they're
-    /// ready: `true` when it did (or the preparation failed, keeping the old
-    /// ones), `false` while it's still working or none was started.
-    pub fn finish_asset_reload(&mut self) -> bool {
+    /// ready: `Some(true)` when it did, `Some(false)` when the preparation
+    /// failed, keeping the old ones, and `None` while it's still working or
+    /// none was started.
+    pub fn finish_asset_reload(&mut self) -> Option<bool> {
         if !self
             .pending_reload
             .as_ref()
             .is_some_and(|h| h.is_finished())
         {
-            return false;
+            return None;
         }
         match self
             .pending_reload
@@ -1824,10 +1825,17 @@ impl Renderer {
             .map(std::thread::JoinHandle::join)
         {
             Some(Ok(prepared)) => self.apply_assets(prepared),
-            Some(Err(_)) => tracing::error!("The asset reload panicked; keeping the old assets"),
-            None => {}
+            _ => {
+                tracing::error!("The asset reload panicked; keeping the old assets");
+                return Some(false);
+            }
         }
-        true
+        Some(true)
+    }
+
+    /// Whether a reload begun hasn't been finished.
+    pub fn reloading_assets(&self) -> bool {
+        self.pending_reload.is_some()
     }
 
     /// The render-thread half of a reload: uploads what [`prepare_assets`]

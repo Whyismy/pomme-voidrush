@@ -58,6 +58,22 @@ const EDIT_TEXT: [f32; 4] = common::rgb(0xe0e0e0);
 /// screen counts.
 const BUTTON_ACTIVE_AFTER: u32 = 5 * 20;
 
+/// The code of conduct's answers, custom click actions kept from the server.
+pub const ACCEPT_CONDUCT: &str = "pomme:accept_code_of_conduct";
+pub const DECLINE_CONDUCT: &str = "pomme:decline_code_of_conduct";
+
+fn compound<const N: usize>(fields: [(&str, NbtTag); N]) -> NbtTag {
+    let mut out = NbtCompound::new();
+    for (key, value) in fields {
+        out.insert(key, value);
+    }
+    NbtTag::Compound(out)
+}
+
+fn translated(key: &str) -> NbtTag {
+    compound([("translate", NbtTag::String(key.into()))])
+}
+
 #[derive(Clone, Debug)]
 pub enum DialogReference {
     /// A `Holder<Dialog>`: a registry key or an inline dialog.
@@ -69,6 +85,39 @@ impl DialogReference {
     /// A dialog sent inline (`Holder.Direct`) rather than by registry id.
     pub fn inline(nbt: &NbtCompound) -> Self {
         Self::Holder(DialogHolder::Nbt(NbtTag::Compound(nbt.clone())))
+    }
+
+    /// Vanilla `CodeOfConductScreen`, laid out as a dialog; its buttons are
+    /// [`ACCEPT_CONDUCT`] and [`DECLINE_CONDUCT`].
+    // TODO: vanilla's "do not notify again for this code of conduct".
+    pub fn code_of_conduct(text: &str) -> Self {
+        let button = |key: &str, id: &str| {
+            compound([
+                ("label", translated(key)),
+                (
+                    "action",
+                    compound([
+                        ("type", NbtTag::String("minecraft:custom".into())),
+                        ("id", NbtTag::String(id.into())),
+                    ]),
+                ),
+            ])
+        };
+        Self::Holder(DialogHolder::Nbt(compound([
+            ("type", NbtTag::String("minecraft:confirmation".into())),
+            ("title", translated("multiplayer.codeOfConduct.title")),
+            ("can_close_with_escape", NbtTag::Byte(0)),
+            (
+                "body",
+                compound([
+                    ("type", NbtTag::String("minecraft:plain_message".into())),
+                    ("contents", NbtTag::String(text.into())),
+                    ("width", NbtTag::Int(400)),
+                ]),
+            ),
+            ("yes", button("gui.acknowledge", ACCEPT_CONDUCT)),
+            ("no", button("gui.back", DECLINE_CONDUCT)),
+        ])))
     }
 }
 
@@ -3351,5 +3400,31 @@ mod tests {
         )]));
         assert_eq!(list_labels(&registry, "#quick_actions".into()), ["Second"]);
         assert!(ServerDialogState::open(DialogReference::ProtocolId(2), &registry, &[]).is_ok());
+    }
+
+    #[test]
+    fn the_code_of_conduct_asks_for_an_answer() {
+        let mut dialog = ServerDialogState::open(
+            DialogReference::code_of_conduct("Be kind."),
+            &DialogRegistry::default(),
+            &[],
+        )
+        .unwrap();
+        // Escape is no answer.
+        assert!(dialog.handle_escape().is_none());
+        assert!(dialog.is_dialog());
+        let DialogMode::Dialog(data) = &dialog.mode else {
+            unreachable!()
+        };
+        let DialogKind::Confirmation { yes, no } = &data.kind else {
+            panic!("a confirmation");
+        };
+        for (button, id) in [(yes, ACCEPT_CONDUCT), (no, DECLINE_CONDUCT)] {
+            let action = dialog.bind_action(button.action.as_ref().expect("an action"));
+            assert!(
+                matches!(&action, Some(ClickEvent::Custom { id: sent, .. }) if sent == id),
+                "{action:?}"
+            );
+        }
     }
 }

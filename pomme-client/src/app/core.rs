@@ -17,6 +17,7 @@ use crate::app::input::{Action, InputState, STICK_MOVEMENT_THRESHOLD};
 use crate::app::level_load::ReadyInputs;
 use crate::app::phases::in_game::GameState;
 use crate::app::phases::{ConnectionPhase, Gfx};
+use crate::app::server_packs::{PackDownload, PackRequest, PackWork, ServerPacks};
 use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
 use crate::assets::AssetIndex;
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
@@ -30,24 +31,19 @@ use crate::player::LocalPlayer;
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::renderer::Renderer;
 use crate::renderer::chunk::mesh_source::MeshSource;
-use crate::resource_pack::ResourcePackManager;
+use crate::resource_pack::{PackError, ResourcePackManager};
 use crate::ui::menu::{
     CREDITS_KEY_CTRL_L, CREDITS_KEY_CTRL_R, CREDITS_KEY_SPACE, CREDITS_KEY_UP, MainMenu, MenuInput,
 };
+use crate::ui::server_dialog::DialogReference;
 use crate::ui::text::InlineObject;
 use crate::user::UserData;
 use crate::world::block::block_registry::BlockDefinitions;
 use crate::world::chunk::ChunkStore;
 use crate::world::environment::EnvironmentProbe;
 
-pub struct PendingPackDownload {
-    pub id: uuid::Uuid,
-    pub required: bool,
-    pub hash: String,
-    pub handle: std::thread::JoinHandle<PackDownloadResult>,
-}
-
-pub type PackDownloadResult = Result<std::path::PathBuf, crate::resource_pack::PackError>;
+/// A batch of pack downloads, one after the other on a worker thread.
+type PackDownloads = std::thread::JoinHandle<Vec<(uuid::Uuid, PackDownload)>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PlayerSkinSource {
@@ -987,9 +983,13 @@ pub struct AppCore {
     pub version: String,
     pub resource_packs: ResourcePackManager,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
-    pub pending_pack_download: Option<PendingPackDownload>,
+    /// The packs the server pushed, and the ones being fetched for them.
+    pub server_packs: ServerPacks,
+    pack_downloads: Option<(Vec<uuid::Uuid>, PackDownloads)>,
     /// The server a `transfer` packet named, until the phase acts on it.
     pub pending_transfer: Option<(String, u16)>,
+    /// The player declined the server's code of conduct: leave it.
+    pub pending_leave: bool,
     /// Vanilla `seenInsecureChatWarning`: the unverified-chat toast has
     /// been shown since the menu was last left.
     pub seen_insecure_chat_warning: bool,
@@ -997,9 +997,6 @@ pub struct AppCore {
     /// meanwhile; and the share of it the bar shows, eased toward it.
     pub pack_progress: Option<Arc<crate::resource_pack::PackProgress>>,
     pub pack_bar: f32,
-    /// Server packs applied whose assets are still preparing off the render
-    /// thread; each is acknowledged once they're swapped in.
-    pending_pack_acks: Vec<uuid::Uuid>,
     /// The sound events a live pack reload reads alongside its assets.
     pending_sounds: Option<std::thread::JoinHandle<crate::audio::SoundsIndex>>,
     pub asset_index: Option<AssetIndex>,
@@ -1177,10 +1174,11 @@ impl AppCore {
             version,
             resource_packs,
             block_definitions: Rc::new(BlockDefinitions::new()),
-            pending_pack_download: None,
+            server_packs: ServerPacks::default(),
+            pack_downloads: None,
+            pending_leave: false,
             pack_progress: None,
             pack_bar: 0.0,
-            pending_pack_acks: Vec::new(),
             pending_transfer: None,
             seen_insecure_chat_warning: false,
             pending_sounds: None,
@@ -1377,28 +1375,16 @@ impl AppCore {
     pub(crate) fn open_death_screen(
         &mut self,
         window: &Window,
+        connection: &ConnectionHandle,
         game: &mut GameState,
         message: Option<String>,
     ) {
         // Minecraft.setScreen(DeathScreen) replaces the current screen, which
         // runs the options screen's removed() and saves.
-        game.paused = false;
-        game.options_from_game = false;
         self.menu.flush_settings(&self.input.key_bindings);
-        game.close_menu();
-        game.close_creative_inventory();
-        game.chat
-            .close(crate::ui::chat::ChatExitReason::Interrupted);
-        game.game_mode_switcher = None;
-        game.sign_edit = None;
-        game.book_view = None;
-        game.book_edit = None;
-        game.advancements_ui = None;
-        game.stats_ui = None;
-        game.game_master_ui = None;
+        game.replace_screens(connection);
         game.tracking_emitters.clear();
         game.item_activation = None;
-        game.server_dialog = None;
 
         if let Some(message) = message {
             game.death_message = message;
@@ -1811,28 +1797,87 @@ impl AppCore {
         Some((label, self.pack_bar))
     }
 
-    /// A server's resource pack, to fetch on a worker thread: what a pack
-    /// push starts, in configuration or in play.
-    pub fn push_resource_pack(
-        &mut self,
-        id: uuid::Uuid,
-        url: String,
-        hash: String,
-        required: bool,
-    ) {
-        tracing::info!("Resource pack push: {id} url={url} required={required}");
+    /// Fetches `requests` on a worker thread, one after the other.
+    fn begin_pack_downloads(&mut self, requests: Vec<PackRequest>) {
         let cache_dir = self.resource_packs.server_cache_dir().to_path_buf();
         let progress = Arc::new(crate::resource_pack::PackProgress::default());
         self.pack_progress = Some(Arc::clone(&progress));
         self.pack_bar = 0.0;
-        self.pending_pack_download = Some(PendingPackDownload {
-            id,
-            required,
-            hash: hash.clone(),
-            handle: std::thread::spawn(move || {
-                ResourcePackManager::download_server_pack(&cache_dir, &url, &hash, &progress)
-            }),
+        let ids = requests.iter().map(|r| r.id).collect();
+        let handle = std::thread::spawn(move || {
+            requests
+                .into_iter()
+                .map(|PackRequest { id, url, hash }| {
+                    let fetched = ResourcePackManager::download_server_pack(
+                        &cache_dir, &url, &hash, &progress,
+                    );
+                    let result = match fetched {
+                        Ok(dir) => PackDownload::Fetched { dir: Some(dir) },
+                        Err(e @ PackError::Extract(_)) => {
+                            tracing::error!("Resource pack {id} is no pack: {e}");
+                            PackDownload::Fetched { dir: None }
+                        }
+                        Err(e) => {
+                            tracing::error!("Resource pack {id} failed: {e}");
+                            PackDownload::Failed
+                        }
+                    };
+                    (id, result)
+                })
+                .collect()
         });
+        self.pack_downloads = Some((ids, handle));
+    }
+
+    /// Runs the server's packs along: ended downloads and reloads, what is to
+    /// start next, and the answers for the server.
+    fn update_server_packs(
+        &mut self,
+        connection: &ConnectionHandle,
+        game: &mut GameState,
+        renderer: &mut Renderer,
+    ) {
+        if let Some((ids, handle)) = self
+            .pack_downloads
+            .take_if(|(_, handle)| handle.is_finished())
+        {
+            let results = handle.join().unwrap_or_else(|_| {
+                tracing::error!("The resource pack download panicked");
+                ids.into_iter()
+                    .map(|id| (id, PackDownload::Failed))
+                    .collect()
+            });
+            self.server_packs.downloaded(results);
+        }
+        if let Some(reloaded) = renderer.finish_asset_reload() {
+            self.pack_progress = None;
+            self.finish_live_resource_reload(game, renderer);
+            self.server_packs.reloaded(reloaded);
+        }
+        match self.server_packs.tick() {
+            Some(PackWork::Download(requests)) => self.begin_pack_downloads(requests),
+            Some(PackWork::Reload(packs)) => {
+                self.resource_packs.set_server_packs(&packs);
+                self.begin_live_resource_reload(renderer);
+                if !renderer.reloading_assets() {
+                    // It couldn't be started.
+                    self.server_packs.reloaded(false);
+                }
+            }
+            // The download failed: nothing is loading any more.
+            None if self.pack_downloads.is_none() && !renderer.reloading_assets() => {
+                self.pack_progress = None;
+            }
+            None => {}
+        }
+        self.answer_pack_pushes(connection);
+    }
+
+    fn answer_pack_pushes(&mut self, connection: &ConnectionHandle) {
+        for (id, status) in self.server_packs.take_responses() {
+            tracing::info!("Resource pack {id}: {status:?}");
+            connection.packet_tx.pack_status(id, status);
+        }
     }
 
     /// Starts rebuilding the assets for a pack change in game: they prepare
@@ -1922,6 +1967,9 @@ impl AppCore {
     }
 
     pub fn clear_server_resource_packs(&mut self, renderer: &mut Renderer) {
+        self.server_packs.clear();
+        self.pack_downloads = None;
+        self.pack_progress = None;
         if self.resource_packs.clear_server_packs() {
             self.reload_pack_assets(renderer);
         }
@@ -2567,6 +2615,7 @@ impl AppCore {
                     // Vanilla closes whatever menu is open regardless of the
                     // packet's container id.
                     game.close_menu();
+                    game.unseen_container = None;
                     // The server initiated the close; don't echo one back.
                     game.container_was_open = None;
                     self.apply_cursor_grab(window, Some(game));
@@ -3853,6 +3902,7 @@ impl AppCore {
                     game.hardcore = hardcore;
                     game.online_mode = online_mode;
                     game.show_death_screen = show_death_screen;
+                    game.reset_sent_state(false);
                     // The fresh LocalPlayer starts from supplier defaults.
                     game.player.attributes = AttributeMap::player();
                     sync_player_attribute_mirrors(&mut game.player, |_| false);
@@ -3861,10 +3911,14 @@ impl AppCore {
                     // app-wide input state, so a reconnect would otherwise
                     // report the last session's slot.
                     self.input.set_selected_slot(0);
+                    // The game mode is new too, and with it the slot the
+                    // server was last told of and the block sequence.
+                    game.interaction = crate::player::interaction::InteractionState::new();
                     game.start_level_load();
                     // `startWaitingForNewLevel` swaps in the level-loading
                     // screen, replacing a configuration-phase dialog.
                     game.configuring = false;
+                    game.code_of_conduct = false;
                     game.server_dialog = None;
                     self.apply_cursor_grab(window, Some(game));
                 }
@@ -3914,22 +3968,16 @@ impl AppCore {
                     }
                     game.dead = false;
                     game.set_camera(None);
-                    // `startWaitingForNewLevel` replaces an open dialog here too.
-                    game.server_dialog = None;
+                    game.close_unseen_container(connection);
+                    // `startWaitingForNewLevel`'s loading screen replaces
+                    // whatever is up here too.
+                    self.menu.flush_settings(&self.input.key_bindings);
+                    game.replace_screens(connection);
                     game.start_level_load();
+                    game.reset_sent_state(keep_entity_data);
                     game.player.reset_for_respawn(keep_entity_data);
                     sync_respawn_attributes(&mut game.player, keep_attribute_modifiers);
                     game.interaction.reset_player_transients_for_respawn();
-                    // A fresh LocalPlayer gets a fresh KeyboardInput and packet
-                    // baselines even when bit 2 keeps its entity data, so a kept
-                    // sprint flag re-sends START_SPRINTING next tick as vanilla does.
-                    game.last_sent_input = PlayerInputState::default();
-                    game.was_sprinting = false;
-                    game.last_sent_pos = Position::default();
-                    game.last_sent_look_dir = LookDirection::default();
-                    game.last_sent_on_ground = false;
-                    game.last_sent_horizontal_collision = false;
-                    game.position_send_counter = 0;
                     game.reset_death_screen();
                     self.apply_cursor_grab(window, Some(game));
                 }
@@ -3939,7 +3987,7 @@ impl AppCore {
                     }
                     match death_route(game.show_death_screen) {
                         DeathRoute::ShowDeathScreen => {
-                            self.open_death_screen(window, game, Some(message));
+                            self.open_death_screen(window, connection, game, Some(message));
                         }
                         DeathRoute::Respawn => {
                             game.death_message = message;
@@ -3953,16 +4001,22 @@ impl AppCore {
                     url,
                     hash,
                     required,
-                } => self.push_resource_pack(id, url, hash, required),
-                NetworkEvent::ResourcePackPop { id } => {
-                    // A server may pop an id it already popped, or never pushed.
-                    let removed = match id {
-                        Some(id) => self.resource_packs.remove_server_pack(&id),
-                        None => self.resource_packs.clear_server_packs(),
-                    };
-                    if removed {
-                        self.begin_live_resource_reload(renderer);
-                    }
+                } => {
+                    tracing::info!("Resource pack push: {id} url={url} required={required}");
+                    self.server_packs.push(id, url, hash);
+                    self.answer_pack_pushes(connection);
+                }
+                NetworkEvent::ResourcePackPop { id } => self.server_packs.pop(id),
+                NetworkEvent::WinGame => {
+                    // TODO: roll the credits, and respawn once they're done.
+                    game.respawn_sent = false;
+                    self.send_respawn(connection, game);
+                }
+                NetworkEvent::ShowDeathScreen(show) => game.show_death_screen = show,
+                NetworkEvent::CodeOfConduct { text } => {
+                    game.code_of_conduct =
+                        game.open_server_dialog(DialogReference::code_of_conduct(&text));
+                    self.apply_cursor_grab(window, Some(game));
                 }
                 NetworkEvent::SessionRenewed { access_token } => {
                     // What this connection joined with is what the next
@@ -4005,9 +4059,10 @@ impl AppCore {
                     game.silent_entities.clear();
                     game.action_bar = None;
                     game.waypoints = crate::world::waypoints::WaypointMap::default();
-                    // `ServerReconfigScreen` replaces any dialog; the server
+                    // `ServerReconfigScreen` replaces any screen; the server
                     // links carry over.
-                    game.server_dialog = None;
+                    game.leave_level(connection);
+                    connection.packet_tx.level_left();
                     game.configuring = true;
                     game.reset_sleep_for_level_teardown();
                     self.clear_server_ui(game, renderer);
@@ -4015,8 +4070,6 @@ impl AppCore {
                 }
                 NetworkEvent::Disconnected { reason } => {
                     tracing::warn!("Disconnected: {reason}");
-                    // Nothing to acknowledge to a server that's gone.
-                    self.pending_pack_acks.clear();
                     disconnect_reason = Some(reason);
                     self.clear_server_ui(game, renderer);
                 }
@@ -4046,74 +4099,7 @@ impl AppCore {
             }
         }
 
-        if let Some(pending) = &self.pending_pack_download
-            && pending.handle.is_finished()
-        {
-            let pending = self.pending_pack_download.take().unwrap();
-            let result = pending.handle.join();
-
-            use azalea_protocol::packets::game::s_resource_pack;
-            let action: Option<s_resource_pack::Action> = match result {
-                Err(_) => {
-                    tracing::error!("Resource pack {} thread panicked", pending.id);
-                    if pending.required {
-                        disconnect_reason = Some(
-                            "Required resource pack failed: thread panicked (internal error)"
-                                .into(),
-                        );
-                    }
-                    Some(s_resource_pack::Action::FailedDownload)
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("Resource pack {} failed: {e}", pending.id);
-                    if pending.required {
-                        disconnect_reason = Some(format!("Required resource pack failed: {e}"));
-                    }
-                    Some(s_resource_pack::Action::FailedDownload)
-                }
-                Ok(Ok(_path)) => {
-                    self.resource_packs
-                        .apply_server_pack(pending.id, &pending.hash);
-                    // Vanilla acknowledges SuccessfullyLoaded only after the
-                    // resources have been applied: the assets prepare off the
-                    // render thread and the reply waits for their swap.
-                    self.begin_live_resource_reload(renderer);
-                    self.pending_pack_acks.push(pending.id);
-                    None
-                }
-            };
-
-            if let Some(action) = action {
-                // It failed: nothing is loading any more.
-                self.pack_progress = None;
-                connection
-                    .packet_tx
-                    .send(ServerboundGamePacket::ResourcePack(
-                        s_resource_pack::ServerboundResourcePack {
-                            id: pending.id,
-                            action,
-                        },
-                    ));
-            }
-            self.menu.active_packs = self.resource_packs.active_pack_info();
-        }
-
-        if renderer.finish_asset_reload() {
-            self.pack_progress = None;
-            self.finish_live_resource_reload(game, renderer);
-            use azalea_protocol::packets::game::s_resource_pack;
-            for id in self.pending_pack_acks.drain(..) {
-                tracing::info!("Resource pack {id} loaded successfully");
-                connection
-                    .packet_tx
-                    .send(ServerboundGamePacket::ResourcePack(
-                        s_resource_pack::ServerboundResourcePack {
-                            id,
-                            action: s_resource_pack::Action::SuccessfullyLoaded,
-                        },
-                    ));
-            }
-        }
+        self.update_server_packs(connection, game, renderer);
 
         let player_chunk = game.player_chunk();
         enqueue_edits(game, &priority_remesh);

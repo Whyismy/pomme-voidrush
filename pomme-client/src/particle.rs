@@ -2296,7 +2296,47 @@ pub enum ParticleLook {
     Terrain(AtlasRegion, [f32; 3]),
 }
 
+/// Vanilla `ParticleStatus`, the Particles video setting. The server is told
+/// of it too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ParticleLevel {
+    #[default]
+    All,
+    Decreased,
+    Minimal,
+}
+
+impl ParticleLevel {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Decreased,
+            Self::Decreased => Self::Minimal,
+            Self::Minimal => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Decreased => "Decreased",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    /// `ClientLevel.calculateParticleLevel`, whether the setting leaves this
+    /// one particle out.
+    fn skips(self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Decreased => fastrand::u32(0..3) == 0,
+            Self::Minimal => true,
+        }
+    }
+}
+
 pub struct ParticleStore {
+    /// The Particles setting.
+    pub level: ParticleLevel,
     particles: Vec<Particle>,
     /// Spawned this tick; drained after live particles tick, so a particle's
     /// first physics tick is the tick after it spawns (vanilla
@@ -2323,6 +2363,7 @@ impl ParticleStore {
     ) -> Self {
         let sets = SpriteSets::load(&uv_map);
         Self {
+            level: ParticleLevel::default(),
             particles: Vec::new(),
             pending: Vec::new(),
             seeds: Vec::new(),
@@ -2520,6 +2561,9 @@ impl ParticleStore {
                 -fastrand::f64() * 0.6 - 0.3,
                 0.6,
             );
+            if self.level.skips() {
+                continue;
+            }
             let p = rot_y(rot_x(p, x_rot), y_rot) + eye_pos;
             self.push(Particle::breaking_item(
                 p,
@@ -2549,6 +2593,9 @@ impl ParticleStore {
             return;
         }
         for _ in 0..8 {
+            if self.level.skips() {
+                continue;
+            }
             self.push(Particle::breaking_item(
                 p,
                 crumb_velocity(x_rot, y_rot),
@@ -2590,7 +2637,7 @@ impl ParticleStore {
                 1.0 + (rand() - 0.5) * 0.4,
             );
             let p = rot_y(p, body_rot) + dvec3(pos.x, eye_y + 1.0, pos.z);
-            if beyond_particle_range(camera_pos, p) {
+            if beyond_particle_range(camera_pos, p) || self.level.skips() {
                 continue;
             }
             self.push(Particle::breaking_item(
@@ -2639,13 +2686,10 @@ impl ParticleStore {
     }
 
     /// Vanilla `ClientLevel.doAddParticle`, then the type's `Provider`.
-    /// Pomme reports `ParticleStatus::All` in client information, so the
-    /// MINIMAL/DECREASED branches are unreachable and only the 32-block
-    /// camera cull applies.
     fn add_server_particle(&mut self, spawn: Spawn, pos: DVec3, vel: DVec3, camera_pos: DVec3) {
         use ServerParticleKind as K;
         if !(spawn.override_limiter || spawn.kind.override_limiter())
-            && beyond_particle_range(camera_pos, pos)
+            && (beyond_particle_range(camera_pos, pos) || self.level.skips())
         {
             return;
         }

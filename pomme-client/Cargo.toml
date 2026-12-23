@@ -76,6 +76,9 @@ azalea-buf = "0.16"
 # pomme replaced with net::conn; authentication goes straight to azalea-auth.
 azalea-protocol = { version = "0.16", default-features = false }
 azalea-crypto = "0.16"
+# DNS, as azalea-protocol has it; its own lookup keeps an SRV record's name to
+# itself.
+hickory-resolver = { version = "0.26.1", features = ["tokio", "system-config"] }
 azalea-auth = "0.16"
 azalea-entity = "0.16"
 azalea-block = "0.16"

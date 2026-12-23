@@ -86,6 +86,10 @@ struct Settings {
     #[serde(default = "default_true")]
     show_current_server: bool,
     #[serde(default = "default_true")]
+    allow_server_listing: bool,
+    #[serde(default)]
+    particles: crate::particle::ParticleLevel,
+    #[serde(default = "default_true")]
     skin_cape: bool,
     #[serde(default = "default_true")]
     skin_jacket: bool,
@@ -254,6 +258,8 @@ impl Default for Settings {
             framerate_to_800: true,
             show_online_status: true,
             show_current_server: true,
+            allow_server_listing: true,
+            particles: Default::default(),
             skin_cape: true,
             skin_jacket: true,
             skin_left_sleeve: true,
@@ -790,6 +796,8 @@ pub struct MainMenu {
     pub max_framerate: u32,
     pub show_online_status: bool,
     pub show_current_server: bool,
+    pub allow_server_listing: bool,
+    pub particles: crate::particle::ParticleLevel,
     pub master_volume: f32,
     /// Ctrl+M: every sound silenced, the volume sliders untouched, so
     /// unmuting comes back at the same volume. Saved with the options, so
@@ -957,6 +965,8 @@ impl MainMenu {
             max_framerate: settings.max_framerate,
             show_online_status: settings.show_online_status,
             show_current_server: settings.show_current_server,
+            allow_server_listing: settings.allow_server_listing,
+            particles: settings.particles,
             master_volume: settings.master_volume,
             sound_muted: settings.sound_muted,
             music_volume: settings.music_volume,
@@ -1227,6 +1237,8 @@ impl MainMenu {
                 framerate_to_800: true,
                 show_online_status: self.show_online_status,
                 show_current_server: self.show_current_server,
+                allow_server_listing: self.allow_server_listing,
+                particles: self.particles,
                 master_volume: self.master_volume,
                 music_volume: self.music_volume,
                 jukebox_volume: self.jukebox_volume,
@@ -1278,6 +1290,28 @@ impl MainMenu {
             right_pants: self.skin_right_pants,
             hat: self.skin_hat,
             main_hand_right: self.skin_main_hand_right,
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn set_skin_options(&mut self, skin: SkinOptions) {
+        self.skin_cape = skin.cape;
+        self.skin_jacket = skin.jacket;
+        self.skin_left_sleeve = skin.left_sleeve;
+        self.skin_right_sleeve = skin.right_sleeve;
+        self.skin_left_pants = skin.left_pants;
+        self.skin_right_pants = skin.right_pants;
+        self.skin_hat = skin.hat;
+        self.skin_main_hand_right = skin.main_hand_right;
+    }
+
+    /// What a server is told of the settings, besides the render distance.
+    pub fn client_options(&self) -> crate::net::ClientOptions {
+        crate::net::ClientOptions {
+            chat: self.chat_options,
+            skin: self.skin_options(),
+            allow_listing: self.allow_server_listing,
+            particles: self.particles,
         }
     }
 
