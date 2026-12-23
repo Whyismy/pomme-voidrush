@@ -1157,9 +1157,8 @@ async fn game_loop(
             // server on a bounded pipe can deadlock; split the writer out.
             tokio::select! {
                 Some(out) = outbound_rx.recv() => {
-                    if let Some(frame) = outbound_frame(out, translation, &mut chat, &shared_tree)? {
-                        write_game_frame(&mut conn.writer, translation, frame).await?;
-                    }
+                    write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
+                        .await?;
                     continue;
                 }
                 Some(key_pair) = key_pair_rx.recv() => {
@@ -1244,11 +1243,8 @@ async fn game_loop(
                     // miss this ack; the next login resets the tracker anyway.
                     send_ordered(event_tx, NetworkEvent::Reconfiguring);
                     while let Ok(out) = outbound_rx.try_recv() {
-                        if let Some(frame) =
-                            outbound_frame(out, translation, &mut chat, &shared_tree)?
-                        {
-                            write_game_frame(&mut conn.writer, translation, frame).await?;
-                        }
+                        write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
+                            .await?;
                     }
                     if let Some(frame) = chat.flush_ack() {
                         write_game_frame(&mut conn.writer, translation, frame).await?;
@@ -1312,6 +1308,27 @@ async fn game_loop(
     }
 }
 
+/// Writes one queued outbound item.
+async fn write_outbound(
+    writer: &mut RawWriter,
+    out: Outbound,
+    translation: Option<&super::translate::Translation>,
+    chat: &mut ChatSender,
+    tree: &crate::net::commands::SharedCommandTree,
+) -> Result<(), ConnectionError> {
+    // Older versions have the hit point as it is, which the native packet
+    // packs, so theirs doesn't go by way of it.
+    if let Outbound::EntityClick(click) = &out
+        && let Some(frames) = translation.and_then(|t| t.entity_click_frames(click))
+    {
+        return write_frames(writer, frames).await;
+    }
+    if let Some(frame) = outbound_frame(out, translation, chat, tree)? {
+        write_game_frame(writer, translation, frame).await?;
+    }
+    Ok(())
+}
+
 /// The frame one queued outbound item writes, if any.
 fn outbound_frame(
     out: Outbound,
@@ -1334,6 +1351,7 @@ fn outbound_frame(
             Some(serialize_frame(&*packet)?)
         }
         Outbound::Raw(bytes) => Some(bytes),
+        Outbound::EntityClick(click) => Some(click.encode()),
         Outbound::ChatInput(input) => match chat.encode_input(&input, tree.lock().as_deref()) {
             Ok(frame) => Some(frame),
             Err(error) => {
@@ -1348,6 +1366,11 @@ fn outbound_frame(
         Outbound::ChatMark(mark) => chat.mark(*mark),
         Outbound::CustomClick { id, payload } => {
             custom_click_frame(Phase::Game, &id, payload.as_ref())
+        }
+        #[cfg(feature = "test-harness")]
+        Outbound::Trace(on) => {
+            crate::harness::trace::mark(on);
+            None
         }
     })
 }
@@ -1391,7 +1414,13 @@ async fn write_game_frame(
         Some(t) if t.translates_outbound() => t.translate_outbound_game_frame(frame),
         _ => vec![frame],
     };
+    write_frames(writer, frames).await
+}
+
+async fn write_frames(writer: &mut RawWriter, frames: Vec<Vec<u8>>) -> Result<(), ConnectionError> {
     for frame in frames {
+        #[cfg(feature = "test-harness")]
+        crate::harness::trace::record(&frame);
         writer.write(&frame).await?;
     }
     Ok(())

@@ -15,7 +15,7 @@ use azalea_protocol::packets::game::s_use_item::ServerboundUseItem;
 use azalea_protocol::packets::game::s_use_item_on::{BlockHit, ServerboundUseItemOn};
 use azalea_registry::HolderSet;
 use azalea_registry::builtin::{EntityKind, ItemKind};
-use glam::{DVec3, Vec3};
+use glam::DVec3;
 use pomme_protocol::wire;
 
 use crate::app::input::{self, InputState};
@@ -24,10 +24,11 @@ use crate::audio::{AudioEngine, CATEGORY_BLOCKS, CATEGORY_PLAYERS, SoundRef};
 use crate::entity::components::{LookDirection, Position};
 use crate::entity::{EntityStore, living_entity_dimensions};
 use crate::mob_effect::{ActiveMobEffects, MINING_FATIGUE};
-use crate::net::sender::PacketSender;
+use crate::net::sender::{EntityClick, PacketSender};
 use crate::particle::ParticleStore;
 use crate::physics::aabb::{self, Aabb, Axis, Face};
 use crate::physics::block_shape::{self, LocalBox};
+use crate::player::entity_use::{EntityUse, Thing, UseResult};
 use crate::player::inventory::item_resource_name;
 use crate::position::BlockPos;
 use crate::renderer::entity_model::spear::KineticTimings;
@@ -41,6 +42,8 @@ use crate::world::block::sound::block_sounds_for_id;
 use crate::world::chunk::ChunkStore;
 
 const DESTROY_COOLDOWN: u32 = 5;
+/// `Minecraft.missTime` while a screen is up.
+const SCREEN_MISS_TIME: u32 = 10000;
 const MISS_COOLDOWN: u32 = 10;
 const USE_DELAY: u32 = 4;
 const SWING_DURATION: i32 = 6;
@@ -63,6 +66,8 @@ pub struct BlockHitResult {
     pub block_pos: BlockPos,
     pub face: Direction,
     pub hit_point: DVec3,
+    /// The ray began inside the block's shape.
+    pub inside: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,9 +75,11 @@ pub struct EntityHitResult {
     pub entity_id: i32,
     pub location: DVec3,
     pub entity_pos: DVec3,
-    /// A use swings the arm: an `Interaction` entity's response flag, and
-    /// always for anything else.
-    pub swing_on_use: bool,
+    /// What it is, if not something living.
+    pub thing: Option<Thing>,
+    /// `Entity.hurtClient`: the client itself takes a hit on it as landed,
+    /// as only another player and what has no health do.
+    pub lands: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +99,16 @@ pub struct HandItem<'a> {
     pub worn: Worn<'a>,
 }
 
+/// The clicks a tick has to answer, and the player's state as of the last
+/// one, which is what vanilla goes by when it answers them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClickKeys {
+    pub attacks: u32,
+    pub uses: u32,
+    pub sneaking: bool,
+    pub sprinting: bool,
+}
+
 /// What a hand's swappable equippable would swap with, vanilla
 /// `Equippable.swapWithEquipmentSlot`'s worn stack.
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,15 +116,6 @@ pub struct Worn<'a> {
     pub stack: Option<&'a ItemStackData>,
     /// Held by a `prevent_armor_change` enchantment outside creative.
     pub locked: bool,
-}
-
-/// Vanilla `InteractionResult` as `startUseItem` reads it; `swing` is a
-/// `SwingSource.CLIENT` success.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum UseResult {
-    Success { swing: bool },
-    Pass,
-    Fail,
 }
 
 /// Last server-known state for a locally-predicted block change, matching
@@ -161,6 +169,11 @@ pub struct InteractionState {
     pub hands_busy: bool,
     seq: u32,
     carried_slot: u8,
+    /// The hotbar slot the player is on, which the server hears of at its
+    /// next use.
+    selected_slot: u8,
+    /// A use the player just let go of: the hand and how long it lasted.
+    released: Option<(InteractionHand, i32)>,
     last_teleport_seq: u32,
     pending_predictions: HashMap<BlockPos, ServerVerifiedState>,
     is_destroying: bool,
@@ -172,6 +185,9 @@ pub struct InteractionState {
     destroy_ticks: f32,
     destroy_delay: u32,
     miss_time: u32,
+    /// `Player.causeExtraKnockback`: a hit just landed that breaks the
+    /// attacker's run.
+    attack_slows: bool,
     use_delay: u32,
     /// A book and quill was just used in this hand: the client opens it to
     /// write in (`WritableBookItem.use`), which the frame takes up.
@@ -214,6 +230,8 @@ impl InteractionState {
             // a fresh inventory selects, so a join sends nothing until it
             // changes.
             carried_slot: 0,
+            selected_slot: 0,
+            released: None,
             last_teleport_seq: 0,
             pending_predictions: HashMap::new(),
             is_destroying: false,
@@ -227,6 +245,7 @@ impl InteractionState {
             destroy_ticks: 0.0,
             destroy_delay: 0,
             miss_time: 0,
+            attack_slows: false,
             use_delay: 0,
             open_book_edit: None,
             game_master: false,
@@ -524,6 +543,8 @@ impl InteractionState {
         food: u32,
         selected_slot: u8,
         hands: [HandItem; 2],
+        keys: ClickKeys,
+        use_entity: &dyn Fn(&EntityHitResult, InteractionHand) -> EntityUse,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
         eyes_in_water: bool,
@@ -533,15 +554,15 @@ impl InteractionState {
         let mut dirty_chunks = Vec::new();
         let held_stack = hands[0].stack;
 
-        // Vanilla `Minecraft.tick`: `rightClickDelay` first, then
-        // `gameMode.tick` syncs the carried slot.
+        self.selected_slot = selected_slot;
         if self.use_delay > 0 {
             self.use_delay -= 1;
         }
-        self.ensure_has_sent_carried_item(sender, selected_slot);
 
+        // With a screen up no key is read, and mining goes on as far as the
+        // server knows; the first tick after it lets go of both.
         if !input.is_cursor_captured() {
-            self.stop_destroying(sender);
+            self.miss_time = SCREEN_MISS_TIME;
             return dirty_chunks;
         }
 
@@ -549,13 +570,18 @@ impl InteractionState {
         // use, and `continueAttack` early-returns on `isUsingItem`.
         let using = self.using_item.is_some();
 
-        if !using && !self.hands_busy && input.action_just_pressed(input::Action::Destroy) {
+        for _ in 0..if using || self.hands_busy {
+            0
+        } else {
+            keys.attacks
+        } {
             self.start_attack(
                 block_registry,
                 chunks,
                 sender,
                 audio,
                 input,
+                keys,
                 player_pos,
                 on_ground,
                 creative,
@@ -577,16 +603,28 @@ impl InteractionState {
             if !input.performing_action(input::Action::Use) {
                 self.release_using_item(sender);
             }
-        } else if self.hands_busy {
-            // `startUseItem`: the click is spent, the hands being busy.
-            if input.action_just_pressed(input::Action::Use)
-                || (input.performing_action(input::Action::Use) && self.use_delay == 0)
+        }
+        // Each click in turn, then the key held down, unless a click has
+        // just begun to use the item.
+        let mut clicks = if using { 0 } else { keys.uses };
+        loop {
+            if clicks > 0 {
+                clicks -= 1;
+            } else if !input.performing_action(input::Action::Use)
+                || self.use_delay != 0
+                || self.using_item.is_some()
             {
-                self.use_delay = 4;
+                break;
             }
-        } else if input.action_just_pressed(input::Action::Use)
-            || (input.performing_action(input::Action::Use) && self.use_delay == 0)
-        {
+            if self.is_destroying {
+                // `startUseItem` returns before it sets the delay.
+                break;
+            }
+            if self.hands_busy {
+                // The click is spent, the hands being busy.
+                self.use_delay = USE_DELAY;
+                continue;
+            }
             let success = self.start_use_item(
                 block_registry,
                 sender,
@@ -599,7 +637,8 @@ impl InteractionState {
                 hands,
                 food,
                 creative,
-                input.performing_action(input::Action::Sneak),
+                keys.sneaking,
+                use_entity,
                 effects,
                 &mut dirty_chunks,
             );
@@ -651,7 +690,6 @@ impl InteractionState {
     /// Post-movement player state: `Player.aiStep` swings after
     /// `super.aiStep`, still ahead of LocalPlayer's input/movement packets.
     pub fn tick_player_state(&mut self, cursor_captured: bool, held_stack: Option<&ItemStackData>) {
-        // TODO: vanilla sets missTime = 10000 while a screen is open.
         if cursor_captured && self.miss_time > 0 {
             self.miss_time -= 1;
         }
@@ -722,6 +760,30 @@ impl InteractionState {
         (self.attack_strength_ticker as f32 / delay).clamp(0.0, 1.0)
     }
 
+    /// `Minecraft.startAttack` on a miss: the wait before the next swing,
+    /// which creative has none of (`MultiPlayerGameMode.hasMissTime`).
+    fn miss(&mut self, creative: bool) {
+        if !creative {
+            self.miss_time = MISS_COOLDOWN;
+        }
+    }
+
+    /// Whether `Player.attack` would push back what it hits, from the
+    /// client's side of it: enchantments are the server's to count.
+    fn knocks_back(&self, attributes: &AttributeMap, sprinting: bool) -> bool {
+        let strength =
+            (self.attack_strength_ticker as f32 + 0.5) / attack_strength_delay(attributes);
+        player_attribute(attributes, AttributeKind::AttackDamage) > 0.0
+            && (player_attribute(attributes, AttributeKind::AttackKnockback) > 0.0
+                || (sprinting && strength > 0.9))
+    }
+
+    /// Whether a hit since the last call has broken the attacker's run
+    /// (`Player.causeExtraKnockback`).
+    pub fn take_attack_slows(&mut self) -> bool {
+        std::mem::take(&mut self.attack_slows)
+    }
+
     /// Vanilla `Player.cannotAttackWithItem(stack, 0)` (the one call site
     /// passes no tolerance); the ratio is unclamped, unlike the scale.
     fn cannot_attack_with_item(
@@ -744,6 +806,7 @@ impl InteractionState {
         sender: &PacketSender,
         audio: &AudioEngine,
         input: &InputState,
+        keys: ClickKeys,
         player_pos: DVec3,
         on_ground: bool,
         creative: bool,
@@ -767,6 +830,7 @@ impl InteractionState {
         // jabs along its own reach whatever the crosshair is on, and the
         // server finds what it pierces (and gives Lunge's push).
         if let Some(weapon) = held_stack.and_then(stack_component::<PiercingWeapon>) {
+            self.sync_carried_slot(sender);
             sender.send_raw(wire::encode_stab());
             // `Player.stabAttack` resets only the attack strength: the
             // spear stays up through its jab (`resetOnlyAttackStrengthTicker`).
@@ -788,7 +852,7 @@ impl InteractionState {
         let hit = match self.target {
             None => {
                 // Vanilla `Minecraft.startAttack` MISS branch.
-                self.miss_time = MISS_COOLDOWN;
+                self.miss(creative);
                 self.reset_attack_strength();
                 self.swing(sender);
                 return;
@@ -799,7 +863,12 @@ impl InteractionState {
                 return;
             }
             Some(HitResult::Entity(hit)) => {
-                sender.send_raw(wire::encode_attack(hit.entity_id));
+                self.sync_carried_slot(sender);
+                sender.click_entity(EntityClick::Attack {
+                    entity_id: hit.entity_id,
+                    sneaking: keys.sneaking,
+                });
+                self.attack_slows |= hit.lands && self.knocks_back(attributes, keys.sprinting);
                 self.reset_attack_strength();
                 self.swing(sender);
                 let _ = input.weak_rumble_for_instant();
@@ -810,7 +879,7 @@ impl InteractionState {
 
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         if block_registry.block_state_data(state).is_air() {
-            self.miss_time = MISS_COOLDOWN;
+            self.miss(creative);
             self.reset_attack_strength();
             self.swing(sender);
             return;
@@ -879,6 +948,7 @@ impl InteractionState {
             return;
         }
 
+        self.sync_carried_slot(sender);
         self.continue_destroy_block(
             block_registry,
             hit,
@@ -917,6 +987,7 @@ impl InteractionState {
         food: u32,
         creative: bool,
         sneaking: bool,
+        use_entity: &dyn Fn(&EntityHitResult, InteractionHand) -> EntityUse,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
     ) -> bool {
@@ -931,21 +1002,21 @@ impl InteractionState {
         let suppress_block_use = sneaking && hands.iter().any(|h| h.stack.is_some());
         for (hand, held) in HANDS.into_iter().zip(hands) {
             let result = match self.target {
-                // One interact packet; the server does the rest (trading,
-                // feeding, leads, the villager head-shake).
-                // TODO: succeeding unconditionally is an approximation;
-                // vanilla falls through to `useItem` when the client-side
-                // `interactOn` returns PASS (e.g. eating while the crosshair
-                // rests on a passive mob).
+                // The server does what comes of it (trading, feeding, leads);
+                // the client works out only whether the click was spent.
                 Some(HitResult::Entity(hit)) => {
-                    sender.send_raw(wire::encode_interact(
-                        hit.entity_id,
-                        hand as u32,
-                        hit.location - hit.entity_pos,
+                    let used = use_entity(&hit, hand);
+                    self.sync_carried_slot(sender);
+                    sender.click_entity(EntityClick::Interact {
+                        entity_id: hit.entity_id,
+                        hand: hand as u32,
+                        location: hit.location - hit.entity_pos,
                         sneaking,
-                    ));
-                    UseResult::Success {
-                        swing: hit.swing_on_use,
+                        at: used.at,
+                    });
+                    match used.result {
+                        UseResult::Fail => UseResult::Pass,
+                        result => result,
                     }
                 }
                 Some(HitResult::Block(hit)) => self.use_item_on(
@@ -998,6 +1069,7 @@ impl InteractionState {
         player_aabb: Aabb,
         dirty_chunks: &mut Vec<BlockPos>,
     ) -> UseResult {
+        self.sync_carried_slot(sender);
         self.seq += 1;
         sender.send(ServerboundGamePacket::UseItemOn(ServerboundUseItemOn {
             hand,
@@ -1009,9 +1081,7 @@ impl InteractionState {
                     hit.hit_point.y,
                     hit.hit_point.z,
                 ),
-                // TODO: true when the ray started inside the shape, which
-                // scaffolding placement reads.
-                inside: false,
+                inside: hit.inside,
                 world_border: false,
             },
             seq: self.seq,
@@ -1066,6 +1136,7 @@ impl InteractionState {
         creative: bool,
         effects: &mut BreakEffects,
     ) -> UseResult {
+        self.sync_carried_slot(sender);
         self.seq += 1;
         sender.send(ServerboundGamePacket::UseItem(ServerboundUseItem {
             hand,
@@ -1325,6 +1396,11 @@ impl InteractionState {
     /// Vanilla `MultiPlayerGameMode.releaseUsingItem`: an early release just
     /// cancels a consume; nothing finishes on release for food.
     fn release_using_item(&mut self, sender: &PacketSender) {
+        self.sync_carried_slot(sender);
+        self.released = self
+            .using_item
+            .as_ref()
+            .map(|using| (using.hand, using.duration - using.remaining));
         send_action(
             sender,
             Action::ReleaseUseItem,
@@ -1333,6 +1409,12 @@ impl InteractionState {
             0,
         );
         self.using_item = None;
+    }
+
+    /// The use let go of since the last call, for what the client does about
+    /// it (`Item.releaseUsing`).
+    pub fn take_released(&mut self) -> Option<(InteractionHand, i32)> {
+        self.released.take()
     }
 
     /// Client `LivingEntity.completeUsingItem` (entity event 9) →
@@ -1694,15 +1776,14 @@ impl InteractionState {
         }
     }
 
+    fn sync_carried_slot(&mut self, sender: &PacketSender) {
+        self.ensure_has_sent_carried_item(sender, self.selected_slot);
+    }
+
     /// Vanilla `MultiPlayerGameMode.sameDestroyTarget`: still mining the same
     /// block with the same item.
     fn same_destroy_target(&self, pos: BlockPos, held: Option<&ItemStackData>) -> bool {
         self.destroy_pos == pos && same_item_same_components(held, self.destroying_item.as_ref())
-    }
-
-    pub fn stop_destroying_for_screen(&mut self, sender: &PacketSender) {
-        self.miss_time = 0;
-        self.stop_destroying(sender);
     }
 
     fn stop_destroying(&mut self, sender: &PacketSender) {
@@ -2071,7 +2152,7 @@ pub(crate) fn kinetic_weapon(stack: &ItemStackData) -> Option<KineticWeapon> {
     stack_component::<KineticWeapon>(stack)
 }
 
-fn stack_component<T: DefaultableComponent + Clone>(stack: &ItemStackData) -> Option<T> {
+pub(crate) fn stack_component<T: DefaultableComponent + Clone>(stack: &ItemStackData) -> Option<T> {
     stack
         .component_patch
         .get::<T>()
@@ -2146,102 +2227,81 @@ fn mark_dirty(pos: &BlockPos, dirty: &mut Vec<BlockPos>) {
 
 /// `held_item` is the main-hand item id, which some outlines depend on.
 pub fn raycast(
-    origin: DVec3,
-    dir: Vec3,
-    max_dist: f32,
+    from: DVec3,
+    to: DVec3,
     chunks: &ChunkStore,
     block_state_table: BlockStateTable,
     held_item: Option<&str>,
 ) -> Option<BlockHitResult> {
-    raycast_shapes(origin, dir, max_dist, chunks, block_state_table, &|data| {
+    raycast_shapes(from, to, chunks, block_state_table, &|data| {
         block_shape::outline_shape_holding_data(data, held_item)
     })
 }
 
-/// The first block along the ray whose shape, as `shape_of` gives it, the
-/// ray enters (vanilla `BlockGetter.clip` under a `ClipContext.Block`).
+/// The first block on the way `from`..`to` whose shape, as `shape_of` gives
+/// it, the ray enters (vanilla `BlockGetter.clip` under a
+/// `ClipContext.Block`, walking the cells as `traverseBlocks` does).
 pub fn raycast_shapes(
-    origin: DVec3,
-    dir: Vec3,
-    max_dist: f32,
+    from: DVec3,
+    to: DVec3,
     chunks: &ChunkStore,
     block_state_table: BlockStateTable,
     shape_of: &dyn Fn(&crate::world::block::BlockStateData) -> &'static [LocalBox],
 ) -> Option<BlockHitResult> {
-    let dir = dir.as_dvec3();
-    let mut bx = origin.x.floor() as i32;
-    let mut by = origin.y.floor() as i32;
-    let mut bz = origin.z.floor() as i32;
-
-    let step_x = if dir.x > 0.0 { 1 } else { -1 };
-    let step_y = if dir.y > 0.0 { 1 } else { -1 };
-    let step_z = if dir.z > 0.0 { 1 } else { -1 };
-
-    let t_delta_x = if dir.x != 0.0 {
-        (1.0 / dir.x).abs()
-    } else {
-        f64::INFINITY
-    };
-    let t_delta_y = if dir.y != 0.0 {
-        (1.0 / dir.y).abs()
-    } else {
-        f64::INFINITY
-    };
-    let t_delta_z = if dir.z != 0.0 {
-        (1.0 / dir.z).abs()
-    } else {
-        f64::INFINITY
-    };
-
-    let mut t_max_x = if dir.x > 0.0 {
-        (bx as f64 + 1.0 - origin.x) * t_delta_x
-    } else {
-        (origin.x - bx as f64) * t_delta_x
-    };
-    let mut t_max_y = if dir.y > 0.0 {
-        (by as f64 + 1.0 - origin.y) * t_delta_y
-    } else {
-        (origin.y - by as f64) * t_delta_y
-    };
-    let mut t_max_z = if dir.z > 0.0 {
-        (bz as f64 + 1.0 - origin.z) * t_delta_z
-    } else {
-        (origin.z - bz as f64) * t_delta_z
-    };
-
-    let reach_end = origin + dir * max_dist as f64;
-    let mut t = 0.0_f64;
-    while t <= max_dist as f64 {
-        let state = chunks.get_block_state(bx, by, bz);
-        let block_state_data = block_state_table.block_state_data(state);
-        if !block_state_data.is_air() {
-            let block_pos = BlockPos {
-                x: bx,
-                y: by,
-                z: bz,
-            };
-            let outline = shape_of(block_state_data);
-            let shape_offset = block_state_data.outline_shape_position(bx, by, bz);
-            if let Some((hit_point, face)) = clip_shape(origin, reach_end, shape_offset, outline) {
-                return Some(BlockHitResult {
-                    block_pos,
-                    face,
-                    hit_point,
-                });
-            }
+    if from == to {
+        return None;
+    }
+    let clip = |x: i32, y: i32, z: i32| {
+        let data = block_state_table.block_state_data(chunks.get_block_state(x, y, z));
+        if data.is_air() {
+            return None;
         }
-        if t_max_x < t_max_y && t_max_x < t_max_z {
-            t = t_max_x;
-            t_max_x += t_delta_x;
-            bx += step_x;
-        } else if t_max_y < t_max_z {
-            t = t_max_y;
-            t_max_y += t_delta_y;
-            by += step_y;
+        let offset = data.outline_shape_position(x, y, z);
+        let (hit_point, face, inside) = clip_shape(from, to, offset, shape_of(data))?;
+        Some(BlockHitResult {
+            block_pos: BlockPos { x, y, z },
+            face,
+            hit_point,
+            inside,
+        })
+    };
+
+    // Both ends are drawn out a hair, so a ray along a face picks a side.
+    const OVERSHOOT: f64 = -1.0e-7;
+    let end = to + (from - to) * OVERSHOOT;
+    let start = from + (to - from) * OVERSHOOT;
+    let mut cell = start.floor().as_ivec3();
+    if let Some(hit) = clip(cell.x, cell.y, cell.z) {
+        return Some(hit);
+    }
+    let delta = end - start;
+    let axis = |delta: f64, start: f64| {
+        let step = i32::from(delta > 0.0) - i32::from(delta < 0.0);
+        let per_cell = if step == 0 {
+            f64::MAX
         } else {
-            t = t_max_z;
-            t_max_z += t_delta_z;
-            bz += step_z;
+            f64::from(step) / delta
+        };
+        let within = start - start.floor();
+        let first = per_cell * if step > 0 { 1.0 - within } else { within };
+        (step, per_cell, first)
+    };
+    let (step_x, per_x, mut next_x) = axis(delta.x, start.x);
+    let (step_y, per_y, mut next_y) = axis(delta.y, start.y);
+    let (step_z, per_z, mut next_z) = axis(delta.z, start.z);
+    while next_x <= 1.0 || next_y <= 1.0 || next_z <= 1.0 {
+        if next_x < next_y && next_x < next_z {
+            cell.x += step_x;
+            next_x += per_x;
+        } else if next_x >= next_y && next_y < next_z {
+            cell.y += step_y;
+            next_y += per_y;
+        } else {
+            cell.z += step_z;
+            next_z += per_z;
+        }
+        if let Some(hit) = clip(cell.x, cell.y, cell.z) {
+            return Some(hit);
         }
     }
     None
@@ -2253,8 +2313,7 @@ pub struct Pickable {
     pub id: i32,
     pub aabb: Aabb,
     pub position: DVec3,
-    /// Whether using it swings the arm (an interaction's `response`).
-    pub swing_on_use: bool,
+    pub thing: Thing,
 }
 
 /// Vanilla `LocalPlayer.pick`: what is under the crosshair within the
@@ -2278,11 +2337,10 @@ fn pick_in_reach(
     let max_dist = block_reach.max(entity_reach);
 
     let from: DVec3 = eye_pos.into();
-    let dir = look_dir.as_vec();
+    let look = look_dir.view_vector();
     let block_hit = raycast(
         from,
-        dir,
-        max_dist as f32,
+        from + look * max_dist,
         chunks,
         block_registry.block_state_table(),
         held_item,
@@ -2291,7 +2349,7 @@ fn pick_in_reach(
     let block_dist_sq = block_hit
         .map(|h| h.hit_point.distance_squared(from))
         .unwrap_or(max_dist * max_dist);
-    let to = from + dir.as_dvec3() * block_dist_sq.sqrt();
+    let to = from + look * block_dist_sq.sqrt();
 
     if let Some(hit) = nearest_entity_hit(from, entities, pickables, |aabb| {
         clip_entity_box(aabb, from, to)
@@ -2345,22 +2403,11 @@ fn pick_in_attack_range(
 ) -> Option<HitResult> {
     let (min, max) = attack_reach(range, creative);
     let eye: DVec3 = eye_pos.into();
-    let dir = look_dir.as_vec();
-    let look = dir.as_dvec3();
+    let look = look_dir.view_vector();
     let reach = max + movement.dot(look).max(0.0);
     let table = block_registry.block_state_table();
-    let clip = |from: DVec3, to: DVec3| {
-        let ray = to - from;
-        raycast(
-            from,
-            ray.normalize_or_zero().as_vec3(),
-            ray.length() as f32,
-            chunks,
-            table,
-            held_item,
-        )
-    };
-    let block_hit = raycast(eye, dir, reach as f32, chunks, table, held_item);
+    let clip = |from: DVec3, to: DVec3| raycast(from, to, chunks, table, held_item);
+    let block_hit = clip(eye, eye + look * reach);
     let block = block_hit
         .filter(|hit| {
             let (block_reach, _) =
@@ -2429,14 +2476,15 @@ fn nearest_entity_hit(
         .map(|(&id, entity)| {
             let dims = living_entity_dimensions(entity);
             let position: DVec3 = entity.position.into();
-            (id, dims.make_bounding_box(position), position, true)
+            let lands = entity.entity_type == EntityKind::Player;
+            (id, dims.make_bounding_box(position), position, None, lands)
         });
     let others = pickables
         .iter()
-        .map(|p| (p.id, p.aabb, p.position, p.swing_on_use));
+        .map(|p| (p.id, p.aabb, p.position, Some(p.thing), p.thing.lands()));
     let mut nearest_dist_sq = f64::MAX;
     let mut nearest = None;
-    for (entity_id, aabb, entity_pos, swing_on_use) in living.chain(others) {
+    for (entity_id, aabb, entity_pos, thing, lands) in living.chain(others) {
         let Some(location) = clip(&aabb) else {
             continue;
         };
@@ -2447,7 +2495,8 @@ fn nearest_entity_hit(
                 entity_id,
                 location,
                 entity_pos,
-                swing_on_use,
+                thing,
+                lands,
             });
         }
     }
@@ -2468,7 +2517,7 @@ fn clip_shape(
     to: DVec3,
     offset: DVec3,
     boxes: &[LocalBox],
-) -> Option<(DVec3, Direction)> {
+) -> Option<(DVec3, Direction, bool)> {
     if boxes.is_empty() {
         return None;
     }
@@ -2479,11 +2528,11 @@ fn clip_shape(
         .iter()
         .any(|&b| Aabb::from_local(b, offset).contains(probe));
     if starts_inside {
-        return Some((probe, Direction::approximate_nearest(ray).opposite()));
+        return Some((probe, Direction::approximate_nearest(ray).opposite(), true));
     }
 
     let (t, face) = aabb::clip_boxes(boxes, offset, from, to)?;
-    Some((from + ray * t, face_direction(face)))
+    Some((from + ray * t, face_direction(face), false))
 }
 
 /// Vanilla `AABB.getDirection`: a ray entering a box's min face on an axis is
@@ -2850,6 +2899,7 @@ mod tests {
             block_pos: BlockPos::new(-1, 64, 3),
             face: Direction::North,
             hit_point: DVec3::ZERO,
+            inside: false,
         }));
         interaction.pick_block_or_entity(&sender, true);
         match rx.try_recv().expect("block pick packet") {
@@ -2863,7 +2913,8 @@ mod tests {
             entity_id: 300,
             location: DVec3::ZERO,
             entity_pos: DVec3::ZERO,
-            swing_on_use: true,
+            thing: None,
+            lands: false,
         }));
         interaction.pick_block_or_entity(&sender, false);
         match rx.try_recv().expect("entity pick packet") {
@@ -2893,7 +2944,7 @@ mod tests {
         assert!(slab_hit.is_none());
 
         let onto_the_slab = origin + dvec3(3.0, -2.75, 0.0);
-        let (hit_point, face) = clip_shape(origin, onto_the_slab, block, &bottom_slab).unwrap();
+        let (hit_point, face, _) = clip_shape(origin, onto_the_slab, block, &bottom_slab).unwrap();
         let tolerance = 1e-9;
         let is_on_slab_surface = (hit_point.y - slab_height).abs() < tolerance;
         assert!(is_on_slab_surface, "hit {hit_point:?}");
@@ -2909,8 +2960,9 @@ mod tests {
         let inside_the_slab = dvec3(0.5, 0.25, 0.5);
         let ray = dvec3(0.0, -4.0, 0.0);
 
-        let (hit_point, face) =
+        let (hit_point, face, inside) =
             clip_shape(inside_the_slab, inside_the_slab + ray, block, &bottom_slab).unwrap();
+        assert!(inside);
         assert_eq!(hit_point, inside_the_slab + ray * INSIDE_PROBE_FRACTION);
         assert_eq!(face, Direction::Up);
     }

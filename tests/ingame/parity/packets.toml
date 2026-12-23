@@ -1,0 +1,167 @@
+# Every parity scenario, its packets recorded for comparison with vanilla's
+# (tests/ingame/parity/README.md).
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+trace = "attack_sneak"
+
+[[step]]
+trace = "attack_sprint"
+
+[[step]]
+trace = "blocks"
+
+[[step]]
+trace = "boat_water"
+
+[[step]]
+trace = "bounce"
+
+[[step]]
+trace = "bubble"
+
+[[step]]
+trace = "cow"
+
+[[step]]
+trace = "crawl"
+
+[[step]]
+trace = "creative_break"
+
+[[step]]
+trace = "double_tap"
+
+[[step]]
+trace = "eat_sprint"
+
+[[step]]
+trace = "effects"
+
+[[step]]
+trace = "elytra"
+
+[[step]]
+trace = "empty_hand_mob"
+
+[[step]]
+trace = "fences"
+
+[[step]]
+trace = "floors"
+
+[[step]]
+trace = "fly"
+
+[[step]]
+trace = "fly_glide_land"
+
+[[step]]
+trace = "gamemodes"
+
+[[step]]
+trace = "hands"
+
+[[step]]
+trace = "horse"
+
+[[step]]
+trace = "horse_water"
+
+[[step]]
+trace = "inventory"
+
+[[step]]
+trace = "jump_slab"
+
+[[step]]
+trace = "knockback"
+
+[[step]]
+trace = "ladder"
+
+[[step]]
+trace = "lava"
+
+[[step]]
+trace = "levitate"
+
+[[step]]
+trace = "mine_menu"
+
+[[step]]
+trace = "mine_place"
+
+[[step]]
+trace = "minecart"
+
+[[step]]
+trace = "pig"
+
+[[step]]
+trace = "pig_boat"
+
+[[step]]
+trace = "powder_snow"
+
+[[step]]
+trace = "rocket"
+
+[[step]]
+trace = "scaffold"
+
+[[step]]
+trace = "shield_bow"
+
+[[step]]
+trace = "slow_fall"
+
+[[step]]
+trace = "sneak_edge"
+
+[[step]]
+trace = "sneak_gap"
+
+[[step]]
+trace = "sneak_jump"
+
+[[step]]
+trace = "speed_change"
+
+[[step]]
+trace = "sprint_jump"
+
+[[step]]
+trace = "sprint_toggle"
+
+[[step]]
+trace = "stairs"
+
+[[step]]
+trace = "sticky"
+
+[[step]]
+trace = "swim"
+
+[[step]]
+trace = "teleport"
+
+[[step]]
+trace = "tool_switch"
+
+[[step]]
+trace = "trident"
+
+[[step]]
+trace = "walk"
+
+[[step]]
+trace = "wall"
+
+[[step]]
+trace = "water_flow"

@@ -34,7 +34,7 @@ const GROUND_ACCEL_FACTOR: f32 = 0.216_000_02;
 // Both are widened into the double-backed attribute system before
 // Player.getSpeed casts the final value back to float.
 const MOVEMENT_SPEED_ATTRIBUTE: f64 = 0.1_f32 as f64;
-const SPRINT_SPEED_MODIFIER: f64 = 0.3_f32 as f64;
+pub(crate) const SPRINT_SPEED_MODIFIER: f64 = 0.3_f32 as f64;
 // SNEAKING_SPEED is a double attribute (default 0.3), then LocalPlayer casts it
 // to float before scaling its Vec2 input.
 const SNEAKING_SPEED: f32 = 0.3_f64 as f32;
@@ -45,8 +45,6 @@ const WATER_ACCELERATION: f32 = 0.02;
 const EFFICIENT_WATER_DRAG: f32 = 0.546_000_06;
 // `travelInWater` under Dolphin's Grace.
 const DOLPHINS_GRACE_WATER_DRAG: f32 = 0.96;
-// `LocalPlayer.setSprinting`'s own movement-speed modifier.
-const SPRINTING_MODIFIER_ID: &str = "minecraft:sprinting";
 const WATER_HORIZONTAL_DRAG: f32 = 0.8;
 const WATER_HORIZONTAL_DRAG_SPRINT: f32 = 0.9;
 const WATER_VERTICAL_DRAG: f32 = 0.8;
@@ -70,7 +68,7 @@ const MTH_EQUAL_EPSILON: f64 = 1.0e-5_f32 as f64;
 const MINOR_COLLISION_ANGLE: f64 = 0.139_626_339_077_949_52;
 const CLIMB_UP_VELOCITY: f64 = 0.2;
 const CLIMB_MAX_FALL_SPEED: f32 = 0.15;
-const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0_f32;
+pub(super) const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0_f32;
 const SIN_SCALE: f64 = 10_430.378_350_470_453;
 
 /// Vanilla `Mth.SIN`: 65536 samples of one turn, in its own division form.
@@ -289,7 +287,7 @@ fn can_glide(player: &LocalPlayer, is_passenger: bool) -> bool {
 }
 
 /// Vanilla `Entity.calculateViewVector`: where a look (degrees) points.
-fn look_angle(x_rot_deg: f32, y_rot_deg: f32) -> DVec3 {
+pub fn look_angle(x_rot_deg: f32, y_rot_deg: f32) -> DVec3 {
     let x_rot = x_rot_deg * DEG_TO_RAD;
     let y_rot = -y_rot_deg * DEG_TO_RAD;
     let (cos_y, sin_y) = (mth_cos(y_rot), mth_sin(y_rot));
@@ -299,6 +297,49 @@ fn look_angle(x_rot_deg: f32, y_rot_deg: f32) -> DVec3 {
         f64::from(-sin_x),
         f64::from(cos_y * cos_x),
     )
+}
+
+/// Vanilla `TridentItem.releaseUsing` for a Riptide of `strength`, as the
+/// client plays it: a push along the look, off the ground first.
+pub fn riptide(player: &mut LocalPlayer, world: CollisionWorld<'_>, strength: f32, sneaking: bool) {
+    let (sin_x, cos_x) = {
+        let angle = player.look_dir.x_rot_deg() * DEG_TO_RAD;
+        (mth_sin(angle), mth_cos(angle))
+    };
+    let (sin_y, cos_y) = vanilla_yaw_sin_cos(player.look_dir.y_rot_deg());
+    let (x, y, z) = (-sin_y * cos_x, -sin_x, cos_y * cos_x);
+    let length = mth_sqrt(x * x + y * y + z * z);
+    *player.velocity += dvec3(
+        f64::from(x * (strength / length)),
+        f64::from(y * (strength / length)),
+        f64::from(z * (strength / length)),
+    );
+    player.spin_ticks = 20;
+    if player.on_ground {
+        move_by_itself(
+            player,
+            world,
+            sneaking,
+            dvec3(0.0, f64::from(1.199_999_9_f32), 0.0),
+        );
+    }
+}
+
+/// Vanilla `LivingEntity.aiStep`'s `checkAutoSpinAttack`: a spin ends on what
+/// it hits, thrown back from anything alive (`hits`), or at a wall.
+pub fn tick_spin(player: &mut LocalPlayer, hits: impl FnOnce(&Aabb) -> bool) {
+    if player.spin_ticks == 0 {
+        return;
+    }
+    player.spin_ticks -= 1;
+    let now = player.bounding_box();
+    let before = now.offset(DVec3::from(player.prev_position) - DVec3::from(player.position));
+    if hits(&Aabb::new(now.min.min(before.min), now.max.max(before.max))) {
+        player.spin_ticks = 0;
+        *player.velocity *= -0.2;
+    } else if player.horizontal_collision {
+        player.spin_ticks = 0;
+    }
 }
 
 /// Vanilla `FireworkRocketEntity.tick` for the glider a rocket is attached
@@ -1153,14 +1194,13 @@ fn update_sprint_state(
 
     let in_shallow_water = player.in_water && !player.under_water;
     // `LocalPlayer.isSprintingPossible`.
-    let sprinting_possible = |allowed_in_shallow_water: bool| {
-        !player.effects.has("blindness")
-            && vehicle.map_or(
-                player.food > SPRINT_HUNGER_THRESHOLD || player.may_fly,
-                |v| v.jumpable,
-            )
-            && (allowed_in_shallow_water || !in_shallow_water)
-    };
+    let able = !player.effects.has("blindness")
+        && vehicle.map_or(
+            player.food > SPRINT_HUNGER_THRESHOLD || player.may_fly,
+            |v| v.jumpable,
+        );
+    let sprinting_possible =
+        |allowed_in_shallow_water: bool| able && (allowed_in_shallow_water || !in_shallow_water);
     let can_start_sprinting = !player.sprinting
         && forward_pressed
         && sprinting_possible(player.flying)
@@ -1170,13 +1210,13 @@ fn update_sprint_state(
     if can_start_sprinting {
         if !player.was_forward_pressed {
             if player.sprint_toggle_timer > 0 {
-                player.sprinting = true;
+                player.set_sprinting(true);
             } else {
                 player.sprint_toggle_timer = DEFAULT_SPRINT_WINDOW;
             }
         }
         if input.performing_action(input::Action::Sprint) {
-            player.sprinting = true;
+            player.set_sprinting(true);
         }
     }
 
@@ -1187,14 +1227,14 @@ fn update_sprint_state(
                 || !player.in_water
                 || (!forward_pressed && !player.on_ground && !current_shift)
             {
-                player.sprinting = false;
+                player.set_sprinting(false);
             }
         } else {
             let hard_run_collision =
                 player.horizontal_collision && !player.minor_horizontal_collision;
             // `LocalPlayer.shouldStopRunSprinting`.
             if !sprinting_possible(player.flying) || !forward_pressed || hard_run_collision {
-                player.sprinting = false;
+                player.set_sprinting(false);
             }
         }
     }
@@ -1222,7 +1262,7 @@ fn update_movement_crouching_state(
 
 // Vanilla `Player.updatePlayerPose`: an unfitting desired pose falls back to
 // crouching, then swimming; spectators and passengers take it directly.
-// Sleeping/fall-flying aren't simulated.
+// Sleeping isn't simulated.
 fn update_player_pose(
     player: &mut LocalPlayer,
     input: &InputState,
@@ -1240,8 +1280,12 @@ fn update_player_pose(
     } else {
         STANDING_HEIGHT
     };
+    // `Player.getDesiredPose`.
+    player.flat_pose = !player.swimming && (player.fall_flying || player.spinning);
     let (swimming_pose, crouching) = if player.swimming {
         (true, false)
+    } else if player.flat_pose {
+        (false, false)
     } else if is_passenger
         || player.game_mode == 3
         || can_fit_with_height(world, player, desired_height, descending)
@@ -1345,25 +1389,14 @@ fn can_fall_at_least(
     )
 }
 
-/// `Player.getSpeed`: the movement-speed attribute (Speed, Slowness and the
-/// server's own modifiers), with the client's sprint modifier for its own
-/// sprint state.
+/// `Player.getSpeed`: the movement-speed attribute (Speed, Slowness, the
+/// server's own modifiers and the sprint's).
 pub(crate) fn movement_speed(player: &LocalPlayer) -> f32 {
-    let base = player
-        .attributes
-        .instance(AttributeKind::MovementSpeed)
-        .map_or(MOVEMENT_SPEED_ATTRIBUTE, |instance| {
-            instance.value_without(Some(SPRINTING_MODIFIER_ID))
-        });
-    speed_with_sprint(base, player.sprinting)
-}
-
-fn speed_with_sprint(base: f64, sprinting: bool) -> f32 {
-    let mut speed = base;
-    if sprinting {
-        speed *= 1.0 + SPRINT_SPEED_MODIFIER;
-    }
-    speed as f32
+    attribute(
+        player,
+        AttributeKind::MovementSpeed,
+        MOVEMENT_SPEED_ATTRIBUTE,
+    ) as f32
 }
 
 /// The player's value of `kind`, or its default without one.
@@ -1778,17 +1811,17 @@ fn mth_sqrt(value: f32) -> f32 {
     f64::from(value).sqrt() as f32
 }
 
-fn mth_sin(angle: f32) -> f32 {
+pub(super) fn mth_sin(angle: f32) -> f32 {
     let index = ((f64::from(angle) * SIN_SCALE) as i64 & 0xFFFF) as usize;
     SIN[index]
 }
 
-fn mth_cos(angle: f32) -> f32 {
+pub(super) fn mth_cos(angle: f32) -> f32 {
     let index = ((f64::from(angle) * SIN_SCALE + 16_384.0) as i64 & 0xFFFF) as usize;
     SIN[index]
 }
 
-fn vanilla_yaw_sin_cos(yaw_degrees: f32) -> (f32, f32) {
+pub(super) fn vanilla_yaw_sin_cos(yaw_degrees: f32) -> (f32, f32) {
     let angle = yaw_degrees * DEG_TO_RAD;
     (mth_sin(angle), mth_cos(angle))
 }
@@ -1841,9 +1874,19 @@ fn move_by_piston(player: &mut LocalPlayer, mv: PistonMove<'_>, delta: DVec3) {
     if delta == DVec3::ZERO {
         return;
     }
-    let ctx = collision_context(player, mv.descending);
+    move_by_itself(player, mv.world, mv.descending, delta);
+}
+
+/// Vanilla `Entity.move` by `delta`, whatever the player's own speed.
+fn move_by_itself(
+    player: &mut LocalPlayer,
+    world: CollisionWorld<'_>,
+    descending: bool,
+    delta: DVec3,
+) {
+    let ctx = collision_context(player, descending);
     let (resolved, on_ground) = resolve_collision(
-        mv.world,
+        world,
         player.bounding_box(),
         delta.into(),
         f64::from(step_height(player)),
@@ -1866,15 +1909,9 @@ fn move_by_piston(player: &mut LocalPlayer, mv: PistonMove<'_>, delta: DVec3) {
             resolved,
         );
     settle_after_move(
-        player,
-        mv.world,
-        resolved,
-        on_ground,
-        collided,
-        &ctx,
-        mv.descending,
+        player, world, resolved, on_ground, collided, &ctx, descending,
     );
-    let speed_factor = f64::from(block_speed_factor(player, mv.world));
+    let speed_factor = f64::from(block_speed_factor(player, world));
     player.velocity.x *= speed_factor;
     player.velocity.z *= speed_factor;
 }
@@ -2060,6 +2097,15 @@ mod tests {
     use winit::keyboard::KeyCode;
 
     use super::*;
+
+    fn speed_with_sprint(base: f64, sprinting: bool) -> f32 {
+        (base
+            * if sprinting {
+                1.0 + SPRINT_SPEED_MODIFIER
+            } else {
+                1.0
+            }) as f32
+    }
     use crate::player::{CROUCH_EYE_HEIGHT, STANDING_EYE_HEIGHT};
     use crate::world::block_entity_anim::BlockEntityAnimStore;
 
@@ -2507,7 +2553,7 @@ mod tests {
             operation: AttributeModifierOperation::MultipliedTotal,
         };
         let sprinting = AttributeModifier {
-            id: SPRINTING_MODIFIER_ID.into(),
+            id: "minecraft:sprinting".into(),
             amount: SPRINT_SPEED_MODIFIER,
             operation: AttributeModifierOperation::MultipliedTotal,
         };
@@ -2516,9 +2562,12 @@ mod tests {
                 .attributes
                 .apply_snapshot(&snapshot(vec![speed_ii, sprinting]))
         );
+        // The server's snapshot decides until the next `setSprinting`.
         let boosted = (MOVEMENT_SPEED_ATTRIBUTE * 1.4) as f32;
+        assert!((movement_speed(&player) - boosted * 1.3).abs() < 1e-7);
+        player.set_sprinting(false);
         assert!((movement_speed(&player) - boosted).abs() < 1e-7);
-        player.sprinting = true;
+        player.set_sprinting(true);
         let sprinting = (MOVEMENT_SPEED_ATTRIBUTE * 1.4 * 1.3) as f32;
         assert!((movement_speed(&player) - sprinting).abs() < 1e-7);
     }
@@ -2757,7 +2806,7 @@ mod tests {
         player.position = dvec3(8.5, 64.0, 8.5).into();
         player.velocity.y = f64::from(LIQUID_JUMP_ACCELERATION) + 0.001;
         player.look_dir = crate::entity::components::LookDirection::new(0.0, -38.0);
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.swimming = true;
         player.swimming_pose = true;
         player.eyes_in_water = true;
@@ -2827,7 +2876,7 @@ mod tests {
         player.swimming_pose = true;
         player.in_water = false;
         player.crouching = false;
-        player.sprinting = true;
+        player.set_sprinting(true);
 
         assert!(
             is_moving_slowly(&player),
@@ -2970,7 +3019,7 @@ mod tests {
     #[test]
     fn swim_sprint_uses_water_specific_stop_predicate() {
         let mut player = LocalPlayer::new();
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.swimming = true;
         player.in_water = true;
         player.food = 20;
@@ -2994,7 +3043,7 @@ mod tests {
 
         let mut descending = InputState::released();
         descending.set_key_pressed_for_test(KeyCode::ShiftLeft, true);
-        player.sprinting = true;
+        player.set_sprinting(true);
         update_sprint_state(&mut player, &descending, false, false, None);
         assert!(
             player.sprinting,
@@ -3038,7 +3087,7 @@ mod tests {
         update_sprint_state(&mut player, &input, true, true, None);
         assert!(!player.sprinting, "item slowdown blocks canStartSprinting");
 
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.was_forward_pressed = true;
         update_sprint_state(&mut player, &input, true, true, None);
         assert!(
@@ -3054,7 +3103,7 @@ mod tests {
         input.set_key_pressed_for_test(KeyCode::ControlLeft, true);
 
         let mut player = LocalPlayer::new();
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.swimming = false;
         player.in_water = true;
         player.under_water = false;
@@ -3072,7 +3121,7 @@ mod tests {
     fn previous_hard_wall_collision_stops_run_sprint_but_minor_collision_does_not() {
         let input = InputState::released();
         let mut player = LocalPlayer::new();
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.was_forward_pressed = true;
         player.horizontal_collision = true;
         player.minor_horizontal_collision = false;
@@ -3083,7 +3132,7 @@ mod tests {
             "vanilla shouldStopRunSprinting consumes the prior hard wall collision"
         );
 
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.minor_horizontal_collision = true;
         update_sprint_state(&mut player, &input, true, false, None);
         assert!(
@@ -3180,7 +3229,7 @@ mod tests {
         let mut player = LocalPlayer::new();
         player.position = dvec3(0.0, 80.0, 0.0).into();
         player.velocity = crate::entity::components::Velocity::new(0.25, 0.0, -0.1);
-        player.sprinting = true;
+        player.set_sprinting(true);
         player.crouching = true;
         player.eye_height = 1.27;
         player.prev_eye_height = 1.27;

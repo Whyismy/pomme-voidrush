@@ -12,6 +12,7 @@ use azalea_registry::builtin::EntityKind;
 use glam::DVec3;
 
 use crate::entity::components::Position;
+use crate::player::entity_use::Thing;
 
 /// `AbstractBoat.lerpSteps` and a minecart's: ticks a vehicle takes to
 /// reach where the server put it.
@@ -221,23 +222,28 @@ impl ModelEntity {
     }
 
     /// The box the crosshair picks a vehicle by (its `EntityType`'s size),
-    /// and whether using it swings the arm: getting into a boat or an empty
-    /// minecart does, as does opening a cart's chest or hopper.
-    pub fn pick_box(&self) -> Option<(crate::physics::aabb::Aabb, bool)> {
+    /// and what a click on it does.
+    pub fn pick_box(&self) -> Option<(crate::physics::aabb::Aabb, Thing)> {
         use crate::physics::aabb::Aabb;
         use crate::physics::boat::{HEIGHT, WIDTH};
-        if boat(self.kind).is_some() {
+        if let Some((_, chest, _)) = boat(self.kind) {
             return Some((
                 Aabb::from_center(*self.position, WIDTH * 0.5, HEIGHT * 0.5),
-                true,
+                Thing::Boat { chest },
             ));
         }
         minecart(self.kind)?;
-        let swing = matches!(
-            self.kind,
-            EntityKind::Minecart | EntityKind::ChestMinecart | EntityKind::HopperMinecart
-        );
-        Some((Aabb::from_center(*self.position, 0.49, 0.35), swing))
+        let thing = match self.kind {
+            EntityKind::Minecart => Thing::Minecart {
+                ridden: !self.passengers.is_empty(),
+            },
+            EntityKind::ChestMinecart
+            | EntityKind::HopperMinecart
+            | EntityKind::FurnaceMinecart => Thing::WorkingCart,
+            EntityKind::CommandBlockMinecart => Thing::CommandCart,
+            _ => Thing::Inert,
+        };
+        Some((Aabb::from_center(*self.position, 0.49, 0.35), thing))
     }
 
     /// The local player rowed this boat a tick on (`AbstractBoat.tick` with

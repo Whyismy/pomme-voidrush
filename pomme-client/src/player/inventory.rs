@@ -170,7 +170,7 @@ pub fn has_foil(stack: &ItemStackData) -> bool {
 /// Vanilla `LivingEntity.canGlideUsing`: a glider (an elytra) worn in its
 /// own slot, with more than one use left in it.
 pub fn can_glide_using(stack: &ItemStackData, slot: EquipmentSlot) -> bool {
-    use azalea_inventory::components::{Damage, Equippable, Glider, MaxDamage, Unbreakable};
+    use azalea_inventory::components::{Equippable, Glider};
     if stack.get_component::<Glider>().is_none()
         || stack
             .get_component::<Equippable>()
@@ -178,16 +178,20 @@ pub fn can_glide_using(stack: &ItemStackData, slot: EquipmentSlot) -> bool {
     {
         return false;
     }
-    // `ItemStack.nextDamageWillBreak`.
+    !next_damage_will_break(stack)
+}
+
+/// Vanilla `ItemStack.nextDamageWillBreak`.
+pub fn next_damage_will_break(stack: &ItemStackData) -> bool {
+    use azalea_inventory::components::{Damage, MaxDamage, Unbreakable};
     let unbreakable = stack.get_component::<Unbreakable>().is_some();
-    let worn_out = match (
+    match (
         stack.get_component::<MaxDamage>(),
         stack.get_component::<Damage>(),
     ) {
         (Some(max), Some(damage)) => !unbreakable && damage.amount >= max.amount - 1,
         _ => false,
-    };
-    !worn_out
+    }
 }
 
 pub fn item_resource_name(kind: ItemKind) -> String {

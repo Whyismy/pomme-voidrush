@@ -200,6 +200,8 @@ pub enum MetaValue {
     Long(i64),
     /// x y z degrees.
     Rotations([f32; 3]),
+    /// `TamableAnimal.DATA_OWNERUUID_ID`.
+    Owner(Option<uuid::Uuid>),
 }
 
 /// `Pose`'s ids for what a breeze does.
@@ -1031,6 +1033,8 @@ pub struct LivingEntity {
     /// Tamable (wolf/cat) state from the flags byte.
     pub is_sitting: bool,
     pub is_tame: bool,
+    /// Whose it is, once tamed.
+    pub owner: Option<uuid::Uuid>,
     pub is_sprinting: bool,
     pub is_invisible: bool,
     pub is_glowing: bool,
@@ -1463,6 +1467,7 @@ impl LivingEntity {
             is_converting: false,
             is_sitting: false,
             is_tame: false,
+            owner: None,
             is_sprinting: false,
             is_invisible: false,
             is_glowing: false,
@@ -2586,9 +2591,10 @@ impl EntityStore {
                     _ => 0,
                 }
             }
-            // Equine flags byte: bit 0x10 = eating, 0x20 = standing (rear),
+            // Equine flags byte: bit 0x02 = tame, 0x10 = eating, 0x20 = standing (rear),
             // 0x40 = open mouth.
-            (k, 18, Byte(f)) if is_equine(&k) => {
+            (k, 18, Byte(f)) if is_equine(&k) || is_llama(k) => {
+                entity.is_tame = f & 0x02 != 0;
                 entity.is_eating = f & 0x10 != 0;
                 entity.is_standing = f & 0x20 != 0;
                 entity.is_open_mouth = f & 0x40 != 0;
@@ -2607,10 +2613,21 @@ impl EntityStore {
                 entity.variant = ((v & 0xFF) % 7) | ((((v >> 8) & 0xFF) % 5) << 8);
             }
             // Tamable flags byte: bit 0x01 = sitting, 0x04 = tame.
-            (EntityKind::Wolf | EntityKind::Cat | EntityKind::Parrot, 18, Byte(f)) => {
+            (
+                EntityKind::Wolf
+                | EntityKind::Cat
+                | EntityKind::Parrot
+                | EntityKind::Nautilus
+                | EntityKind::ZombieNautilus,
+                18,
+                Byte(f),
+            ) => {
                 entity.is_sitting = f & 0x01 != 0;
                 entity.is_tame = f & 0x04 != 0;
             }
+            (_, 19, MetaValue::Owner(owner)) => entity.owner = owner,
+            // `Ocelot.DATA_TRUSTING`.
+            (EntityKind::Ocelot, 18, Bool(b)) => entity.is_tame = b,
             (EntityKind::Wolf, 20, Bool(b)) => entity.is_interested = b,
             (EntityKind::Wolf, 21, Int(c)) | (EntityKind::Cat, 23, Int(c)) => {
                 entity.collar_color = c as u8 & 0x0F
@@ -3147,6 +3164,11 @@ pub fn is_equine(kind: &EntityKind) -> bool {
 /// pomme renders apart from the horse family.
 pub fn is_llama(kind: EntityKind) -> bool {
     matches!(kind, EntityKind::Llama | EntityKind::TraderLlama)
+}
+
+/// Vanilla's `AbstractHorse` subclasses.
+pub fn is_abstract_horse(kind: EntityKind) -> bool {
+    is_equine(&kind) || is_llama(kind) || matches!(kind, EntityKind::Camel | EntityKind::CamelHusk)
 }
 
 pub fn is_living_mob(kind: &EntityKind) -> bool {

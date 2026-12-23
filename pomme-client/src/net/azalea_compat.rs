@@ -1104,34 +1104,46 @@ fn translate_set_time_774() {
 #[test]
 fn translate_attack_old_versions() {
     for protocol in [774, 773, 772, 771, 770, 769, 768, 767, 766, 765, 764, 763] {
-        let frames =
-            translation_for(protocol).translate_outbound_game_frame(wire::encode_attack(42));
+        let click = crate::net::sender::EntityClick::Attack {
+            entity_id: 42,
+            sneaking: true,
+        };
+        let frames = translation_for(protocol).entity_click_frames(&click);
         let interact = old_id(protocol, Direction::Serverbound, "interact");
-        assert_eq!(frames, [[interact as u8, 42, 1, 0]], "{protocol}");
+        assert_eq!(
+            frames,
+            Some(vec![vec![interact as u8, 42, 1, 1]]),
+            "{protocol}"
+        );
     }
 }
 
-/// A 26.2 off-hand `interact` (hand + LpVec3 location) becomes the 1.21.11
-/// pair a vanilla client sends: INTERACT_AT (raw floats, then hand) then
-/// INTERACT.
+/// An off-hand click is the pair a vanilla 1.21.11 client sends:
+/// INTERACT_AT (the hit point's own floats, then the hand), then INTERACT
+/// unless the first settled it.
 #[test]
-fn translate_interact_774() {
-    let location = DVec3::new(0.5, 1.25, -0.25);
-    let frames = translation_for(774)
-        .translate_outbound_game_frame(wire::encode_interact(42, 1, location, true));
-    assert_eq!(frames.len(), 2);
-
+fn entity_interact_774() {
+    let location = DVec3::new(0.123_456_78, 1.25, -0.3);
+    let click = |at| crate::net::sender::EntityClick::Interact {
+        entity_id: 42,
+        hand: 1,
+        location,
+        sneaking: true,
+        at,
+    };
+    let translation = translation_for(774);
+    let frames = translation.entity_click_frames(&click(false)).unwrap();
     let interact = old_id(774, Direction::Serverbound, "interact") as u8;
-    let at = &frames[0];
-    assert_eq!(at[..3], [interact, 42, 2]);
-    let float_at = |i: usize| f32::from_be_bytes(at[3 + 4 * i..7 + 4 * i].try_into().unwrap());
-    for (i, expected) in [location.x, location.y, location.z].iter().enumerate() {
-        // Bounded by the LpVec3 quantization the 26.2 frame already carries.
-        assert!((f64::from(float_at(i)) - expected).abs() < 1e-3);
+    let mut at = vec![interact, 42, 2];
+    for c in location.to_array() {
+        at.extend((c as f32).to_be_bytes());
     }
-    assert_eq!(at[15..], [1, 1]); // off hand, sneaking
-
-    assert_eq!(frames[1], [interact, 42, 0, 1, 1]);
+    at.extend([1, 1]); // off hand, sneaking
+    assert_eq!(frames, [at.clone(), vec![interact, 42, 0, 1, 1]]);
+    assert_eq!(
+        translation.entity_click_frames(&click(true)),
+        Some(vec![at])
+    );
 }
 
 /// 26.2-only serverbound packets with no 1.21.11 equivalent are suppressed

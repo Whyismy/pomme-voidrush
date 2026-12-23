@@ -241,6 +241,10 @@ impl AttributeInstance {
         self.modifiers.insert(modifier.id.clone(), modifier);
     }
 
+    pub fn remove_modifier(&mut self, id: &str) {
+        self.modifiers.remove(id);
+    }
+
     pub fn clear_modifiers(&mut self) {
         self.modifiers.clear();
     }
@@ -254,36 +258,24 @@ impl AttributeInstance {
         }
     }
 
-    fn amounts<'a>(
-        &'a self,
-        operation: AttributeModifierOperation,
-        skip: Option<&'a str>,
-    ) -> impl Iterator<Item = f64> + 'a {
+    fn amounts(&self, operation: AttributeModifierOperation) -> impl Iterator<Item = f64> + '_ {
         self.modifiers
             .values()
-            .filter(move |modifier| {
-                modifier.operation == operation && Some(modifier.id.as_str()) != skip
-            })
+            .filter(move |modifier| modifier.operation == operation)
             .map(|modifier| modifier.amount)
     }
 
     /// Vanilla 26.2 `AttributeInstance.calculateValue`.
     pub fn value(&self) -> f64 {
-        self.value_without(None)
-    }
-
-    /// [`Self::value`] without the modifier `skip`: one the client keeps
-    /// itself (`LocalPlayer.setSprinting`'s), whatever the server last sent.
-    pub fn value_without(&self, skip: Option<&str>) -> f64 {
         use AttributeModifierOperation::*;
         let base = self
-            .amounts(Value, skip)
+            .amounts(Value)
             .fold(self.base_value, |acc, amount| acc + amount);
         let result = self
-            .amounts(MultipliedBase, skip)
+            .amounts(MultipliedBase)
             .fold(base, |acc, amount| acc + base * amount);
         let result = self
-            .amounts(MultipliedTotal, skip)
+            .amounts(MultipliedTotal)
             .fold(result, |acc, amount| acc * (1.0 + amount));
         self.attribute.definition().sanitize(result)
     }
@@ -312,6 +304,22 @@ impl AttributeMap {
 
     pub fn value(&self, attribute: AttributeKind) -> Option<f64> {
         self.instance(attribute).map(AttributeInstance::value)
+    }
+
+    /// Puts `modifier` on `attribute`, or takes the one of its id off.
+    pub fn set_modifier(
+        &mut self,
+        attribute: AttributeKind,
+        modifier: AttributeModifier,
+        on: bool,
+    ) {
+        if let Some(instance) = self.instances.get_mut(&attribute) {
+            if on {
+                instance.add_or_update_modifier(modifier);
+            } else {
+                instance.remove_modifier(&modifier.id);
+            }
+        }
     }
 
     /// Apply a server snapshot if the supplier has the attribute; `false`

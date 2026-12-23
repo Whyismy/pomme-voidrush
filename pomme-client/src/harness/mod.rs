@@ -6,6 +6,7 @@ mod exec;
 mod protocol;
 mod script;
 mod socket;
+pub mod trace;
 
 use std::path::PathBuf;
 use std::time::Instant;

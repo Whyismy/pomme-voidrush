@@ -12,6 +12,7 @@ use crate::physics::block_shape::CollisionContext;
 use crate::physics::collision::{
     CollisionWorld, collect_block_aabbs, collide_along_axes, no_collision, state_boxes,
 };
+use crate::physics::movement::{DEG_TO_RAD, mth_cos, mth_sin};
 use crate::position::BlockPos;
 use crate::world::block::FluidKind;
 
@@ -60,7 +61,7 @@ pub struct Drive {
     last_yd: f64,
     /// Degrees the boat turns a tick (`deltaRotation`).
     pub delta_rotation: f32,
-    /// The keys `LocalPlayer.rideTick` set after the boat's last tick.
+    /// The keys the boat answers this tick.
     keys: Keys,
     pub on_ground: bool,
 }
@@ -388,19 +389,17 @@ impl Drive {
         if down {
             push -= 0.005;
         }
-        let yaw = boat.y_rot.to_radians();
-        boat.velocity.x += f64::from((-yaw).sin() * push);
-        boat.velocity.z += f64::from(yaw.cos() * push);
+        boat.velocity.x += f64::from(mth_sin(-boat.y_rot * DEG_TO_RAD) * push);
+        boat.velocity.z += f64::from(mth_cos(boat.y_rot * DEG_TO_RAD) * push);
         [right && !left || up, left && !right || up]
     }
 }
 
-/// One tick of the boat under its rower: it floats, answers the keys set
-/// after its last tick, and moves, stopped by blocks and by `obstacles`,
-/// the boxes of what a boat can't pass through
+/// One tick of the boat under its rower: it floats, answers `keys`, which
+/// its rower had after its last tick, and moves, stopped by blocks and by
+/// `obstacles`, the boxes of what a boat can't pass through
 /// (`AbstractBoat.canVehicleCollide`: other boats and whatever can be
-/// pushed, its own riders aside). `keys` are the rider's now, for the
-/// next. The paddles rowing, left then right.
+/// pushed, its own riders aside). The paddles rowing, left then right.
 pub fn tick(
     boat: &mut Boat,
     drive: &mut Drive,
@@ -408,6 +407,7 @@ pub fn tick(
     world: CollisionWorld<'_>,
     obstacles: &[Aabb],
 ) -> [bool; 2] {
+    drive.keys = keys;
     let old = drive.status;
     let status = drive.status(world, &bounding_box(boat.position));
     drive.status = Some(status);
@@ -437,7 +437,6 @@ pub fn tick(
     }
     boat.position += delta;
     drive.on_ground = on_ground;
-    drive.keys = keys;
     paddles
 }
 

@@ -212,6 +212,12 @@ impl LookDirection {
         self.x_rot_deg.to_radians()
     }
 
+    /// Vanilla `Entity.calculateViewVector`, through its sine table: what the
+    /// crosshair is on, and where on it, to the last bit the server is told.
+    pub fn view_vector(self) -> glam::DVec3 {
+        crate::physics::movement::look_angle(self.x_rot_deg, self.y_rot_deg)
+    }
+
     pub fn as_vec(self) -> Vec3 {
         let y_rot_rad = self.y_rot_rad();
         let x_rot_rad = self.x_rot_rad();

@@ -13,6 +13,7 @@ use crate::entity::components::LookDirection;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
 use crate::physics::collision::{CollisionWorld, resolve_collision};
+use crate::physics::movement::vanilla_yaw_sin_cos;
 
 /// Vanilla `AbstractHorse`'s step height (`createBaseHorseAttributes`).
 const HORSE_STEP_HEIGHT: f64 = 1.0;
@@ -68,7 +69,7 @@ pub fn tick(
             * f64::from(*jump_pending);
         horse.velocity.y = power;
         if forward > 0.0 {
-            let (sin, cos) = y_rot.to_radians().sin_cos();
+            let (sin, cos) = vanilla_yaw_sin_cos(y_rot);
             horse.velocity.x += f64::from(-0.4 * sin * *jump_pending);
             horse.velocity.z += f64::from(0.4 * cos * *jump_pending);
         }
@@ -165,10 +166,8 @@ fn move_relative(forward: f32, strafe: f32, speed: f32, y_rot: f32) -> DVec3 {
     } else {
         input
     } * f64::from(speed);
-    let (sin, cos) = (
-        y_rot.to_radians().sin() as f64,
-        y_rot.to_radians().cos() as f64,
-    );
+    let (sin, cos) = vanilla_yaw_sin_cos(y_rot);
+    let (sin, cos) = (f64::from(sin), f64::from(cos));
     DVec3::new(
         input.x * cos - input.z * sin,
         input.y,

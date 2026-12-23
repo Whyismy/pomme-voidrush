@@ -393,6 +393,7 @@ use pomme_protocol::{
     ClientRegistry, Direction, PacketTable, Phase, RegistryRemaps, RegistryTable, wire,
 };
 
+use crate::net::sender::EntityClick;
 use crate::recipe::MAX_SLOT_DISPLAY_DEPTH;
 
 pub struct Translation {
@@ -1340,6 +1341,13 @@ impl Translation {
     /// version's: id remap, `attack`/`interact` layout rewrites, and
     /// suppression of packets the older version lacks. Returns the frames to
     /// send (empty = suppressed, two for `interact`, one otherwise).
+    /// The frames an entity click takes on this wire, if it isn't told the
+    /// native way.
+    pub fn entity_click_frames(&self, click: &EntityClick) -> Option<Vec<Vec<u8>>> {
+        let v774 = self.game_ids.as_ref()?.v774.as_ref()?;
+        Some(legacy_entity_click(v774.interact_old_id, click))
+    }
+
     pub fn translate_outbound_game_frame(&self, mut frame: Vec<u8>) -> Vec<Vec<u8>> {
         let Some(ids) = &self.game_ids else {
             return vec![frame];
@@ -1371,11 +1379,9 @@ impl Translation {
             }
         }
         if let Some(v774) = &ids.v774 {
-            if id == v774.attack_id {
-                return translate_attack(v774.interact_old_id, &frame[pos..]);
-            }
-            if id == v774.interact_id {
-                return translate_interact(v774.interact_old_id, &frame[pos..]);
+            // Entity clicks go by `entity_click_frames`.
+            if id == v774.attack_id || id == v774.interact_id {
+                return Vec::new();
             }
         }
         if let Some(v770) = &ids.v770
@@ -3386,53 +3392,41 @@ fn translate_update_advancements(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Rewrites a native `attack` payload (`entityId`) into an old-layout
-/// `interact` frame with the `ATTACK` action. The old packet's trailing
-/// `usingSecondaryAction` bool doesn't exist on the new one and the server
-/// ignores it for attacks, so it's synthesized as false.
-fn translate_attack(interact_old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
-    let mut pos = 0;
-    let Some(entity_id) = wire::read_varint(payload, &mut pos) else {
-        return Vec::new();
-    };
-    let mut out = interact_frame(interact_old_id, entity_id, ACTION_ATTACK);
-    out.push(0);
-    vec![out]
-}
-
-/// Rewrites a native `interact` payload (`entityId, hand, LpVec3 location,
-/// usingSecondaryAction`) into old-layout `interact` frames. Old clients
-/// always send `INTERACT_AT` (raw-float hit location, then hand) and follow
-/// with `INTERACT` (hand only) unless the client-side `interactAt` result
-/// consumed the action (`Minecraft.startUseItem` in the reference). The
-/// translator can't evaluate that, so it always emits both — matching
-/// vanilla for the many entities whose `interactAt` passes, but sending an
-/// extra `INTERACT` to those that consume it (e.g. armor stands).
-fn translate_interact(interact_old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
-    let parse = || {
-        let mut pos = 0;
-        let entity_id = wire::read_varint(payload, &mut pos)?;
-        let hand = wire::read_varint(payload, &mut pos)?;
-        let location = wire::read_lp_vec3(payload, &mut pos)?;
-        let secondary = *payload.get(pos)?;
-        Some((entity_id, hand, location, secondary))
-    };
-    let Some((entity_id, hand, location, secondary)) = parse() else {
-        return Vec::new();
-    };
-
-    let mut at = interact_frame(interact_old_id, entity_id, ACTION_INTERACT_AT);
-    for c in [location.x as f32, location.y as f32, location.z as f32] {
-        at.extend_from_slice(&c.to_be_bytes());
+/// A click on an entity as versions before 26.1 have it: one `interact`
+/// packet for an attack, or `INTERACT_AT` (the hit point as raw floats, then
+/// the hand) and, unless that consumed the click, `INTERACT` (the hand).
+fn legacy_entity_click(interact_old_id: u32, click: &EntityClick) -> Vec<Vec<u8>> {
+    match *click {
+        EntityClick::Attack {
+            entity_id,
+            sneaking,
+        } => {
+            let mut out = interact_frame(interact_old_id, entity_id as u32, ACTION_ATTACK);
+            out.push(u8::from(sneaking));
+            vec![out]
+        }
+        EntityClick::Interact {
+            entity_id,
+            hand,
+            location,
+            sneaking,
+            at,
+        } => {
+            let mut first = interact_frame(interact_old_id, entity_id as u32, ACTION_INTERACT_AT);
+            for c in [location.x as f32, location.y as f32, location.z as f32] {
+                first.extend_from_slice(&c.to_be_bytes());
+            }
+            wire::write_varint(&mut first, hand);
+            first.push(u8::from(sneaking));
+            if at {
+                return vec![first];
+            }
+            let mut second = interact_frame(interact_old_id, entity_id as u32, ACTION_INTERACT);
+            wire::write_varint(&mut second, hand);
+            second.push(u8::from(sneaking));
+            vec![first, second]
+        }
     }
-    wire::write_varint(&mut at, hand);
-    at.push(secondary);
-
-    let mut plain = interact_frame(interact_old_id, entity_id, ACTION_INTERACT);
-    wire::write_varint(&mut plain, hand);
-    plain.push(secondary);
-
-    vec![at, plain]
 }
 
 /// 26.3's appended `dye_color` serializer, which no native entity uses.

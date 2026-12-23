@@ -1250,11 +1250,12 @@ impl Renderer {
         input: &mut InputState,
         dt: f32,
         sensitivity: f32,
+        scoping: bool,
         invert_x: bool,
         invert_y: bool,
     ) {
         self.camera
-            .update_look(input, dt, sensitivity, invert_x, invert_y);
+            .update_look(input, dt, sensitivity, scoping, invert_x, invert_y);
     }
 
     pub fn sync_camera_pos(&mut self, position: Position) {
@@ -1388,8 +1389,7 @@ impl Renderer {
             let from = pivot + dvec3(side(0), side(1), side(2));
             let hit = crate::player::interaction::raycast_shapes(
                 from,
-                dir,
-                dist,
+                from + dir.as_dvec3() * f64::from(dist),
                 chunks,
                 block_state_table,
                 &crate::physics::block_shape::visual_shape,

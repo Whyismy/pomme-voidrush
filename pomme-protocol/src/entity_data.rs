@@ -48,6 +48,7 @@ pub enum Serializer {
     Profile,
     /// `ROTATIONS`: an armor stand's part poses, x y z degrees.
     Rotations,
+    OptionalUuid,
     /// `PAINTING_VARIANT`: a holder, by registry id or spelled out.
     Painting,
     /// `PARTICLE`: one particle with its options, kept as its bytes.
@@ -87,6 +88,8 @@ pub enum Value {
     Variant(Variant, u32),
     Profile(Box<Profile>),
     Rotations([f32; 3]),
+    /// Who a tamed animal belongs to.
+    OptionalUuid(Option<u128>),
     Painting(Painting),
     /// A particle's type id and options, as sent.
     Particle(Box<[u8]>),
@@ -193,7 +196,7 @@ macro_rules! serializers_26_2 {
     // Direction
     S::Skip(ENUM),
     // OPTIONAL_LIVING_ENTITY_REFERENCE: EntityReference.java:34
-    S::Skip(Optional(&Uuid)),
+    S::OptionalUuid,
     S::BlockState,
     // 0 for none, not a bool.
     S::OptionalBlockState,
@@ -306,6 +309,7 @@ impl ItemCodec {
             S::Variant(variant) => Value::Variant(*variant, r.varint()?),
             S::Profile => Value::Profile(Box::new(read_profile(r)?)),
             S::Rotations => Value::Rotations([r.f32()?, r.f32()?, r.f32()?]),
+            S::OptionalUuid => Value::OptionalUuid(r.optional(Reader::uuid)?),
             S::Particle => {
                 let start = r.pos();
                 self.skip(r, &PARTICLE)?;

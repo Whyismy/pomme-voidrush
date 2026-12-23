@@ -35,14 +35,20 @@ fn death_fov_divisor(death_time: f32) -> f32 {
     (1.0 - 500.0 / (duration + 500.0)) * 2.0 + 1.0
 }
 
-/// Vanilla mouse sensitivity curve from `MouseHandler.turnPlayer`, including
-/// the 0.15 turn scale applied by `Entity.turn`.
-///
-/// TODO: `turnPlayer`'s other branches are unmodelled — `smoothCamera` and
-/// scoping (`sensitivityMod` without the `* 8.0`).
-fn mouse_sensitivity_multiplier(sensitivity: f32) -> f32 {
-    let scaled = sensitivity * 0.6 + 0.2;
-    scaled * scaled * scaled * 8.0 * 0.15
+/// Vanilla `MouseHandler.turnPlayer`'s scale of the mouse's counts, an
+/// eighth as fast through a spyglass. The arithmetic is vanilla's own, its
+/// widened float constants included: a turn is always a whole number of the
+/// step this gives, and servers know which steps there are.
+// TODO: `smoothCamera`.
+fn mouse_turn_scale(sensitivity: f32, scoping: bool) -> f64 {
+    let base = f64::from(sensitivity) * f64::from(0.6_f32) + f64::from(0.2_f32);
+    let cubed = base * base * base;
+    if scoping { cubed } else { cubed * 8.0 }
+}
+
+/// Vanilla `Entity.turn`'s scale of a turn, in degrees.
+fn turn_degrees(turn: f64) -> f32 {
+    turn as f32 * 0.15
 }
 
 /// `turnPlayer`'s `invertMouseX`/`Y` negation.
@@ -272,6 +278,7 @@ impl Camera {
         input: &mut InputState,
         dt: f32,
         sensitivity: f32,
+        scoping: bool,
         invert_x: bool,
         invert_y: bool,
     ) {
@@ -281,10 +288,10 @@ impl Camera {
 
         if input.is_cursor_captured() {
             let (dx, dy) = input.consume_mouse_delta();
-            let mouse_sensitivity = mouse_sensitivity_multiplier(sensitivity);
+            let scale = mouse_turn_scale(sensitivity, scoping);
             self.turn(
-                dx as f32 * mouse_sensitivity * invert_sign(invert_x),
-                dy as f32 * mouse_sensitivity * invert_sign(invert_y),
+                turn_degrees(dx * scale) * invert_sign(invert_x),
+                turn_degrees(dy * scale) * invert_sign(invert_y),
             );
         }
     }
@@ -975,7 +982,10 @@ mod tests {
     #[test]
     fn mouse_sensitivity_curve_matches_vanilla() {
         for (sensitivity, expected) in [(0.0, 0.0096), (0.5, 0.15), (1.0, 0.6144)] {
-            assert!((mouse_sensitivity_multiplier(sensitivity) - expected).abs() < 1e-6);
+            let step = turn_degrees(mouse_turn_scale(sensitivity, false));
+            assert!((step - expected).abs() < 1e-6);
+            let scoped = turn_degrees(mouse_turn_scale(sensitivity, true));
+            assert!((scoped * 8.0 - expected).abs() < 1e-6);
         }
     }
 

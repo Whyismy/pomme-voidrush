@@ -1,4 +1,5 @@
 pub mod cooldowns;
+pub mod entity_use;
 pub mod hand_equip;
 pub mod interaction;
 pub mod inventory;
@@ -8,10 +9,13 @@ pub mod tab_list;
 use glam::{dvec2, dvec3};
 use inventory::Inventory;
 
-use crate::attribute::AttributeMap;
+use crate::attribute::{
+    AttributeKind, AttributeMap, AttributeModifier, AttributeModifierOperation,
+};
 use crate::entity::HURT_DURATION;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::physics::aabb::Aabb;
+use crate::physics::movement::SPRINT_SPEED_MODIFIER;
 use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateTable, Fluid, FluidKind};
 
@@ -303,6 +307,13 @@ pub struct LocalPlayer {
     pub invisible: bool,
     /// The physical SWIMMING pose, chosen by `Player.updatePlayerPose`.
     pub swimming_pose: bool,
+    /// `Pose.FALL_FLYING` or `Pose.SPIN_ATTACK`: as low as swimming, but no
+    /// crawl.
+    pub flat_pose: bool,
+    /// `LivingEntity.isAutoSpinAttack`, a flag the server sets.
+    pub spinning: bool,
+    /// Vanilla `autoSpinAttackTicks`: what is left of a Riptide launch.
+    pub spin_ticks: u32,
     pub air_supply: i32,
     /// Vanilla LocalPlayer.portalEffectIntensity: drives the full-screen
     /// portal overlay while standing in a nether portal.
@@ -422,6 +433,9 @@ impl LocalPlayer {
             fall_flying: false,
             invisible: false,
             swimming_pose: false,
+            flat_pose: false,
+            spinning: false,
+            spin_ticks: 0,
             air_supply: MAX_AIR_SUPPLY,
             portal_effect_intensity: 0.0,
             prev_portal_effect_intensity: 0.0,
@@ -498,6 +512,9 @@ impl LocalPlayer {
         self.under_water = false;
         self.swimming = false;
         self.swimming_pose = false;
+        self.flat_pose = false;
+        self.spinning = false;
+        self.spin_ticks = 0;
         self.sleep_counter = 0;
         self.on_ground = false;
 
@@ -533,8 +550,6 @@ impl LocalPlayer {
     /// The shared entity flags (bit 0 on fire, bit 3 sprinting, bit 4
     /// swimming, bit 5 invisible, bit 6 glowing) the server sets on the local
     /// player.
-    // TODO: vanilla's sprint speed modifier only follows a local
-    // `setSprinting`; this server flag also drives pomme's movement speed.
     pub fn sync_shared_flags(&mut self, flags: u8) {
         self.on_fire = crate::entity::shared_flags_on_fire(flags);
         self.fall_flying = flags & 0x80 != 0;
@@ -542,6 +557,22 @@ impl LocalPlayer {
         self.swimming = flags & 0x10 != 0;
         self.glowing = crate::entity::shared_flags_glowing(flags);
         self.invisible = crate::entity::shared_flags_invisible(flags);
+    }
+
+    /// Vanilla `LivingEntity.setSprinting`: the flag, and the speed that goes
+    /// with it. The server's flag alone (`sync_shared_flags`) changes no
+    /// speed, and its attribute snapshot may take the speed away again.
+    pub fn set_sprinting(&mut self, sprinting: bool) {
+        self.sprinting = sprinting;
+        self.attributes.set_modifier(
+            AttributeKind::MovementSpeed,
+            AttributeModifier {
+                id: "minecraft:sprinting".into(),
+                amount: SPRINT_SPEED_MODIFIER,
+                operation: AttributeModifierOperation::MultipliedTotal,
+            },
+            sprinting,
+        );
     }
 
     pub fn snapshot_render_state(&mut self) {
@@ -604,7 +635,7 @@ impl LocalPlayer {
     }
 
     pub fn height(&self) -> f64 {
-        if self.swimming_pose || self.fall_flying {
+        if self.swimming_pose || self.flat_pose {
             SWIMMING_HEIGHT
         } else if self.crouching {
             CROUCH_HEIGHT
@@ -620,7 +651,7 @@ impl LocalPlayer {
     pub fn target_eye_height(&self) -> f32 {
         if self.is_sleeping() {
             SLEEPING_EYE_HEIGHT
-        } else if self.swimming_pose {
+        } else if self.swimming_pose || self.flat_pose {
             SWIMMING_EYE_HEIGHT
         } else if self.crouching {
             CROUCH_EYE_HEIGHT
@@ -652,6 +683,12 @@ impl LocalPlayer {
 
     pub fn prev_eye_pos(&self) -> Position {
         self.prev_position + dvec3(0.0, f64::from(self.prev_eye_height), 0.0)
+    }
+
+    /// Vanilla `Entity.getEyePosition`, where the crosshair's ray starts: the
+    /// pose's own eye height, which the camera only eases toward.
+    pub fn aim_pos(&self) -> Position {
+        self.position + dvec3(0.0, f64::from(self.target_eye_height()), 0.0)
     }
 
     pub fn eye_pos(&self) -> Position {

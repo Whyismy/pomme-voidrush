@@ -1,0 +1,347 @@
+//! Plays a scenario tick by tick and records every packet it makes the
+//! client send, in the form the vanilla recorder writes
+//! (`tests/ingame/parity/README.md`), so the two can be compared.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::app::core::AppCore;
+use crate::app::input::Action;
+use crate::app::phases::Gfx;
+use crate::app::phases::in_game::GameState;
+use crate::entity::components::LookDirection;
+use crate::net::connection::ConnectionHandle;
+
+/// Every game frame written since the recording began, in the session's own
+/// protocol.
+static FRAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// 0 off, 1 on.
+static RECORDING: AtomicU8 = AtomicU8::new(0);
+
+/// Starts or stops recording, from the task that writes the frames.
+pub fn mark(on: bool) {
+    if on {
+        FRAMES.lock().unwrap().clear();
+    }
+    RECORDING.store(u8::from(on), Ordering::Release);
+}
+
+pub fn record(frame: &[u8]) {
+    if RECORDING.load(Ordering::Acquire) != 0 {
+        FRAMES.lock().unwrap().push(frame.to_vec());
+    }
+}
+
+thread_local! {
+    /// The scenario being played, run from inside the frame's tick loop.
+    static CURRENT: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Plays `trace` from the next client tick on.
+pub fn play(trace: Trace) {
+    CURRENT.set(Some(trace));
+}
+
+/// The playing scenario's result once it's over.
+pub fn finished() -> Option<Result<(), String>> {
+    CURRENT.with_borrow_mut(|current| {
+        let result = current.as_mut()?.result.take()?;
+        *current = None;
+        Some(result)
+    })
+}
+
+/// The next thing the server said. While a scenario plays it is held back a
+/// tick: vanilla's test client runs in step with its server and hears each
+/// answer two ticks on, a free-running one after the next.
+pub fn next_event(
+    rx: &crossbeam_channel::Receiver<crate::net::NetworkEvent>,
+) -> Option<crate::net::NetworkEvent> {
+    CURRENT.with_borrow_mut(|current| {
+        let Some(trace) = current else {
+            return rx.try_recv().ok();
+        };
+        while let Ok(event) = rx.try_recv() {
+            trace.held.push_back((trace.ticks, event));
+        }
+        match trace.held.front() {
+            Some((at, _)) if *at < trace.ticks || trace.stopped.is_some() => {
+                trace.held.pop_front().map(|(_, event)| event)
+            }
+            _ => None,
+        }
+    })
+}
+
+pub fn before_tick(
+    core: &mut AppCore,
+    gfx: &mut Gfx,
+    connection: &ConnectionHandle,
+    game: &mut GameState,
+) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(trace) = current
+            && trace.result.is_none()
+            && let Err(e) = trace.before_tick(core, gfx, connection, game)
+        {
+            trace.result = Some(Err(e));
+        }
+    });
+}
+
+pub fn after_tick(game: &GameState) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(trace) = current {
+            trace.after_tick(game);
+        }
+    });
+}
+
+enum Line {
+    Command(String),
+    Wait(u32),
+    Begin,
+    /// At a tick after `Begin`, or straight away before it.
+    Act(Option<u32>, Vec<String>),
+    End(u32),
+}
+
+pub struct Trace {
+    lines: std::collections::VecDeque<Line>,
+    out: PathBuf,
+    wait: u32,
+    tick: Option<u32>,
+    states: Vec<String>,
+    /// Client ticks since it was started, and what came from the server in
+    /// which of them.
+    ticks: u64,
+    held: std::collections::VecDeque<(u64, crate::net::NetworkEvent)>,
+    /// Ticks since the recording stopped, for its last frames to be written.
+    stopped: Option<u32>,
+    result: Option<Result<(), String>>,
+}
+
+impl Trace {
+    pub fn load(path: &Path, out: PathBuf) -> Result<Self, String> {
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut begun = false;
+        let mut lines = std::collections::VecDeque::new();
+        for line in source.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let number = |s: &str| s.parse::<u32>().map_err(|e| format!("{line}: {e}"));
+            lines.push_back(if let Some(command) = line.strip_prefix("> ") {
+                Line::Command(command.to_owned())
+            } else if let Some(ticks) = line.strip_prefix("~ ") {
+                Line::Wait(number(ticks)?)
+            } else if line == "--" {
+                begun = true;
+                Line::Begin
+            } else {
+                let mut words: Vec<String> = line.split(' ').map(str::to_owned).collect();
+                if !begun {
+                    Line::Act(None, words)
+                } else {
+                    let at = number(&words.remove(0))?;
+                    if words == ["end"] {
+                        Line::End(at)
+                    } else {
+                        Line::Act(Some(at), words)
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            lines,
+            out,
+            wait: 0,
+            tick: None,
+            states: Vec::new(),
+            ticks: 0,
+            held: Default::default(),
+            stopped: None,
+            result: None,
+        })
+    }
+
+    /// Runs before each client tick, as vanilla polls its events before one.
+    fn before_tick(
+        &mut self,
+        core: &mut AppCore,
+        gfx: &mut Gfx,
+        connection: &ConnectionHandle,
+        game: &mut GameState,
+    ) -> Result<(), String> {
+        if let Some(ticks) = &mut self.stopped {
+            *ticks += 1;
+            if *ticks == 5 {
+                self.write()?;
+                self.result = Some(Ok(()));
+            }
+            return Ok(());
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return Ok(());
+        }
+        loop {
+            match self.lines.front() {
+                Some(Line::Act(Some(at), _) | Line::End(at)) if self.tick < Some(*at) => break,
+                None => return Err("a scenario needs an end".into()),
+                _ => {}
+            }
+            match self.lines.pop_front().expect("checked above") {
+                Line::Command(command) => connection.packet_tx.send_chat(format!("/{command}")),
+                Line::Wait(ticks) => {
+                    self.wait = ticks;
+                    return Ok(());
+                }
+                Line::Begin => {
+                    connection.packet_tx.trace(true);
+                    self.tick = Some(0);
+                }
+                Line::Act(_, words) if words[0] == "cmd" => connection
+                    .packet_tx
+                    .send_chat(format!("/{}", words[1..].join(" "))),
+                Line::Act(_, words) => act(core, gfx, game, &words)?,
+                Line::End(_) => {
+                    connection.packet_tx.trace(false);
+                    release_all(core);
+                    self.stopped = Some(0);
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs after each client tick has marked its end.
+    fn after_tick(&mut self, game: &GameState) {
+        self.ticks += 1;
+        if let Some(tick) = &mut self.tick
+            && self.stopped.is_none()
+        {
+            *tick += 1;
+            let p = &game.player;
+            let v = *p.velocity;
+            self.states.push(format!(
+                "S {:?} {:?} {:?} v {:?} {:?} {:?} look {:?} {:?} ground {} sprint {} crouch {} swim {} glide {} fly {}",
+                p.position.x, p.position.y, p.position.z, v.x, v.y, v.z,
+                p.look_dir.y_rot_deg(), p.look_dir.x_rot_deg(),
+                p.on_ground, p.sprinting, p.crouching, p.swimming, p.fall_flying, p.flying,
+            ));
+        }
+    }
+
+    fn write(&self) -> Result<(), String> {
+        use pomme_protocol::{Direction, PacketTable, Phase};
+        let table = PacketTable::for_protocol(crate::version::session_protocol())
+            .ok_or("no packet table for this protocol")?;
+        let mut states = self.states.iter();
+        let mut out = String::new();
+        for frame in FRAMES.lock().unwrap().iter() {
+            let id = frame.first().copied().unwrap_or_default();
+            let name = table
+                .name_of(Phase::Game, Direction::Serverbound, u32::from(id))
+                .unwrap_or("unknown");
+            out += &format!("P {name} ");
+            for byte in &frame[1..] {
+                out += &format!("{byte:02x}");
+            }
+            out.push('\n');
+            if name == "client_tick_end" {
+                out += states.next().map_or("S none", String::as_str);
+                out.push('\n');
+            }
+        }
+        if let Some(dir) = self.out.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&self.out, out).map_err(|e| format!("{}: {e}", self.out.display()))
+    }
+}
+
+const KEYS: [(&str, Action); 9] = [
+    ("forward", Action::Forward),
+    ("back", Action::Backward),
+    ("left", Action::StrafeLeft),
+    ("right", Action::StrafeRight),
+    ("jump", Action::Jump),
+    ("sneak", Action::Sneak),
+    ("sprint", Action::Sprint),
+    ("drop", Action::DropItem),
+    ("swap", Action::SwapOffhand),
+];
+
+fn key(core: &mut AppCore, name: &str, down: bool) -> Result<(), String> {
+    let action = match name.strip_prefix("slot") {
+        Some(slot) => Action::from_id(&format!("key.hotbar.{slot}")),
+        None => KEYS.iter().find(|(id, _)| *id == name).map(|(_, a)| *a),
+    }
+    .ok_or_else(|| format!("no key {name}"))?;
+    let code = action.default_key().ok_or("unbound key")?;
+    core.input.harness_key(code, down);
+    Ok(())
+}
+
+fn release_all(core: &mut AppCore) {
+    for (name, _) in KEYS {
+        let _ = key(core, name, false);
+    }
+    for button in [
+        winit::event::MouseButton::Left,
+        winit::event::MouseButton::Right,
+    ] {
+        core.input
+            .on_mouse_button(button, winit::event::ElementState::Released);
+    }
+}
+
+fn act(
+    core: &mut AppCore,
+    gfx: &mut Gfx,
+    game: &mut GameState,
+    words: &[String],
+) -> Result<(), String> {
+    use winit::event::{ElementState, MouseButton};
+    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        // The key opens and closes the screen between frames, not in a tick.
+        ["key", "inventory", state] => {
+            if state == "down" {
+                if game.inventory_open {
+                    game.close_inventory();
+                } else {
+                    game.open_inventory();
+                }
+            }
+            Ok(())
+        }
+        ["key", name, state] => key(core, name, state == "down"),
+        ["mouse", button, state] => {
+            core.input.on_mouse_button(
+                if button == "left" {
+                    MouseButton::Left
+                } else {
+                    MouseButton::Right
+                },
+                if state == "down" {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+            );
+            Ok(())
+        }
+        ["look", y, x] => {
+            let parse = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
+            let look = LookDirection::new(parse(y)?, parse(x)?);
+            game.player.look_dir = look;
+            gfx.renderer.reset_camera(game.player.eye_pos(), look);
+            Ok(())
+        }
+        _ => Err(format!("unknown action {}", words.join(" "))),
+    }
+}

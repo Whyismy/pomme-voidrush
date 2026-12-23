@@ -63,6 +63,9 @@ struct StepFile {
     timeout_ms: Option<u64>,
     /// How many pixels `match_screenshots` lets differ (default 0).
     max_differing_pixels: Option<usize>,
+    /// A scenario in `$POMME_PARITY_DIR/scenarios` to play tick by tick, its
+    /// packets recorded in `out/pomme` beside it.
+    trace: Option<String>,
 }
 
 /// A `resource_pack` step's pack: where it is and its SHA-1.
@@ -282,6 +285,7 @@ enum Step {
     /// within [`MATCH_TOLERANCE`], but for at most this many pixels.
     MatchScreenshots([String; 2], usize),
     Expect(Expect, Duration),
+    Trace(String),
 }
 
 impl StepFile {
@@ -360,6 +364,9 @@ impl StepFile {
                 self.max_differing_pixels.unwrap_or(0),
             ));
         }
+        if let Some(name) = self.trace {
+            steps.push(Step::Trace(name));
+        }
         if let Some(expect) = self.expect {
             steps.push(Step::Expect(expect, timeout.unwrap_or(DEFAULT_TIMEOUT)));
         }
@@ -404,6 +411,8 @@ pub struct Script {
     step_started: Option<Instant>,
     /// The screenshot the current step is waiting on.
     pending_shot: Option<PathBuf>,
+    /// The current `trace` step's scenario is playing.
+    tracing: bool,
     reports: Vec<StepReport>,
 }
 
@@ -424,6 +433,7 @@ impl Script {
             next: 0,
             step_started: None,
             pending_shot: None,
+            tracing: false,
             reports: Vec::new(),
         })
     }
@@ -466,6 +476,26 @@ impl Script {
                     }
                 };
                 exec::screenshot_progress(phase, &path, started)
+            }
+            Step::Trace(name) => {
+                if self.tracing {
+                    let result = super::trace::finished();
+                    self.tracing = result.is_none();
+                    result
+                } else {
+                    let dir = PathBuf::from(std::env::var("POMME_PARITY_DIR").unwrap_or_default());
+                    match super::trace::Trace::load(
+                        &dir.join("scenarios").join(format!("{name}.txt")),
+                        dir.join("out/pomme").join(format!("{name}.txt")),
+                    ) {
+                        Ok(trace) => {
+                            super::trace::play(trace);
+                            self.tracing = true;
+                            None
+                        }
+                        Err(e) => Some(Err(e)),
+                    }
+                }
             }
             Step::MatchScreenshots(names, allowed) => Some(self.match_screenshots(names, *allowed)),
             Step::Expect(expect, timeout) => match check(expect, phase) {

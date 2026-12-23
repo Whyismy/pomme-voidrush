@@ -10,6 +10,8 @@ use crate::recipe::{RecipeBookType, RecipeDisplayId};
 pub enum Outbound {
     Packet(Box<ServerboundGamePacket>),
     Raw(Vec<u8>),
+    /// A click on an entity, which wire versions tell differently.
+    EntityClick(EntityClick),
     /// Typed chat, or a command with its leading `/`.
     ChatInput(String),
     /// Vanilla `handleLogin`'s chat reset.
@@ -23,6 +25,45 @@ pub enum Outbound {
         id: String,
         payload: Option<simdnbt::owned::NbtTag>,
     },
+    /// Starts or stops the harness recording what is written.
+    #[cfg(feature = "test-harness")]
+    Trace(bool),
+}
+
+/// Vanilla `MultiPlayerGameMode.attack`, and `interactAt` with `interact`.
+/// `sneaking` is the packet's `usingSecondaryAction`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EntityClick {
+    Attack {
+        entity_id: i32,
+        sneaking: bool,
+    },
+    Interact {
+        entity_id: i32,
+        /// 0 main, 1 off.
+        hand: u32,
+        /// The hit point from the entity's position.
+        location: glam::DVec3,
+        sneaking: bool,
+        /// `interactAt` consumed the click, so no `interact` follows it.
+        at: bool,
+    },
+}
+
+impl EntityClick {
+    /// The native packet.
+    pub fn encode(&self) -> Vec<u8> {
+        match *self {
+            Self::Attack { entity_id, .. } => pomme_protocol::wire::encode_attack(entity_id),
+            Self::Interact {
+                entity_id,
+                hand,
+                location,
+                sneaking,
+                ..
+            } => pomme_protocol::wire::encode_interact(entity_id, hand, location, sneaking),
+        }
+    }
 }
 
 /// A `LastSeenMessagesTracker` update, recorded by the chat UI.
@@ -49,6 +90,10 @@ impl PacketSender {
         self.queue(Outbound::Raw(bytes));
     }
 
+    pub fn click_entity(&self, click: EntityClick) {
+        self.queue(Outbound::EntityClick(click));
+    }
+
     pub fn send_chat(&self, input: String) {
         if crate::frame_log::handle_chat(&input) {
             return;
@@ -62,6 +107,11 @@ impl PacketSender {
 
     pub fn mark_chat(&self, mark: ChatMark) {
         self.queue(Outbound::ChatMark(Box::new(mark)));
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn trace(&self, on: bool) {
+        self.queue(Outbound::Trace(on));
     }
 
     pub fn send_custom_click(&self, id: String, payload: Option<simdnbt::owned::NbtTag>) {

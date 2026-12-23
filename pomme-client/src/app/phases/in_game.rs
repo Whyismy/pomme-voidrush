@@ -1005,6 +1005,50 @@ impl GameState {
 
     /// The container menu the player currently has open (0 = survival
     /// inventory), if any.
+    /// Vanilla `Level.isRainingAt`.
+    pub fn is_raining_at(&self, pos: glam::DVec3) -> bool {
+        use crate::renderer::pipelines::weather::{Precip, precipitation_for};
+        let [x, y, z] = [pos.x, pos.y, pos.z].map(|c| c.floor() as i32);
+        self.sky_state.rain() > 0.2
+            && self.chunk_store.motion_blocking_height(x, z) <= y
+            && precipitation_for(
+                &self
+                    .biome_climate
+                    .get(&self.chunk_store.biome_id(x, y, z))
+                    .copied()
+                    .unwrap_or_default(),
+                y,
+            ) == Precip::Rain
+    }
+
+    /// Vanilla `Entity.isInWaterOrRain` for the player.
+    pub fn player_is_wet(&self) -> bool {
+        let feet = glam::DVec3::from(self.player.position);
+        self.player.in_water
+            || self.is_raining_at(feet)
+            || self.is_raining_at(feet + glam::DVec3::Y * self.player.height())
+    }
+
+    /// Tells the server when a container menu has closed, so it returns or
+    /// drops the cursor stack (and a crafting grid's contents). The creative
+    /// inventory closes as the player's own.
+    pub fn sync_container_close(&mut self, connection: &ConnectionHandle) {
+        let open_menu = self
+            .open_menu_id()
+            .or(self.creative_inventory_open.then_some(0));
+        if let Some(prev) = self.container_was_open
+            && open_menu != Some(prev)
+        {
+            use azalea_protocol::packets::game::s_container_close::ServerboundContainerClose;
+            connection
+                .packet_tx
+                .send(ServerboundGamePacket::ContainerClose(
+                    ServerboundContainerClose { container_id: prev },
+                ));
+        }
+        self.container_was_open = open_menu;
+    }
+
     pub fn open_menu_id(&self) -> Option<i32> {
         if let Some(c) = &self.open_container {
             Some(c.id)
@@ -2917,10 +2961,12 @@ pub fn update_game(
     }
 
     if game.input_live() && game.chunk_load_bench.is_none() {
+        let scoping = game.interaction.is_scoping() && gfx.renderer.is_first_person();
         gfx.renderer.update_camera(
             &mut core.input,
             dt,
             core.menu.sensitivity,
+            scoping,
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
         );
@@ -2944,6 +2990,9 @@ pub fn update_game(
         }
     }
     for _ in 0..ticks {
+        #[cfg(feature = "test-harness")]
+        crate::harness::trace::before_tick(core, gfx, connection, game);
+        game.sync_container_close(connection);
         game.tick_rate.tick();
         game.tick_count = game.tick_count.wrapping_add(1);
         // `LivingEntity.tick`: an elytra's wings ease toward their pose.
@@ -2981,7 +3030,7 @@ pub fn update_game(
         if game.dead && !has_screen {
             match crate::app::core::death_route(game.show_death_screen) {
                 crate::app::core::DeathRoute::ShowDeathScreen => {
-                    core.open_death_screen(connection, &gfx.window, game, None);
+                    core.open_death_screen(&gfx.window, game, None);
                 }
                 crate::app::core::DeathRoute::Respawn => core.send_respawn(connection, game),
             }
@@ -3203,6 +3252,8 @@ pub fn update_game(
             game.xp_display_start_tick = game.tick_count as i64;
         }
         AppCore::send_client_tick_end(connection);
+        #[cfg(feature = "test-harness")]
+        crate::harness::trace::after_tick(game);
     }
     if ticked {
         gfx.renderer.tick_lightmap(lightmap_info(
@@ -6920,20 +6971,7 @@ pub fn update_game(
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
 
-    // Tell the server when a container menu closes so it returns/drops the
-    // cursor stack (and a crafting grid's contents).
-    let open_menu = game.open_menu_id();
-    if let Some(prev) = game.container_was_open
-        && open_menu != Some(prev)
-    {
-        use azalea_protocol::packets::game::s_container_close::ServerboundContainerClose;
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::ContainerClose(
-                ServerboundContainerClose { container_id: prev },
-            ));
-    }
-    game.container_was_open = open_menu;
+    game.sync_container_close(connection);
     if let Some((_, slot, _)) = stop_hovering {
         send_bundle_selection(&connection.packet_tx, slot, crate::ui::bundle::NO_SELECTION);
     }

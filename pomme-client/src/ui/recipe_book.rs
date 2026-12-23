@@ -796,9 +796,12 @@ pub fn handle_input(
     // Book changes above (search, tab, filter, page, visibility) take effect
     // this frame.
     state.prepare(book, spec, slots);
-    state.init_page_buttons(book, sender);
-
+    // Vanilla lists nothing, and so marks nothing seen, while the book is shut.
     let visible = visible(book, spec.kind);
+    if visible {
+        state.init_page_buttons(book, sender);
+    }
+
     let main_x_offset = main_x_offset(book, spec.kind, screen_w, gs);
     RecipeBookFrame {
         visible,

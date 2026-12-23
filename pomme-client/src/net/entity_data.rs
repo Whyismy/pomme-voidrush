@@ -405,6 +405,7 @@ fn send_scalar(id: i32, index: u8, value: &Value, event_tx: &Sender<NetworkEvent
         Value::Float(v) => MetaValue::Float(*v),
         Value::Long(v) => MetaValue::Long(*v),
         Value::Rotations(v) => MetaValue::Rotations(*v),
+        Value::OptionalUuid(v) => MetaValue::Owner(v.map(uuid::Uuid::from_u128)),
         _ => return,
     };
     send_ordered(event_tx, NetworkEvent::EntityData { id, index, value });
@@ -418,6 +419,9 @@ pub(super) fn from_azalea(value: &EntityDataValue) -> Option<Value> {
         EntityDataValue::Long(v) => Value::Long(*v),
         EntityDataValue::Float(v) => Value::Float(*v),
         EntityDataValue::Rotations(r) => Value::Rotations([r.x, r.y, r.z]),
+        EntityDataValue::OptionalLivingEntityReference(owner) => {
+            Value::OptionalUuid(owner.map(|uuid| uuid.as_u128()))
+        }
         EntityDataValue::Boolean(v) => Value::Bool(*v),
         EntityDataValue::OptionalFormattedText(text) => Value::OptionalComponent(match text {
             Some(text) => {

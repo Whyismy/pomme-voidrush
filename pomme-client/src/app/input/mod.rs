@@ -65,6 +65,9 @@ pub struct InputState {
     cursor_captured: bool,
     touch: TouchControls,
     selected_slot: u8,
+    /// The hotbar key pressed since the last tick, which takes effect in it
+    /// (`Minecraft.handleKeybinds`); the wheel's step is immediate.
+    hotbar_press: Option<u8>,
     left_click: ClickState,
     right_click: ClickState,
     middle_click: ClickState,
@@ -197,6 +200,7 @@ impl InputState {
             cursor_captured: true,
             touch: TouchControls::default(),
             selected_slot: 0,
+            hotbar_press: None,
             left_click: ClickState::default(),
             right_click: ClickState::default(),
             middle_click: ClickState::default(),
@@ -557,6 +561,13 @@ impl InputState {
             .collect()
     }
 
+    /// How often `action` was pressed since the last tick, a controller's
+    /// or a finger's press among them.
+    pub fn take_clicks(&mut self, action: Action) -> u32 {
+        let clicks = self.click_counts.remove(&action).unwrap_or(0);
+        clicks.max(u32::from(self.action_just_pressed(action)))
+    }
+
     /// Queues one press of `action`, vanilla `KeyMapping.click`.
     fn click(&mut self, action: Action) {
         *self.click_counts.entry(action).or_insert(0) += 1;
@@ -758,6 +769,7 @@ impl InputState {
     pub fn clear_click_counts(&mut self) {
         self.click_counts.clear();
         self.spectator_slot_presses.clear();
+        self.hotbar_press = None;
     }
 
     /// Digit presses queued for the spectator menu since the last tick.
@@ -833,6 +845,17 @@ impl InputState {
     #[cfg(feature = "test-harness")]
     pub fn hold_key(&mut self, code: KeyCode, down: bool) {
         self.harness_hold = Some((code, down));
+    }
+
+    /// Presses `code` or lets it go at once.
+    #[cfg(feature = "test-harness")]
+    pub fn harness_key(&mut self, code: KeyCode, down: bool) {
+        let state = if down {
+            ElementState::Pressed
+        } else {
+            ElementState::Released
+        };
+        self.on_key(code, state, false);
     }
 
     /// The key a harness `press` released, once.
@@ -1135,6 +1158,13 @@ impl InputState {
         if self.spectator {
             self.spectator_slot_presses.push(slot);
         } else {
+            self.hotbar_press = Some(slot);
+        }
+    }
+
+    /// Vanilla `handleKeybinds`' hotbar keys, once a tick.
+    pub fn apply_hotbar_press(&mut self) {
+        if let Some(slot) = self.hotbar_press.take() {
             self.selected_slot = slot;
         }
     }
@@ -1512,9 +1542,11 @@ mod binding_lookup_tests {
             .key_bindings
             .set(Action::Hotbar3, vec![InputKey::Keyboard(KeyCode::KeyJ)]);
         input.on_key(KeyCode::Digit3, ElementState::Pressed, false);
+        input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 0);
         input.on_key(KeyCode::Digit3, ElementState::Released, false);
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
+        input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 2);
         input.on_key(KeyCode::KeyJ, ElementState::Released, false);
         input.end_frame();
@@ -1522,6 +1554,7 @@ mod binding_lookup_tests {
         input.set_selected_slot(0);
         input.spectator = true;
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
+        input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 0);
         assert_eq!(input.take_spectator_slot_presses(), [2]);
         input.on_key(KeyCode::KeyJ, ElementState::Released, false);
@@ -1531,6 +1564,7 @@ mod binding_lookup_tests {
         assert_eq!(input.hotbar_key_just_pressed(), None);
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
         assert!(input.take_spectator_slot_presses().is_empty());
+        input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 0);
         assert_eq!(input.hotbar_key_just_pressed(), Some(2));
     }
@@ -1629,6 +1663,7 @@ mod binding_lookup_tests {
         input.key_bindings.set(Action::Hotbar3, vec![j]);
         input.key_bindings.set(Action::Hotbar5, vec![j]);
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
+        input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 4);
         input.on_key(KeyCode::KeyJ, ElementState::Released, false);
 
