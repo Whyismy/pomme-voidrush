@@ -1084,9 +1084,23 @@ struct GameLoopArgs {
     key_pair_rx: mpsc::UnboundedReceiver<Option<std::sync::Arc<ProfileKeyPair>>>,
 }
 
+/// As many packets as a bundle holds before vanilla's `BundlerInfo` gives up.
+const MAX_BUNDLE_SIZE: usize = 4096;
+
+/// Hands the game thread the events made so far as one, see
+/// [`NetworkEvent::Together`].
+fn hand_over(made: &crossbeam_channel::Receiver<NetworkEvent>, game_tx: &Sender<NetworkEvent>) {
+    let mut events: Vec<_> = made.try_iter().collect();
+    match events.len() {
+        0 => {}
+        1 => send_ordered(game_tx, events.remove(0)),
+        _ => send_ordered(game_tx, NetworkEvent::Together(events)),
+    }
+}
+
 async fn game_loop(
     conn: &mut Conn,
-    event_tx: &Sender<NetworkEvent>,
+    game_tx: &Sender<NetworkEvent>,
     args: GameLoopArgs,
 ) -> Result<(), ConnectionError> {
     let GameLoopArgs {
@@ -1113,13 +1127,23 @@ async fn game_loop(
     // Share the registries with the game loop for hashing predicted container
     // clicks.
     send_ordered(
-        event_tx,
+        game_tx,
         NetworkEvent::Registries(configured.registries.clone()),
     );
     send_ordered(
-        event_tx,
+        game_tx,
         NetworkEvent::DialogRegistry(configured.dialogs.clone()),
     );
+
+    // What packets do waits here until the packet, or the bundle it came in,
+    // is through (vanilla `PacketBundlePacker`).
+    let (event_tx, made) = crossbeam_channel::unbounded();
+    let event_tx = &event_tx;
+    let mut bundle: Option<usize> = None;
+    // The few replies vanilla gives from its network thread come from the
+    // main one when what they answer was bundled.
+    let (answer_tx, mut answers) = mpsc::unbounded_channel();
+    let bundled_sender = PacketSender::new(answer_tx);
 
     let translation = super::translate::active();
     let mut inbound_chat =
@@ -1149,6 +1173,12 @@ async fn game_loop(
         write_game_frame(&mut conn.writer, translation, serialize_frame(&brand)?).await?;
     }
     loop {
+        while let Ok(answer) = answers.try_recv() {
+            send_ordered(event_tx, NetworkEvent::Answer(answer));
+        }
+        if bundle.is_none() {
+            hand_over(&made, game_tx);
+        }
         let raw = if let Some(raw) = deferred_login.take() {
             Ok(raw)
         } else {
@@ -1193,8 +1223,23 @@ async fn game_loop(
             None => raw,
         };
         if let Some(reason) = super::lifecycle_wire::read_disconnect(&raw) {
-            return kicked(event_tx, reason);
+            return kicked(game_tx, reason);
         }
+        if super::lifecycle_wire::is_bundle_delimiter(&raw) {
+            bundle = bundle.is_none().then_some(0);
+            continue;
+        }
+        if let Some(size) = &mut bundle {
+            if *size >= MAX_BUNDLE_SIZE {
+                return Err(ConnectionError::ClientDisconnect("disconnect.packetError"));
+            }
+            *size += 1;
+        }
+        let sender = if bundle.is_some() {
+            &bundled_sender
+        } else {
+            &sender
+        };
         match super::chat::handle_raw_chat_packet(&raw, event_tx, &chat_types, &mut inbound_chat) {
             Some(Err(ChatPacketError::Malformed(error))) => {
                 tracing::warn!("Skipping malformed chat packet: {error}");
@@ -1224,7 +1269,7 @@ async fn game_loop(
                 &raw,
                 block_state_table,
                 &configured.registries,
-                &sender,
+                sender,
                 &mut batch_size_calculator,
                 event_tx,
             )
@@ -1242,6 +1287,8 @@ async fn game_loop(
                     // TODO: chat events still in flight to the game thread
                     // miss this ack; the next login resets the tracker anyway.
                     send_ordered(event_tx, NetworkEvent::Reconfiguring);
+                    bundle = None;
+                    hand_over(&made, game_tx);
                     while let Ok(out) = outbound_rx.try_recv() {
                         write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
                             .await?;
@@ -1258,7 +1305,7 @@ async fn game_loop(
                         view_distance,
                         chat_options,
                         skin_options,
-                        event_tx,
+                        game_tx,
                         &mut outbound_rx,
                         Some(&configured),
                     )
@@ -1297,7 +1344,7 @@ async fn game_loop(
                 }
                 handle_game_packet(
                     &packet,
-                    &sender,
+                    sender,
                     event_tx,
                     &configured.registries,
                     &shared_tree,
@@ -1710,6 +1757,98 @@ mod tests {
         assert!(matches!(events[2], NetworkEvent::Connected));
 
         client.abort();
+    }
+
+    /// A native clientbound game frame.
+    fn game_frame(name: &str, body: &[u8]) -> Vec<u8> {
+        let id = PacketTable::native()
+            .id(Phase::Game, Direction::Clientbound, name)
+            .unwrap();
+        let mut frame = Vec::new();
+        pomme_protocol::wire::write_varint(&mut frame, id);
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// Lets the client read all it was sent, then the pings among what it has
+    /// handed over, by how they were grouped.
+    async fn pings_handed_over(
+        event_rx: &crossbeam_channel::Receiver<NetworkEvent>,
+    ) -> Vec<Vec<String>> {
+        fn name(event: &NetworkEvent) -> Option<String> {
+            match event {
+                NetworkEvent::Ping { id } => Some(format!("ping {id}")),
+                NetworkEvent::Answer(Outbound::Packet(packet)) => match &**packet {
+                    ServerboundGamePacket::KeepAlive(p) => Some(format!("keep-alive {}", p.id)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        event_rx
+            .try_iter()
+            .map(|event| match &event {
+                NetworkEvent::Together(events) => events.iter().filter_map(name).collect(),
+                event => name(event).into_iter().collect::<Vec<_>>(),
+            })
+            .filter(|names| !names.is_empty())
+            .collect()
+    }
+
+    /// Packets come one by one, but those between two bundle delimiters all
+    /// at once and only when the bundle is complete, so that no tick falls
+    /// among them; a keep-alive in it is then answered in turn as well.
+    #[tokio::test]
+    async fn a_bundle_is_handed_over_whole() {
+        let PipeSession {
+            mut peer,
+            event_rx,
+            client,
+            ..
+        } = join_over_the_pipe().await;
+        let ping = |id: i32| game_frame("ping", &id.to_be_bytes());
+        let delimiter = game_frame("bundle_delimiter", &[]);
+        for frame in [&ping(1), &ping(2), &delimiter, &ping(3)] {
+            peer.writer.write(frame).await.unwrap();
+        }
+        assert_eq!(pings_handed_over(&event_rx).await, [["ping 1"], ["ping 2"]]);
+        peer.writer
+            .write(&game_frame("keep_alive", &7_i64.to_be_bytes()))
+            .await
+            .unwrap();
+        peer.writer.write(&ping(4)).await.unwrap();
+        assert!(pings_handed_over(&event_rx).await.is_empty());
+        for frame in [&delimiter, &ping(5)] {
+            peer.writer.write(frame).await.unwrap();
+        }
+        assert_eq!(
+            pings_handed_over(&event_rx).await,
+            [vec!["ping 3", "keep-alive 7", "ping 4"], vec!["ping 5"]]
+        );
+        client.abort();
+    }
+
+    /// Bundled events come out singly and in order.
+    #[test]
+    fn together_reads_one_by_one() {
+        let ping = |id| NetworkEvent::Ping { id };
+        let mut queue = [
+            ping(1),
+            NetworkEvent::Together(vec![ping(2), ping(3)]),
+            NetworkEvent::Together(Vec::new()),
+            ping(4),
+        ]
+        .into_iter();
+        let ids: Vec<u32> = super::super::OneByOne::new(|| queue.next())
+            .filter_map(|event| match event {
+                NetworkEvent::Ping { id } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 4]);
     }
 
     /// A native game `disconnect` frame with a plain text reason.

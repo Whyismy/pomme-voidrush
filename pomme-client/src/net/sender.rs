@@ -175,7 +175,7 @@ impl PacketSender {
         true
     }
 
-    fn queue(&self, out: Outbound) {
+    pub(crate) fn queue(&self, out: Outbound) {
         if let Err(e) = self.tx.send(out) {
             tracing::error!("Failed to queue outbound packet: {e}");
         }

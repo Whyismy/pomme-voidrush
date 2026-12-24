@@ -2019,8 +2019,10 @@ impl AppCore {
         let next = || rx.try_recv().ok();
         #[cfg(feature = "test-harness")]
         let next = || crate::harness::trace::next_event(rx);
-        while let Some(event) = next() {
+        for event in crate::net::OneByOne::new(next) {
             match event {
+                NetworkEvent::Together(_) => unreachable!("read one by one"),
+                NetworkEvent::Answer(answer) => connection.packet_tx.queue(answer),
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::Connected => {
                     if let Some(state) = connect_phase.as_deref_mut() {

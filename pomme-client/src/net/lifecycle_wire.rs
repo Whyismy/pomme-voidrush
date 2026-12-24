@@ -15,7 +15,7 @@ use pomme_protocol::{Direction, PacketTable, Phase};
 
 use super::chat_security::ProfileKeyServices;
 use super::handler::send_ordered;
-use super::sender::PacketSender;
+use super::sender::{Outbound, PacketSender};
 use super::{DimensionInfo, NetworkEvent};
 use crate::world::block::model::CardinalLightType;
 use crate::world::border::BorderUpdate;
@@ -54,6 +54,15 @@ pub(super) fn read_disconnect(raw: &[u8]) -> Option<String> {
         Ok(LifecyclePacket::Disconnect(reason)) => Some(disconnect_reason(&reason)),
         _ => None,
     }
+}
+
+/// Whether a native frame opens or closes a bundle.
+pub(super) fn is_bundle_delimiter(raw: &[u8]) -> bool {
+    Reader::new(raw)
+        .varint()
+        .ok()
+        .and_then(|id| PacketTable::native().name_of(Phase::Game, Direction::Clientbound, id))
+        == Some("bundle_delimiter")
 }
 
 /// A native game frame of packet `name`; `None` for any other packet.
@@ -204,15 +213,17 @@ fn handle(
             send_ordered(event_tx, NetworkEvent::TickingStep { steps })
         }
         // `ClientCommonPacketListenerImpl.handleRequestCookie`: what the
-        // key holds, or nothing.
+        // key holds, or nothing, from the main thread.
         LifecyclePacket::CookieRequest { key } => {
             use azalea_protocol::packets::game::s_cookie_response::ServerboundCookieResponse;
-            sender.send(ServerboundGamePacket::CookieResponse(
-                ServerboundCookieResponse {
-                    payload: super::cookies::get(&key),
-                    key: Identifier::new(&key),
-                },
-            ));
+            let response = ServerboundGamePacket::CookieResponse(ServerboundCookieResponse {
+                payload: super::cookies::get(&key),
+                key: Identifier::new(&key),
+            });
+            send_ordered(
+                event_tx,
+                NetworkEvent::Answer(Outbound::Packet(Box::new(response))),
+            );
         }
         LifecyclePacket::StoreCookie { key, payload } => super::cookies::store(&key, payload),
         LifecyclePacket::LowDiskSpaceWarning => {

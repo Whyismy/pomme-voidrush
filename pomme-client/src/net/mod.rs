@@ -124,7 +124,46 @@ pub struct DimensionInfo {
     pub environment: Box<crate::world::environment::Environment>,
 }
 
+/// The events `next` hands out, those that came [`NetworkEvent::Together`]
+/// singly as well.
+pub struct OneByOne<F> {
+    next: F,
+    rest: std::vec::IntoIter<NetworkEvent>,
+}
+
+impl<F: FnMut() -> Option<NetworkEvent>> OneByOne<F> {
+    pub fn new(next: F) -> Self {
+        Self {
+            next,
+            rest: Vec::new().into_iter(),
+        }
+    }
+}
+
+impl<F: FnMut() -> Option<NetworkEvent>> Iterator for OneByOne<F> {
+    type Item = NetworkEvent;
+
+    fn next(&mut self) -> Option<NetworkEvent> {
+        loop {
+            if let Some(event) = self.rest.next() {
+                return Some(event);
+            }
+            match (self.next)()? {
+                NetworkEvent::Together(events) => self.rest = events.into_iter(),
+                event => return Some(event),
+            }
+        }
+    }
+}
+
 pub enum NetworkEvent {
+    /// Everything one packet did, or a whole bundle of them, which no tick may
+    /// fall into: vanilla handles a packet, and a `ClientboundBundlePacket`,
+    /// in one go. Read by way of [`OneByOne`].
+    Together(Vec<NetworkEvent>),
+    /// A reply found on the network thread that vanilla gives from the main
+    /// one, in turn with the packets around it.
+    Answer(sender::Outbound),
     /// Ordered before login/configuration events on both transports.
     ProtocolSelected {
         protocol: i32,
