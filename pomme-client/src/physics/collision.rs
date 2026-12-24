@@ -243,6 +243,16 @@ pub fn no_collision(world: CollisionWorld<'_>, aabb: &Aabb, ctx: &CollisionConte
     collect_block_aabbs(world, aabb, ctx).is_empty() && world.entity_boxes(aabb).next().is_none()
 }
 
+/// Vanilla `CollisionGetter.collidesWithSuffocatingBlock`.
+pub fn suffocates_in(world: CollisionWorld<'_>, region: &Aabb, ctx: &CollisionContext) -> bool {
+    let mut found = false;
+    world.for_each_block_collision(region, ctx, |pos, _| {
+        let state = world.chunks.get_block_state(pos.x, pos.y, pos.z);
+        found |= block_shape::is_suffocating(world.block_state_table.block_state_data(state));
+    });
+    found
+}
+
 /// `Vec3i.compareTo` order: Y, then Z, then X.
 fn support_pos_greater(candidate: BlockPos, current: BlockPos) -> bool {
     (candidate.y, candidate.z, candidate.x) > (current.y, current.z, current.x)

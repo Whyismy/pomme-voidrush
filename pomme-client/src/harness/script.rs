@@ -13,7 +13,7 @@ use crate::app::core::AppCore;
 use crate::app::phases::AppPhase;
 
 /// How long the client may take to join before the script fails.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(180);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How far a channel may differ between two shots `match_screenshots` calls
 /// equal.

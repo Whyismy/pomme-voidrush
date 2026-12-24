@@ -36,6 +36,12 @@ pub struct FallingBlock {
     pub fuse: Option<i32>,
 }
 
+impl FallingBlock {
+    pub fn bounding_box(&self) -> Aabb {
+        Aabb::from_center(*self.position, HALF_SIZE, HALF_SIZE)
+    }
+}
+
 #[derive(Default)]
 pub struct FallingBlockStore {
     pub blocks: HashMap<i32, FallingBlock>,

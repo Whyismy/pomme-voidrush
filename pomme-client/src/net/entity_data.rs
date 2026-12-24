@@ -34,15 +34,17 @@ const DISPLAY_ITEM_INDEX: u8 = 23;
 /// `Pose.CROUCHING`'s id.
 const CROUCHING: u32 = 5;
 
-/// Decodes a native `set_entity_data`; `None` for any other packet or a
-/// translated session.
+/// Decodes a `set_entity_data` in the native layout; `None` for any other
+/// packet or a session whose items aren't rewritten into it.
 pub(super) fn handle_raw_entity_data(
     packet_id: u32,
     payload: &[u8],
     registry_holder: &RegistryHolder,
     event_tx: &Sender<NetworkEvent>,
 ) -> Option<DecodeResult<()>> {
-    if packet_id != item_codec::item_packet_ids().set_entity_data || !item_codec::native_session() {
+    let native = item_codec::native_session()
+        || super::translate::active().is_some_and(|t| t.translates_items());
+    if packet_id != item_codec::item_packet_ids().set_entity_data || !native {
         return None;
     }
     Some(read_entity_data(payload).map(|(id, values)| {
@@ -76,8 +78,9 @@ fn read_entity_data(payload: &[u8]) -> DecodeResult<(i32, Vec<DataValue>)> {
     Ok((id, values))
 }
 
-/// A translated session's `set_entity_data`, decoded by azalea.
-// TODO: drop once translated sessions decode it raw too.
+/// `set_entity_data` of a session without a ported item grammar, decoded by
+/// azalea.
+// TODO: drop once every translated session decodes it raw too.
 pub(super) fn handle_typed_entity_data(
     p: &ClientboundSetEntityData,
     registry_holder: &RegistryHolder,

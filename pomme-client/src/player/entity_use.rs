@@ -66,13 +66,20 @@ pub enum Thing {
     /// `MinecartFurnace`).
     WorkingCart,
     CommandCart,
+    /// What a hit does nothing to on the client: a painting, a falling
+    /// block, primed TNT, a projectile a hit sends back.
+    Unhurt,
+    LeashKnot,
 }
 
 impl Thing {
     /// `Entity.hurtClient` for what an attack gets as far as hurting: a
     /// frame and an unanswering `Interaction` stop it short.
     pub fn lands(self) -> bool {
-        !matches!(self, Self::Interaction { .. } | Self::Frame { .. })
+        !matches!(
+            self,
+            Self::Interaction { .. } | Self::Frame { .. } | Self::Unhurt | Self::LeashKnot
+        )
     }
 }
 
@@ -180,7 +187,8 @@ const DYES: [&str; 16] = [
 pub fn use_thing(click: &Click, thing: Thing, ties: Ties) -> EntityUse {
     EntityUse::interact(match thing {
         Thing::Interaction { response } => UseResult::Success { swing: response },
-        Thing::Inert => UseResult::Pass,
+        Thing::Inert | Thing::Unhurt => UseResult::Pass,
+        Thing::LeashKnot => SUCCESS,
         Thing::Frame { holds } if holds || click.stack.is_some() => SUCCESS,
         Thing::Frame { .. } => UseResult::Pass,
         Thing::Boat { chest } => first([click.leash(ties), click.leash_end(ties)], || {

@@ -4,6 +4,9 @@
 
 use glam::DVec3;
 
+use crate::physics::aabb::Aabb;
+use crate::physics::movement::{mth_cos, mth_sin};
+
 /// `DragonFlightHistory.LENGTH`.
 const HISTORY: usize = 64;
 
@@ -64,6 +67,58 @@ impl DragonState {
         }
     }
 
+    /// `EnderDragon.subEntities` as `aiStep` places them: the boxes a dragon
+    /// at `position` facing `y_rot` is hit by, in the order of their entity
+    /// ids, which follow its own.
+    pub fn parts(&self, position: DVec3, y_rot: f32) -> [Aabb; 8] {
+        const RADIANS: f32 = 0.017_453_292;
+        let (y5, y_rot5) = self.sample(5, 1.0);
+        let tilt = (y5 - self.sample(10, 1.0).0) as f32 * 10.0 * RADIANS;
+        let (cos_tilt, sin_tilt) = (mth_cos(tilt), mth_sin(tilt));
+        let yaw = y_rot * RADIANS;
+        let (sin, cos) = (mth_sin(yaw), mth_cos(yaw));
+        let part = |width: f64, height: f64, x: f32, y: f64, z: f32| {
+            let at = position + DVec3::new(f64::from(x), y, f64::from(z));
+            Aabb::from_center(at, width / 2.0, height / 2.0)
+        };
+        let head_y = if self.is_sitting() {
+            -1.0
+        } else {
+            (y5 - self.sample(0, 1.0).0) as f32
+        };
+        let ahead = |size: f64, reach: f32| {
+            part(
+                size,
+                size,
+                sin * reach * cos_tilt,
+                f64::from(head_y + sin_tilt * reach),
+                -cos * reach * cos_tilt,
+            )
+        };
+        let tail = |i: u8| {
+            let (y, back_y_rot) = self.sample(12 + usize::from(i) * 2, 1.0);
+            let yaw = yaw + wrap_degrees(back_y_rot - y_rot5) * RADIANS;
+            let reach = f32::from(i + 1) * 2.0;
+            part(
+                2.0,
+                2.0,
+                -(sin * 1.5 + mth_sin(yaw) * reach) * cos_tilt,
+                y - y5 - f64::from((reach + 1.5) * sin_tilt) + 1.5,
+                (cos * 1.5 + mth_cos(yaw) * reach) * cos_tilt,
+            )
+        };
+        [
+            ahead(1.0, 6.5),
+            ahead(3.0, 5.5),
+            part(5.0, 3.0, sin * 0.5, 0.0, -cos * 0.5),
+            tail(0),
+            tail(1),
+            tail(2),
+            part(4.0, 2.0, cos * 4.5, 2.0, sin * 4.5),
+            part(4.0, 2.0, cos * -4.5, 2.0, sin * -4.5),
+        ]
+    }
+
     /// `DragonFlightHistory.record`.
     fn record(&mut self, y: f64, y_rot: f32) {
         let (samples, head) = self
@@ -117,6 +172,26 @@ mod tests {
         assert_eq!(dragon.sample(1, 1.0), (11.0, 90.0));
         // Halfway between a tick back and two.
         assert_eq!(dragon.sample(1, 0.5), (10.5, 45.0));
+    }
+
+    #[test]
+    fn a_level_dragon_stretches_out_along_its_facing() {
+        let mut dragon = DragonState::default();
+        dragon.tick(100.0, 0.0, DVec3::ZERO, false, false);
+        let feet = |b: &Aabb| ((b.min + b.max) / 2.0).with_y(b.min.y);
+        let parts = dragon.parts(DVec3::new(0.0, 100.0, 0.0), 0.0);
+        let near = |i: usize, x: f64, y: f64, z: f64| {
+            let off = feet(&parts[i]).distance(DVec3::new(x, y, z));
+            assert!(off < 1.0e-4, "part {i} is {off} off");
+        };
+        // Its head is at its own back: the dragon's model faces -z at yaw 0.
+        near(0, 0.0, 100.0, -6.5);
+        near(1, 0.0, 100.0, -5.5);
+        near(2, 0.0, 100.0, -0.5);
+        near(3, 0.0, 101.5, 3.5);
+        near(5, 0.0, 101.5, 7.5);
+        near(6, 4.5, 102.0, 0.0);
+        near(7, -4.5, 102.0, 0.0);
     }
 
     #[test]

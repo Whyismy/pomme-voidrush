@@ -9,13 +9,14 @@ use super::aabb::Aabb;
 use super::block_shape::CollisionContext;
 use super::collision::{
     CollisionWorld, find_supporting_block, no_collision, resolve_collision, state_boxes,
+    suffocates_in,
 };
 use crate::app::input::{self, InputState};
 use crate::attribute::AttributeKind;
 use crate::entity::components::Velocity;
 use crate::mob_effect;
-use crate::player::{CROUCH_HEIGHT, LocalPlayer, PLAYER_HALF_WIDTH, STANDING_HEIGHT, is_spectator};
-use crate::position::BlockPos;
+use crate::player::{CROUCH_HEIGHT, LocalPlayer, STANDING_HEIGHT, is_spectator};
+use crate::position::{BlockPos, ChunkPos};
 use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateData, BlockStateTable, BlockTags, FluidKind};
 use crate::world::chunk::ChunkStore;
@@ -57,8 +58,6 @@ const FLYING_VERTICAL_FRICTION: f64 = 0.6;
 const SPRINT_AIR_ACCELERATION: f32 = 0.025_999_999;
 const SPRINT_HUNGER_THRESHOLD: u32 = 6;
 const JUMP_DELAY_TICKS: u32 = 10;
-// Vanilla `Entity.getFluidJumpThreshold`; always 0.4 for the player.
-const FLUID_JUMP_THRESHOLD: f64 = 0.4;
 // Vanilla `LivingEntity.jumpInLiquid` / `goDownInWater` add/subtract 0.04f.
 const LIQUID_JUMP_ACCELERATION: f32 = 0.04;
 const DEFAULT_SPRINT_WINDOW: u32 = 7;
@@ -81,9 +80,10 @@ static SIN: std::sync::LazyLock<Box<[f32]>> = std::sync::LazyLock::new(|| {
 /// The vehicle the player rides, as the sprint and flight-toggle gates see it.
 #[derive(Clone, Copy)]
 pub struct Vehicle {
-    /// `jumpableVehicle() != null`. Pomme's controllable vehicles are saddled
-    /// equines, so this also stands in for `vehicleCanSprint`.
+    /// `jumpableVehicle() != null`.
     pub jumpable: bool,
+    /// `vehicleCanSprint`: a camel this client steers.
+    pub can_sprint: bool,
 }
 
 pub fn tick(
@@ -96,6 +96,11 @@ pub fn tick(
     vehicle: Option<Vehicle>,
 ) {
     let is_passenger = vehicle.is_some();
+    // `Player.tick` and `Entity.baseTick`.
+    if is_passenger || is_spectator(player.game_mode) {
+        player.on_ground = false;
+    }
+    player.was_in_powder_snow = std::mem::take(&mut player.in_powder_snow);
     let raw_jump_held = input.performing_action(input::Action::Jump);
 
     // `Player.tick` snapshots `wasUnderwater` before `Entity.baseTick`
@@ -127,6 +132,14 @@ pub fn tick(
         use_speed_multiplier,
     );
     let forward_pressed = has_forward_impulse(input);
+    // 26.3 leaves a passenger where its vehicle has it.
+    let protocol = crate::version::session_protocol();
+    if !is_spectator(player.game_mode) && !(is_passenger && protocol >= 777) {
+        let ctx = collision_context(player, player.was_shift_pressed);
+        for (dx, dz) in [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)] {
+            move_towards_closest_space(player, world, &ctx, dx, dz);
+        }
+    }
 
     update_sprint_state(
         player,
@@ -191,10 +204,11 @@ pub fn tick(
             player.fluid_height
         };
         let in_water = player.in_water && fluid_height > 0.0;
-        let deep = !player.on_ground || fluid_height > FLUID_JUMP_THRESHOLD;
+        let threshold = player.fluid_jump_threshold();
+        let deep = !player.on_ground || fluid_height > threshold;
         if (in_water || player.in_lava) && deep {
             player.velocity.y += f64::from(LIQUID_JUMP_ACCELERATION);
-        } else if (player.on_ground || (in_water && fluid_height <= FLUID_JUMP_THRESHOLD))
+        } else if (player.on_ground || (in_water && fluid_height <= threshold))
             && player.no_jump_delay == 0
         {
             jump_from_ground(player, world, sin_y_rot, cos_y_rot);
@@ -233,6 +247,53 @@ pub fn tick(
     player.was_jump_pressed = raw_jump_held;
 }
 
+/// Vanilla `LocalPlayer.moveTowardsClosestSpace`: a corner of the player that
+/// is inside a block is pushed toward the nearest side with room.
+fn move_towards_closest_space(
+    player: &mut LocalPlayer,
+    world: CollisionWorld<'_>,
+    ctx: &CollisionContext,
+    dx: f64,
+    dz: f64,
+) {
+    let reach = f64::from(0.6_f32 * player.scale) * 0.35;
+    let (x, z) = (
+        player.position.x + dx * reach,
+        player.position.z + dz * reach,
+    );
+    let (cell_x, cell_z) = (x.floor(), z.floor());
+    let body = player.bounding_box();
+    let suffocates_at = |cell_x: f64, cell_z: f64| {
+        let column = Aabb::new(
+            dvec3(cell_x, body.min.y, cell_z),
+            dvec3(cell_x + 1.0, body.max.y, cell_z + 1.0),
+        );
+        suffocates_in(world, &column.deflate(1.0e-7), ctx)
+    };
+    if !suffocates_at(cell_x, cell_z) {
+        return;
+    }
+    let (in_x, in_z) = (x - cell_x, z - cell_z);
+    let mut nearest = f64::MAX;
+    let mut toward = None;
+    for (step_x, step_z, distance) in [
+        (-1.0, 0.0, in_x),
+        (1.0, 0.0, 1.0 - in_x),
+        (0.0, -1.0, in_z),
+        (0.0, 1.0, 1.0 - in_z),
+    ] {
+        if distance < nearest && !suffocates_at(cell_x + step_x, cell_z + step_z) {
+            nearest = distance;
+            toward = Some((step_x, step_z));
+        }
+    }
+    match toward {
+        Some((step_x, 0.0)) => player.velocity.x = 0.1 * step_x,
+        Some((_, step_z)) => player.velocity.z = 0.1 * step_z,
+        None => {}
+    }
+}
+
 fn apply_living_immobility(
     player: &LocalPlayer,
     forward: &mut f32,
@@ -247,9 +308,10 @@ fn apply_living_immobility(
 }
 
 /// Vanilla `Player.tryToStartFallFlying`: gliding starts if it can, out of
-/// water.
+/// water, and from 26.3 on out of lava.
 fn try_to_start_fall_flying(player: &mut LocalPlayer, is_passenger: bool) -> bool {
-    if player.fall_flying || !can_glide(player, is_passenger) || player.in_water {
+    let in_liquid = player.in_water || player.in_lava && crate::version::session_protocol() >= 777;
+    if player.fall_flying || !can_glide(player, is_passenger) || in_liquid {
         return false;
     }
     player.fall_flying = true;
@@ -347,7 +409,8 @@ pub fn tick_spin(player: &mut LocalPlayer, hits: impl FnOnce(&Aabb) -> bool) {
 /// along the look and half way toward a block and a half a tick that way.
 pub(crate) fn firework_boost(movement: DVec3, x_rot_deg: f32, y_rot_deg: f32) -> DVec3 {
     let look = look_angle(x_rot_deg, y_rot_deg);
-    movement + look * 0.1 + (look * 1.5 - movement) * 0.5
+    // Summed in vanilla's order, down to the last bit.
+    movement + (look * 0.1 + (look * 1.5 - movement) * 0.5)
 }
 
 /// Vanilla `LivingEntity.updateFallFlyingMovement`: a glide's new velocity,
@@ -420,11 +483,6 @@ fn tick_fall_flying(
         effective_gravity(player),
     );
     apply_collision(player, input, world, forward, strafe, sin_y_rot, cos_y_rot);
-
-    // `Entity.move`.
-    let speed_factor = block_speed_factor(player, world);
-    player.velocity.x *= f64::from(speed_factor);
-    player.velocity.z *= f64::from(speed_factor);
 }
 
 /// Vanilla `LivingEntity.travel`: fluid travel only when fluids affect the
@@ -467,12 +525,14 @@ fn stop_flying_on_ground(player: &mut LocalPlayer) {
 
 /// Vanilla dead-player `LivingEntity.aiStep`: input is immobile, but travel
 /// still applies existing velocity, gravity, collision, and drag until tick-20
-/// removal.
+/// removal. `forward_pressed` keeps the player's run up, as it is only without
+/// a death screen, which lets go of every key.
 pub fn tick_dead(
     player: &mut LocalPlayer,
     world: CollisionWorld<'_>,
     tags: &BlockTags,
     is_passenger: bool,
+    forward_pressed: bool,
 ) {
     player.no_jump_delay = 0;
 
@@ -480,8 +540,11 @@ pub fn tick_dead(
     // skips LivingEntity.die for players, so the current ordinary player pose
     // remains authoritative until Player.updatePlayerPose runs at tick end.
     let neutral = InputState::released();
-    let vehicle = is_passenger.then_some(Vehicle { jumpable: false });
-    update_sprint_state(player, &neutral, false, false, vehicle);
+    let vehicle = is_passenger.then_some(Vehicle {
+        jumpable: false,
+        can_sprint: false,
+    });
+    update_sprint_state(player, &neutral, forward_pressed, false, vehicle);
     player.update_water_state(world.chunks, world.block_state_table, is_passenger);
     player.tick_eye_height();
 
@@ -499,7 +562,7 @@ pub fn tick_dead(
     update_player_pose(player, &neutral, world, is_passenger);
 
     stop_flying_on_ground(player);
-    player.was_forward_pressed = false;
+    player.was_forward_pressed = forward_pressed;
     player.was_shift_pressed = false;
     player.was_jump_pressed = false;
 }
@@ -519,7 +582,7 @@ fn update_fly_state(
     let mut toggled = false;
     if player.may_fly {
         if player.game_mode == 3 {
-            // Spectator flight is forced on. TODO: spectator noclip
+            // Spectator flight is forced on.
             if !player.flying {
                 player.flying = true;
                 player.abilities_dirty = true;
@@ -589,7 +652,6 @@ fn on_climbable_state(
     block_state_table: BlockStateTable,
     tags: &BlockTags,
 ) -> Option<azalea_block::BlockState> {
-    // TODO: `onClimbable` also rejects fall-flying in `can_glide_through`.
     if player.flying || is_spectator(player.game_mode) {
         return None;
     }
@@ -598,6 +660,14 @@ fn on_climbable_state(
     let y = player.position.y.floor() as i32;
     let z = player.position.z.floor() as i32;
     let state = chunk_store.get_block_state(x, y, z);
+    if player.fall_flying
+        && tags.contains(
+            "minecraft:can_glide_through",
+            block_state_table.block_state_data(state).id(),
+        )
+    {
+        return None;
+    }
     if is_climbable_state(block_state_table.block_state_data(state), tags) {
         return Some(state);
     }
@@ -667,13 +737,22 @@ fn tick_land(
     // Vanilla `travelInAir` samples on-ground once before the move and reuses
     // it for the end-of-tick drag, so a jump launches with ground friction.
     let on_ground_at_start = player.on_ground;
+    let loaded = world
+        .chunks
+        .get_chunk(&ChunkPos::new(
+            (player.position.x.floor() as i32).div_euclid(16),
+            (player.position.z.floor() as i32).div_euclid(16),
+        ))
+        .is_some();
 
     let saved_vy = player.velocity.y;
     let block_friction = if on_ground_at_start {
-        world
+        let friction = world
             .block_state_table
             .block_state_data(block_below_affecting_movement(player, world))
-            .movement_friction()
+            .movement_friction();
+        let modifier = attribute(player, AttributeKind::FrictionModifier, 1.0);
+        modified_friction(friction, modifier)
     } else {
         1.0
     };
@@ -690,34 +769,32 @@ fn tick_land(
 
     apply_collision(player, input, world, forward, strafe, sin_y_rot, cos_y_rot);
 
-    // TODO: `wasInPowderSnow && canEntityWalkOnPowderSnow` also takes the impulse.
     if (player.horizontal_collision || input.performing_action(input::Action::Jump))
-        && on_climbable(player, world.chunks, world.block_state_table, tags)
+        && (on_climbable(player, world.chunks, world.block_state_table, tags)
+            || player.was_in_powder_snow && player.inventory.wears_leather_boots())
     {
         player.velocity.y = CLIMB_UP_VELOCITY;
     }
 
-    // `Entity.move`, before gravity and drag.
-    let speed_factor = block_speed_factor(player, world);
-    player.velocity.x *= f64::from(speed_factor);
-    player.velocity.z *= f64::from(speed_factor);
-
     // `travelInAir`: Levitation eases toward its climb rate in place of
     // gravity.
-    // TODO: over an unloaded chunk vanilla sets vy to -0.1 instead.
     match player.effects.amplifier(mob_effect::LEVITATION) {
         Some(amplifier) => {
             player.velocity.y += (0.05 * f64::from(amplifier + 1) - player.velocity.y) * 0.2;
         }
+        None if !loaded => {
+            player.velocity.y = if player.position.y > f64::from(world.chunks.min_y()) {
+                -0.1
+            } else {
+                0.0
+            };
+        }
         None => player.velocity.y -= effective_gravity(player),
     }
-    player.velocity.y *= f64::from(VERTICAL_DRAG);
+    player.velocity.y *= f64::from(vertical_drag(player));
 
-    let h_friction = if on_ground_at_start {
-        block_friction * HORIZONTAL_DRAG
-    } else {
-        HORIZONTAL_DRAG
-    };
+    let modifier = attribute(player, AttributeKind::AirDragModifier, 1.0);
+    let h_friction = block_friction * modified_friction(HORIZONTAL_DRAG, modifier);
     player.velocity.x *= f64::from(h_friction);
     player.velocity.z *= f64::from(h_friction);
 
@@ -806,7 +883,6 @@ fn tick_water(
     move_relative(player, forward, strafe, acceleration, sin_y_rot, cos_y_rot);
 
     apply_collision(player, input, world, forward, strafe, sin_y_rot, cos_y_rot);
-    // TODO: `Entity.move`'s block speed factor also applies in water.
 
     if player.horizontal_collision
         && on_climbable(player, world.chunks, world.block_state_table, tags)
@@ -860,7 +936,7 @@ fn tick_lava(
     move_relative(player, forward, strafe, 0.02, sin_y_rot, cos_y_rot);
     apply_collision(player, input, world, forward, strafe, sin_y_rot, cos_y_rot);
 
-    if player.lava_height <= FLUID_JUMP_THRESHOLD {
+    if player.lava_height <= player.fluid_jump_threshold() {
         player.velocity.x *= 0.5;
         player.velocity.y *= f64::from(0.8_f32);
         player.velocity.z *= 0.5;
@@ -935,6 +1011,14 @@ fn apply_collision(
     sin_y_rot: f32,
     cos_y_rot: f32,
 ) {
+    if is_spectator(player.game_mode) {
+        // `noPhysics`: straight through everything.
+        let movement = *player.velocity;
+        player.position += movement;
+        player.horizontal_collision = false;
+        player.minor_horizontal_collision = false;
+        return;
+    }
     let aabb = player.bounding_box();
     let shift_down = input.performing_action(input::Action::Sneak);
     let ctx = collision_context(player, shift_down);
@@ -947,6 +1031,7 @@ fn apply_collision(
         *player.velocity = DVec3::ZERO;
     }
     let delta = back_off_from_edge(world, player, movement, shift_down, &ctx);
+    player.wanted_move = Some(delta);
     let (resolved, on_ground) = resolve_collision(
         world,
         aabb,
@@ -959,18 +1044,29 @@ fn apply_collision(
     let collided = collided_axes(delta, resolved);
     let horizontal_collision = collided[0] || collided[2];
 
-    // TODO: `Entity.move`'s skip of sub-1e-7 moves.
-    player.position += resolved;
+    if move_counts(delta, resolved) {
+        player.position += resolved;
+    }
     player.horizontal_collision = horizontal_collision;
     player.minor_horizontal_collision = horizontal_collision
         && is_minor_horizontal_collision(forward, strafe, sin_y_rot, cos_y_rot, resolved);
     settle_after_move(
         player, world, resolved, on_ground, collided, &ctx, shift_down,
     );
+    let speed_factor = f64::from(block_speed_factor(player, world));
+    player.velocity.x *= speed_factor;
+    player.velocity.z *= speed_factor;
+}
+
+/// Whether `Entity.move` goes anywhere at all: what is left of a stopped move
+/// must be more than a hair.
+pub(super) fn move_counts(delta: DVec3, resolved: DVec3) -> bool {
+    let moved = resolved.length_squared();
+    moved > 1.0e-7 || delta.length_squared() - moved < 1.0e-7
 }
 
 /// Which axes `Entity.move`'s collision shortened `delta` on.
-fn collided_axes(delta: DVec3, resolved: DVec3) -> [bool; 3] {
+pub(super) fn collided_axes(delta: DVec3, resolved: DVec3) -> [bool; 3] {
     // Vanilla horizontal collision flags use Mth.equal(double, double), whose
     // epsilon is the widened float constant 1.0E-5f. Vertical collision is an
     // exact double comparison.
@@ -1001,6 +1097,44 @@ fn speed_after_fall_on(id: &str, velocity_y: f64, sneaking: bool) -> f64 {
     }
 }
 
+/// Vanilla `LivingEntity.computeModifiedFriction`: how much speed a drag
+/// leaves under its attribute (`modifier`).
+fn modified_friction(friction: f32, modifier: f64) -> f32 {
+    (1.0 - (1.0 - friction) * modifier as f32).clamp(0.0, 1.0)
+}
+
+/// Vanilla `Entity.restituteMovementAfterCollisions` (26.2 and later): the
+/// speed left on the axes a move was stopped on: `bounciness` of it thrown
+/// back sideways, `lift` of it up or down. A bounce up starts from where in
+/// the tick the player landed, with that much of the tick's `gravity` and
+/// `air_drag`.
+fn restitute(
+    velocity: DVec3,
+    resolved_y: f64,
+    [x, y, z]: [bool; 3],
+    bounciness: f64,
+    lift: f64,
+    gravity: f64,
+    air_drag: f64,
+) -> DVec3 {
+    let mut left = velocity;
+    if x {
+        left.x = -velocity.x * bounciness;
+    }
+    if z {
+        left.z = -velocity.z * bounciness;
+    }
+    if y {
+        left.y = if lift > 0.0 {
+            let before = resolved_y / velocity.y;
+            (before * gravity - velocity.y) * (1.0 + before * (air_drag - 1.0)) * lift
+        } else {
+            0.0
+        };
+    }
+    left
+}
+
 /// The rest of vanilla `Entity.move` once the move is applied: ground and
 /// supporting block, fluid contact, fall distance, and stopping (or
 /// bouncing) on the collided axes. `sneaking` holds a bounce down.
@@ -1020,7 +1154,7 @@ fn settle_after_move(
     // (adding any current) before collided axes are zeroed; the fall distance
     // narrows the movement Y to float.
     if !player.in_water {
-        player.refresh_water_interaction(world.chunks, world.block_state_table);
+        player.refresh_water_interaction(world.chunks, world.block_state_table, true);
     }
     if !player.in_water && resolved.y < 0.0 {
         player.fall_distance -= f64::from(resolved.y as f32);
@@ -1030,6 +1164,44 @@ fn settle_after_move(
     }
 
     let [x, y, z] = collided;
+    let protocol = crate::version::session_protocol();
+    if protocol >= 776 {
+        if !(x || y || z) {
+            return;
+        }
+        let under = world
+            .block_state_table
+            .block_state_data(block_on_pos_legacy(player, world));
+        let gravity = effective_gravity(player);
+        // A fall slower than a tick's gravity (26.3: or as slow) ends.
+        let too_slow = if protocol >= 777 {
+            -player.velocity.y <= gravity
+        } else {
+            -player.velocity.y < gravity
+        };
+        // `BlockTags.SUPPRESSES_BOUNCE` is honey alone.
+        let bounces = !too_slow && !sneaking && under.id() != "honey_block";
+        let bounciness = if sneaking {
+            0.0
+        } else {
+            attribute(player, AttributeKind::Bounciness, 0.0)
+        };
+        let lift = match (on_ground, bounces) {
+            (true, true) => bounciness.max(f64::from(under.bounce_restitution())),
+            (true, false) => 0.0,
+            (false, _) => bounciness,
+        };
+        *player.velocity = restitute(
+            *player.velocity,
+            resolved.y,
+            collided,
+            bounciness,
+            lift,
+            gravity,
+            f64::from(vertical_drag(player)),
+        );
+        return;
+    }
     if x {
         player.velocity.x = 0.0;
     }
@@ -1043,6 +1215,12 @@ fn settle_after_move(
             .id();
         player.velocity.y = speed_after_fall_on(under, player.velocity.y, sneaking);
     }
+}
+
+/// `LivingEntity.getAirDrag`.
+fn vertical_drag(player: &LocalPlayer) -> f32 {
+    let modifier = attribute(player, AttributeKind::AirDragModifier, 1.0);
+    modified_friction(VERTICAL_DRAG, modifier)
 }
 
 /// Vanilla `Player.makeStuckInBlock`: the block scales the next move, and
@@ -1080,7 +1258,7 @@ fn honey_slide(player: &LocalPlayer, block: BlockPos) -> Option<DVec3> {
     {
         return None;
     }
-    let reach = 0.4375 + PLAYER_HALF_WIDTH;
+    let reach = 0.4375 + player.half_width();
     let dx = (f64::from(block.x) + 0.5 - player.position.x).abs();
     let dz = (f64::from(block.z) + 0.5 - player.position.z).abs();
     if dx + 1.0e-7 <= reach && dz + 1.0e-7 <= reach {
@@ -1125,8 +1303,9 @@ fn apply_effects_from_blocks(
     let cells = cells_crossed(
         &player.bounding_box(),
         DVec3::from(player.prev_position) - DVec3::from(player.position),
+        player.wanted_move.take(),
     );
-    for [x, y, z] in cells {
+    for ([x, y, z], reached) in cells {
         let data = table.block_state_data(world.chunks.get_block_state(x, y, z));
         match data.id() {
             "cobweb" => {
@@ -1143,12 +1322,15 @@ fn apply_effects_from_blocks(
             "sweet_berry_bush" => {
                 make_stuck(player, dvec3(f64::from(0.8_f32), 0.75, f64::from(0.8_f32)))
             }
-            // `getInBlockState`: only with the feet in it.
-            "powder_snow" if feet == "powder_snow" => {
-                make_stuck(player, dvec3(f64::from(0.9_f32), 1.5, f64::from(0.9_f32)))
+            "powder_snow" => {
+                player.in_powder_snow = true;
+                // `getInBlockState`: only with the feet in it.
+                if feet == "powder_snow" {
+                    make_stuck(player, dvec3(f64::from(0.9_f32), 1.5, f64::from(0.9_f32)));
+                }
             }
             // `Player.onAboveBubbleColumn`: not while flying.
-            "bubble_column" if !player.flying => {
+            "bubble_column" if reached && !player.flying => {
                 let above = table.block_state_data(world.chunks.get_block_state(x, y + 1, z));
                 let open_above = (!above.has_collision()
                     || above.collision_boxes().is_some_and(<[_]>::is_empty))
@@ -1197,7 +1379,7 @@ fn update_sprint_state(
     let able = !player.effects.has("blindness")
         && vehicle.map_or(
             player.food > SPRINT_HUNGER_THRESHOLD || player.may_fly,
-            |v| v.jumpable,
+            |v| v.can_sprint,
         );
     let sprinting_possible =
         |allowed_in_shallow_water: bool| able && (allowed_in_shallow_water || !in_shallow_water);
@@ -1269,6 +1451,7 @@ fn update_player_pose(
     world: CollisionWorld<'_>,
     is_passenger: bool,
 ) {
+    player.refresh_scale();
     let descending = input.performing_action(input::Action::Sneak);
     if !can_fit_with_height(world, player, crate::player::SWIMMING_HEIGHT, descending) {
         return;
@@ -1308,7 +1491,12 @@ fn can_fit_with_height(
 ) -> bool {
     no_collision(
         world,
-        &Aabb::from_center(player.position.into(), PLAYER_HALF_WIDTH, height / 2.0).deflate(1.0e-7),
+        &Aabb::from_center(
+            player.position.into(),
+            player.half_width(),
+            player.scaled(height) / 2.0,
+        )
+        .deflate(1.0e-7),
         &collision_context(player, descending),
     )
 }
@@ -1502,39 +1690,101 @@ fn block_state_at_player_position(
 }
 
 /// The block cells a box crossed in reaching where it is (`aabb`) from
-/// `back` away, each once, in the order met: vanilla
-/// `BlockGetter.forEachBlockIntersectedBetween`, with the box a
+/// `back` away, each once, in the order met, and whether the leg of the way
+/// that met it also ended in it or was a block long (`entityInside`'s
+/// precise flag): vanilla `Entity.checkInsideBlocks`. A move that set out to
+/// go `wanted` counts as one leg up or down and then one along each side.
+fn cells_crossed(aabb: &Aabb, back: DVec3, wanted: Option<DVec3>) -> Vec<([i32; 3], bool)> {
+    let mut cells = Vec::new();
+    match wanted {
+        Some(wanted) if back != DVec3::ZERO => {
+            let mut from = back;
+            for axis in axis_step_order(wanted) {
+                if from[axis] != 0.0 {
+                    let mut to = from;
+                    to[axis] = 0.0;
+                    cross_cells(aabb, from, to, &mut cells);
+                    from = to;
+                }
+            }
+        }
+        _ => cross_cells(aabb, back, DVec3::ZERO, &mut cells),
+    }
+    cells
+}
+
+/// Vanilla `Direction.axisStepOrder`.
+fn axis_step_order(way: DVec3) -> [usize; 3] {
+    if way.x.abs() < way.z.abs() {
+        [1, 2, 0]
+    } else {
+        [1, 0, 2]
+    }
+}
+
+/// One straight leg of [`cells_crossed`], `from`..`to` as offsets of `aabb`:
+/// vanilla `BlockGetter.forEachBlockIntersectedBetween`, with the box a
 /// hundred-thousandth smaller all round. The way is walked a quarter of a
 /// block at a time; a jump too long to be a move (a teleport) counts only
 /// where it ends.
-fn cells_crossed(aabb: &Aabb, back: DVec3) -> Vec<[i32; 3]> {
+fn cross_cells(aabb: &Aabb, from: DVec3, to: DVec3, cells: &mut Vec<([i32; 3], bool)>) {
     let inset = DVec3::splat(f64::from(1.0e-5_f32));
-    let length = back.length();
-    let steps = if length < f64::from(1.0e-5_f32) || length > 16.0 {
+    let cells_at = |offset: DVec3| {
+        (
+            (aabb.min + offset + inset).floor().as_ivec3(),
+            (aabb.max + offset - inset).floor().as_ivec3(),
+        )
+    };
+    let way = to - from;
+    let length = way.length();
+    let still = length < f64::from(1.0e-5_f32);
+    let steps = if still || length > 16.0 {
         0
     } else {
         (length / 0.25).ceil() as usize
     };
-    let mut cells = Vec::new();
-    for step in (0..=steps).rev() {
-        let offset = if steps == 0 {
-            DVec3::ZERO
+    let far = length > f64::from(0.999_99_f32);
+    let (end_min, end_max) = cells_at(to);
+    // Outermost loop first; `BlockPos.betweenClosed` goes by x fastest.
+    let order = if still {
+        [2, 1, 0]
+    } else {
+        axis_step_order(way)
+    };
+    for step in 0..=steps {
+        let offset = if step == steps {
+            to
         } else {
-            back * (step as f64 / steps as f64)
+            from + way * (step as f64 / steps as f64)
         };
-        let min = (aabb.min + offset + inset).floor().as_ivec3();
-        let max = (aabb.max + offset - inset).floor().as_ivec3();
-        for x in min.x..=max.x {
-            for y in min.y..=max.y {
-                for z in min.z..=max.z {
-                    if !cells.contains(&[x, y, z]) {
-                        cells.push([x, y, z]);
+        let (min, max) = cells_at(offset);
+        let span = |axis: usize| {
+            let count = max[axis] - min[axis];
+            let backwards = way[axis] < 0.0;
+            (0..=count).map(move |i| {
+                if backwards {
+                    max[axis] - i
+                } else {
+                    min[axis] + i
+                }
+            })
+        };
+        for a in span(order[0]) {
+            for b in span(order[1]) {
+                for c in span(order[2]) {
+                    let mut cell = [0; 3];
+                    cell[order[0]] = a;
+                    cell[order[1]] = b;
+                    cell[order[2]] = c;
+                    if cells.iter().any(|(met, _)| *met == cell) {
+                        continue;
                     }
+                    let ends_in = (0..3).all(|i| (end_min[i]..=end_max[i]).contains(&cell[i]));
+                    cells.push((cell, far || ends_in));
                 }
             }
         }
     }
-    cells
 }
 
 /// Vanilla `Entity.getOnPosLegacy`: the block a fifth of a block under the
@@ -1638,9 +1888,9 @@ fn block_jump_factor(player: &LocalPlayer, world: CollisionWorld<'_>) -> f32 {
     }
 }
 
-/// `Player.getBlockSpeedFactor`; pomme has no fall flying.
+/// `Player.getBlockSpeedFactor`.
 fn block_speed_factor(player: &LocalPlayer, world: CollisionWorld<'_>) -> f32 {
-    if player.flying {
+    if player.flying || player.fall_flying {
         return 1.0;
     }
     let block_state_data = world
@@ -1811,12 +2061,12 @@ fn mth_sqrt(value: f32) -> f32 {
     f64::from(value).sqrt() as f32
 }
 
-pub(super) fn mth_sin(angle: f32) -> f32 {
+pub(crate) fn mth_sin(angle: f32) -> f32 {
     let index = ((f64::from(angle) * SIN_SCALE) as i64 & 0xFFFF) as usize;
     SIN[index]
 }
 
-pub(super) fn mth_cos(angle: f32) -> f32 {
+pub(crate) fn mth_cos(angle: f32) -> f32 {
     let index = ((f64::from(angle) * SIN_SCALE + 16_384.0) as i64 & 0xFFFF) as usize;
     SIN[index]
 }
@@ -1894,8 +2144,7 @@ fn move_by_itself(
         &ctx,
     );
     let collided = collided_axes(delta, resolved);
-    let moved = resolved.length_squared();
-    if moved > 1.0e-7 || delta.length_squared() - moved < 1.0e-7 {
+    if move_counts(delta, resolved) {
         player.position += resolved;
     }
     player.horizontal_collision = collided[0] || collided[2];
@@ -2106,7 +2355,7 @@ mod tests {
                 1.0
             }) as f32
     }
-    use crate::player::{CROUCH_EYE_HEIGHT, STANDING_EYE_HEIGHT};
+    use crate::player::{CROUCH_EYE_HEIGHT, PLAYER_HALF_WIDTH, STANDING_EYE_HEIGHT};
     use crate::world::block_entity_anim::BlockEntityAnimStore;
 
     /// A glide by the game's own arithmetic: level, a block a tick due
@@ -2135,25 +2384,64 @@ mod tests {
         assert_eq!(speed_after_fall_on("slime_block", 0.3, false), 0.3);
     }
 
+    /// The 26.2 bounce: half a tick into the fall that lands, half a tick's
+    /// gravity and drag are left for the way up. Walls only throw back what
+    /// has a bounce of its own.
+    #[test]
+    fn a_bounce_starts_where_the_fall_ended() {
+        let floor = [false, true, false];
+        let drag = f64::from(0.98_f32);
+        let fall = dvec3(0.1, -1.0, 0.0);
+        let up = restitute(fall, -0.5, floor, 0.0, 1.0, 0.08, drag);
+        assert!((up.y - 1.04 * (1.0 + 0.5 * (drag - 1.0))).abs() < 1e-12);
+        assert_eq!(up.x, 0.1);
+        let held = restitute(fall, -0.5, floor, 0.0, 0.0, 0.08, drag);
+        assert_eq!(held.y, 0.0);
+        let wall = [true, false, false];
+        assert_eq!(
+            restitute(fall, -1.0, wall, 0.5, 0.0, 0.08, drag),
+            dvec3(-0.05, -1.0, 0.0)
+        );
+        // An attribute of one leaves the drags exactly as they are.
+        for friction in [0.6, 0.8, 0.91, 0.98, 0.989] {
+            assert_eq!(modified_friction(friction, 1.0), friction);
+        }
+    }
+
     /// A box that fell three blocks in a tick crossed every cell on the
     /// way, each once and in order; one that didn't move, or jumped too far
     /// to have moved there, only the cells it is in.
     #[test]
     fn a_fast_move_crosses_the_cells_between() {
         let aabb = Aabb::new(dvec3(0.2, 10.0, 0.2), dvec3(0.8, 11.8, 0.8));
-        assert_eq!(cells_crossed(&aabb, DVec3::ZERO), [[0, 10, 0], [0, 11, 0]]);
-        let fell = cells_crossed(&aabb, dvec3(0.0, 3.0, 0.0));
+        let met = |back: DVec3| -> Vec<[i32; 3]> {
+            let cells = cells_crossed(&aabb, back, Some(-back));
+            cells.into_iter().map(|(cell, _)| cell).collect()
+        };
+        assert_eq!(met(DVec3::ZERO), [[0, 10, 0], [0, 11, 0]]);
         assert_eq!(
-            fell,
-            [[0, 13, 0], [0, 14, 0], [0, 12, 0], [0, 11, 0], [0, 10, 0]]
+            met(dvec3(0.0, 3.0, 0.0)),
+            [[0, 14, 0], [0, 13, 0], [0, 12, 0], [0, 11, 0], [0, 10, 0]]
         );
-        assert_eq!(
-            cells_crossed(&aabb, dvec3(0.0, 300.0, 0.0)),
-            [[0, 10, 0], [0, 11, 0]]
-        );
+        assert_eq!(met(dvec3(0.0, 300.0, 0.0)), [[0, 11, 0], [0, 10, 0]]);
         // Sideways across a block edge: the cells of both columns.
-        let slid = cells_crossed(&aabb, dvec3(-1.0, 0.0, 0.0));
+        let slid = met(dvec3(-1.0, 0.0, 0.0));
         assert!(slid.contains(&[-1, 10, 0]) && slid.contains(&[0, 11, 0]));
+    }
+
+    /// A short move is not yet in a cell it only left behind, nor in one
+    /// that its first leg, up or down, was still out of; a move a block long
+    /// is in all it crossed.
+    #[test]
+    fn a_cell_left_behind_is_not_reached() {
+        let aabb = Aabb::new(dvec3(0.2, 10.1, 0.2), dvec3(0.8, 11.9, 0.8));
+        let rose = cells_crossed(&aabb, dvec3(0.0, -0.2, 0.0), Some(dvec3(0.0, 0.2, 0.0)));
+        assert_eq!(
+            rose,
+            [([0, 9, 0], false), ([0, 10, 0], true), ([0, 11, 0], true)]
+        );
+        let far = cells_crossed(&aabb, dvec3(0.0, -1.0, 0.0), Some(DVec3::Y));
+        assert!(far.iter().all(|&(_, reached)| reached));
     }
 
     /// A bubble column lifts faster at its open top than inside it, and
@@ -2852,7 +3140,7 @@ mod tests {
 
         let mut player = LocalPlayer::new();
         player.position = dvec3(8.5, 64.0, 8.5).into();
-        player.refresh_water_interaction(&chunks, BlockStateTable::native());
+        player.refresh_water_interaction(&chunks, BlockStateTable::native(), false);
 
         let expected_horizontal = 0.014_f64 / 37.0_f64.sqrt();
         assert!(
@@ -3243,6 +3531,7 @@ mod tests {
             test_world(&chunks, &block_entity_anim),
             &BlockTags::default(),
             false,
+            false,
         );
 
         assert_eq!(
@@ -3263,6 +3552,7 @@ mod tests {
             &mut player,
             test_world(&chunks, &block_entity_anim),
             &BlockTags::default(),
+            false,
             false,
         );
         assert!(

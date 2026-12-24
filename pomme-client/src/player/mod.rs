@@ -1,9 +1,17 @@
+mod block_level;
+mod block_rules;
+pub mod block_use;
+#[cfg(test)]
+mod click_tests;
 pub mod cooldowns;
 pub mod entity_use;
 pub mod hand_equip;
+pub mod held_after;
 pub mod interaction;
 pub mod inventory;
+pub mod item_use;
 pub mod menu_click;
+mod placement;
 pub mod tab_list;
 
 use glam::{dvec2, dvec3};
@@ -22,6 +30,7 @@ use crate::world::block::{BlockStateTable, Fluid, FluidKind};
 pub const MAX_AIR_SUPPLY: i32 = 300;
 // Vanilla stores player dimensions/eye heights as floats and only widens them
 // when combining them with double-precision positions and AABBs.
+#[cfg(test)]
 pub const PLAYER_HALF_WIDTH: f64 = (0.6_f32 / 2.0_f32) as f64;
 pub const STANDING_HEIGHT: f64 = 1.8_f32 as f64;
 pub const CROUCH_HEIGHT: f64 = 1.5_f32 as f64;
@@ -81,6 +90,7 @@ const HORIZONTAL: [Direction; 4] = [
     Direction::West,
 ];
 
+#[cfg(test)]
 fn water_flow_at(
     chunks: &crate::world::chunk::ChunkStore,
     block_state_table: BlockStateTable,
@@ -316,6 +326,15 @@ pub struct LocalPlayer {
     pub spinning: bool,
     /// Vanilla `autoSpinAttackTicks`: what is left of a Riptide launch.
     pub spin_ticks: u32,
+    /// Vanilla `isInPowderSnow`: some of the player is in it, as of this
+    /// tick, and `wasInPowderSnow` as of the one before.
+    pub in_powder_snow: bool,
+    pub was_in_powder_snow: bool,
+    /// Where this tick's `Entity.move` set out to go, before anything was in
+    /// its way.
+    pub wanted_move: Option<glam::DVec3>,
+    /// `LivingEntity.getScale` as of the last `refreshDimensions`.
+    pub scale: f32,
     pub air_supply: i32,
     /// Vanilla LocalPlayer.portalEffectIntensity: drives the full-screen
     /// portal overlay while standing in a nether portal.
@@ -439,6 +458,10 @@ impl LocalPlayer {
             flat_pose: false,
             spinning: false,
             spin_ticks: 0,
+            in_powder_snow: false,
+            was_in_powder_snow: false,
+            wanted_move: None,
+            scale: 1.0,
             air_supply: MAX_AIR_SUPPLY,
             portal_effect_intensity: 0.0,
             prev_portal_effect_intensity: 0.0,
@@ -518,6 +541,8 @@ impl LocalPlayer {
         self.flat_pose = false;
         self.spinning = false;
         self.spin_ticks = 0;
+        self.in_powder_snow = false;
+        self.scale = 1.0;
         self.sleep_counter = 0;
         self.on_ground = false;
 
@@ -637,7 +662,37 @@ impl LocalPlayer {
         !self.flying
     }
 
+    /// `LivingEntity.refreshDirtyAttributes`, for the size: the end of a tick
+    /// takes on a new `scale` attribute.
+    pub fn refresh_scale(&mut self) {
+        self.scale = self
+            .attributes
+            .value(crate::attribute::AttributeKind::Scale)
+            .unwrap_or(1.0) as f32;
+    }
+
+    /// `EntityDimensions.scale` on one of a pose's sizes.
+    pub fn scaled(&self, size: f64) -> f64 {
+        f64::from(size as f32 * self.scale)
+    }
+
+    /// Half the player's width; asleep it is 0.2 wide whatever the scale.
+    pub fn half_width(&self) -> f64 {
+        if self.is_sleeping() {
+            f64::from(0.2_f32 / 2.0)
+        } else {
+            f64::from(0.6_f32 * self.scale / 2.0)
+        }
+    }
+
     pub fn height(&self) -> f64 {
+        if self.is_sleeping() {
+            return f64::from(0.2_f32);
+        }
+        self.scaled(self.pose_height())
+    }
+
+    fn pose_height(&self) -> f64 {
         if self.swimming_pose || self.flat_pose {
             SWIMMING_HEIGHT
         } else if self.crouching {
@@ -648,18 +703,30 @@ impl LocalPlayer {
     }
 
     pub fn bounding_box(&self) -> Aabb {
-        Aabb::from_center(self.position.into(), PLAYER_HALF_WIDTH, self.height() / 2.0)
+        Aabb::from_center(self.position.into(), self.half_width(), self.height() / 2.0)
     }
 
     pub fn target_eye_height(&self) -> f32 {
         if self.is_sleeping() {
-            SLEEPING_EYE_HEIGHT
-        } else if self.swimming_pose || self.flat_pose {
+            return SLEEPING_EYE_HEIGHT;
+        }
+        let eye_height = if self.swimming_pose || self.flat_pose {
             SWIMMING_EYE_HEIGHT
         } else if self.crouching {
             CROUCH_EYE_HEIGHT
         } else {
             STANDING_EYE_HEIGHT
+        };
+        eye_height * self.scale
+    }
+
+    /// `Entity.getFluidJumpThreshold`: how deep a fluid must be to swim up in
+    /// rather than jump out of.
+    pub fn fluid_jump_threshold(&self) -> f64 {
+        if f64::from(self.target_eye_height()) < 0.4 {
+            0.0
+        } else {
+            0.4
         }
     }
 
@@ -717,13 +784,15 @@ impl LocalPlayer {
         block_state_table: BlockStateTable,
         is_passenger: bool,
     ) {
-        self.refresh_water_interaction(chunks, block_state_table);
+        self.refresh_water_interaction(chunks, block_state_table, false);
         self.update_swimming_state(chunks, block_state_table, is_passenger);
     }
 
     /// Vanilla `EntityFluidInteraction`'s tracker for one fluid: how high
     /// it stands over the feet, and its current's push on the player (which
-    /// averages the currents it touches), scaled by `push`.
+    /// averages the currents it touches, and spares a flying player), scaled
+    /// by `push`. The scan covers the box deflated by 0.001; a block's column
+    /// is `amount / 9` of a block, or a full one with more on top.
     fn fluid_contact(
         &self,
         chunks: &crate::world::chunk::ChunkStore,
@@ -731,10 +800,19 @@ impl LocalPlayer {
         kind: FluidKind,
         push: f64,
     ) -> (f64, glam::DVec3) {
-        let half_w = PLAYER_HALF_WIDTH;
+        let half_w = self.half_width();
         let height = self.height();
         const MARGIN: f64 = 0.001;
         let feet_y = self.position.y;
+        // Before 26.1 (`Entity.updateFluidHeightAndDoFluidPushing`) the depth
+        // counted from the deflated box, from then on from the feet.
+        let before_26 = crate::version::session_protocol() < 775;
+        let depth_from = if before_26 { feet_y + MARGIN } else { feet_y };
+        let least_current = if before_26 {
+            0.0
+        } else {
+            f64::from(1.0e-5_f32)
+        };
         let x0 = (self.position.x - half_w + MARGIN).floor() as i32;
         let x1 = (self.position.x + half_w - MARGIN).ceil() as i32 - 1;
         let y0 = (feet_y + MARGIN).floor() as i32;
@@ -760,13 +838,21 @@ impl LocalPlayer {
                     let block_height = if fluid_at(bx, by + 1, bz).kind == kind {
                         1.0
                     } else {
-                        f64::from(f.amount as f32 / 9.0)
+                        f.amount as f32 / 9.0
                     };
-                    let fluid_top = f64::from(by) + block_height;
+                    let fluid_top = if before_26 {
+                        f64::from(by as f32 + block_height)
+                    } else {
+                        f64::from(by) + f64::from(block_height)
+                    };
                     if fluid_top < feet_y + MARGIN {
                         continue;
                     }
-                    fluid_height = fluid_height.max(fluid_top - feet_y);
+                    fluid_height = fluid_height.max(fluid_top - depth_from);
+                    if self.flying {
+                        continue;
+                    }
+                    // Shallow contact scales the flow by the height so far.
                     let mut flow = fluid_flow_at(
                         |x, y, z| chunks.get_block_state(x, y, z),
                         block_state_table,
@@ -784,7 +870,8 @@ impl LocalPlayer {
             }
         }
         let mut impulse = glam::DVec3::ZERO;
-        if current_count != 0 && accumulated_current.length_squared() >= f64::from(1.0e-5_f32) {
+        let current = accumulated_current.length_squared();
+        if current > 0.0 && current >= least_current {
             impulse = accumulated_current * (1.0 / f64::from(current_count)) * push;
             if self.velocity.x.abs() < 0.003
                 && self.velocity.z.abs() < 0.003
@@ -802,10 +889,26 @@ impl LocalPlayer {
         &mut self,
         chunks: &crate::world::chunk::ChunkStore,
         block_state_table: BlockStateTable,
+        mid_move: bool,
     ) {
+        let (fluid_height, push) =
+            self.fluid_contact(chunks, block_state_table, FluidKind::Water, 0.014);
+        *self.velocity += push;
+        self.fluid_height = fluid_height;
+        // Vanilla `wasTouchingWater` is exactly "fluid height > 0".
+        self.in_water = fluid_height > 0.0;
+        if self.in_water {
+            // `Entity.updateFluidInteraction` resets fall distance.
+            self.fall_distance = 0.0;
+        }
+        // Before 26.1 a move looks again for water alone
+        // (`updateInWaterStateAndDoWaterCurrentPushing`).
+        if mid_move && crate::version::session_protocol() < 775 {
+            return;
+        }
         // Lava's push is a sixth of water's, or half of it where the
         // dimension's lava is fast.
-        let (lava_height, lava_push) = self.fluid_contact(
+        let (lava_height, push) = self.fluid_contact(
             chunks,
             block_state_table,
             FluidKind::Lava,
@@ -815,81 +918,11 @@ impl LocalPlayer {
                 0.002_333_333_333_333_333_5
             },
         );
+        *self.velocity += push;
         self.lava_height = lava_height;
         self.in_lava = lava_height > 0.0;
-        let half_w = PLAYER_HALF_WIDTH;
-        let height = self.height();
+
         let eye_height = f64::from(self.target_eye_height());
-        // Vanilla `EntityFluidInteraction.update`: scan the bounding box
-        // deflated by 0.001; a block's fluid column is `amount / 9` of a
-        // block, or a full block when more water sits directly above.
-        const MARGIN: f64 = 0.001;
-        let feet_y = self.position.y;
-        let x0 = (self.position.x - half_w + MARGIN).floor() as i32;
-        let x1 = (self.position.x + half_w - MARGIN).ceil() as i32 - 1;
-        let y0 = (feet_y + MARGIN).floor() as i32;
-        let y1 = (feet_y + height - MARGIN).ceil() as i32 - 1;
-        let z0 = (self.position.z - half_w + MARGIN).floor() as i32;
-        let z1 = (self.position.z + half_w - MARGIN).ceil() as i32 - 1;
-
-        let mut fluid_height = 0.0f64;
-        let mut accumulated_current = glam::DVec3::ZERO;
-        let mut current_count = 0_u32;
-        for bx in x0..=x1 {
-            for by in y0..=y1 {
-                for bz in z0..=z1 {
-                    let f = block_state_table
-                        .block_state_data(chunks.get_block_state(bx, by, bz))
-                        .fluid();
-                    if f.kind != FluidKind::Water || self.afloat {
-                        continue;
-                    }
-                    let block_height = if is_water_block(
-                        chunks.get_block_state(bx, by + 1, bz),
-                        block_state_table,
-                    ) {
-                        1.0
-                    } else {
-                        // f32 to match vanilla's float math.
-                        f64::from(f.amount as f32 / 9.0)
-                    };
-                    let fluid_top = f64::from(by) + block_height;
-                    if fluid_top < feet_y + MARGIN {
-                        continue;
-                    }
-
-                    fluid_height = fluid_height.max(fluid_top - feet_y);
-                    let mut flow = water_flow_at(chunks, block_state_table, bx, by, bz, f);
-                    // Shallow contact scales the flow by the height so far.
-                    if fluid_height < 0.4 {
-                        flow *= fluid_height;
-                    }
-                    accumulated_current += flow;
-                    current_count += 1;
-                }
-            }
-        }
-
-        if !self.flying
-            && current_count != 0
-            && accumulated_current.length_squared() >= f64::from(1.0e-5_f32)
-        {
-            // Players average the currents; other entities normalize.
-            let mut impulse = accumulated_current * (1.0 / f64::from(current_count));
-            impulse *= 0.014;
-            if self.velocity.x.abs() < 0.003
-                && self.velocity.z.abs() < 0.003
-                && impulse.length() < 0.004_500_000_000_000_000_5
-            {
-                impulse = vanilla_vec3_normalize(impulse) * 0.004_500_000_000_000_000_5;
-            }
-            *self.velocity += impulse;
-        }
-        // The water's push, then the lava's.
-        if !self.flying {
-            *self.velocity += lava_push;
-        }
-
         let eye_y = self.position.y + eye_height;
         let eye_block_x = self.position.x.floor() as i32;
         let eye_block_y = eye_y.floor() as i32;
@@ -909,13 +942,6 @@ impl LocalPlayer {
             f64::NEG_INFINITY
         };
 
-        self.fluid_height = fluid_height;
-        // Vanilla `wasTouchingWater` is exactly "fluid height > 0".
-        self.in_water = fluid_height > 0.0;
-        if self.in_water {
-            // `Entity.updateFluidInteraction` resets fall distance.
-            self.fall_distance = 0.0;
-        }
         // Eyes count only below the fluid surface.
         self.eyes_in_water = eye_fluid.kind == FluidKind::Water && eye_y <= eye_fluid_top;
         self.eyes_in_lava = eye_fluid.kind == FluidKind::Lava && {
@@ -964,7 +990,7 @@ impl LocalPlayer {
         chunks: &crate::world::chunk::ChunkStore,
         block_state_table: BlockStateTable,
     ) -> bool {
-        let half_w = PLAYER_HALF_WIDTH;
+        let half_w = self.half_width();
         let x0 = (self.position.x - half_w + INSIDE_BLOCK_MARGIN).floor() as i32;
         let x1 = (self.position.x + half_w - INSIDE_BLOCK_MARGIN).ceil() as i32 - 1;
         let y0 = (self.position.y + INSIDE_BLOCK_MARGIN).floor() as i32;

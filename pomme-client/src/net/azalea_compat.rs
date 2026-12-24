@@ -4937,7 +4937,8 @@ fn translate_entity_data_777() {
 }
 
 /// Outbound on 26.3: `swing` becomes the payload-less, main-hand-only
-/// `punch`; `player_action` actions after the first shift up by one; and
+/// `punch`; `player_action` actions after the first shift up by one;
+/// `sign_update` ends with its side; and
 /// `accept_teleportation` takes the pose of the `move_player_pos_rot`
 /// following it, which 26.3 no longer sends.
 #[test]
@@ -4971,6 +4972,31 @@ fn translate_outbound_777() {
         assert_eq!(
             t.translate_outbound_game_frame(frame(sb("player_action"), &payload)),
             vec![frame(old_sb("player_action"), &expected)]
+        );
+    }
+
+    // 26.3's own action goes out under its id: position, face, sequence.
+    let mut turned = vec![1];
+    turned.extend_from_slice(&((5_i64 << 38) | (0x3FF_FFFF << 12) | 0xFC0).to_be_bytes());
+    turned.extend_from_slice(&[4, 0]);
+    assert_eq!(
+        t.translate_outbound_game_frame(wire::encode_change_destroy_direction([5, -64, -1], 4)),
+        vec![frame(old_sb("player_action"), &turned)]
+    );
+
+    // The side moves behind the lines, as an id.
+    let pos = [0, 0, 1, 2, 3, 4, 5, 6];
+    let lines = b"\x04Void\x04Rush\x00\x00";
+    for front in [0, 1] {
+        assert_eq!(
+            t.translate_outbound_game_frame(frame(
+                sb("sign_update"),
+                &[&pos[..], &[front], lines].concat()
+            )),
+            vec![frame(
+                old_sb("sign_update"),
+                &[&pos[..], lines, &[front]].concat()
+            )]
         );
     }
 

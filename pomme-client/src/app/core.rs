@@ -676,7 +676,7 @@ impl GameState {
                 flags: Default::default(),
             },
         ));
-        self.interaction.on_teleport();
+        self.interaction.on_teleport(&connection.packet_tx);
         correction.is_some()
     }
 
@@ -685,6 +685,24 @@ impl GameState {
         if let Some(d) = server_view_distance_update(distance, self.last_render_distance) {
             self.server_render_distance = d;
         }
+    }
+}
+
+/// Turns the view by what was left of the turn a boat gave its rider last
+/// tick.
+fn finish_rider_turn(game: &mut GameState, renderer: &mut Renderer) {
+    if let Some(turn) = game.rider_turn.take() {
+        let look = renderer.camera_look_dir();
+        renderer.turn_camera_to(turn.finish(look.y_rot_deg()));
+    }
+}
+
+/// Vanilla's mouse turns the player itself, so a correction from the server
+/// starts from what the view faces by now, not from the last tick's look.
+fn face_as_seen(game: &mut GameState, renderer: &mut Renderer) {
+    finish_rider_turn(game, renderer);
+    if game.position_set && !game.player.is_sleeping() {
+        game.player.look_dir = renderer.camera_look_dir();
     }
 }
 
@@ -819,38 +837,6 @@ pub struct PlayerInputState {
     pub(super) jump: bool,
     shift: bool,
     sprint: bool,
-}
-
-/// The boxes of the entities the player bumps into (`Entity.canCollideWith`):
-/// boats, shulkers, and a happy ghast it stands on or that holds still, but
-/// for the one it rides.
-fn solid_entities(game: &GameState) -> Vec<crate::physics::aabb::Aabb> {
-    use azalea_registry::builtin::EntityKind;
-    let riding = game.riding_vehicle_id;
-    let boats = game
-        .model_entities
-        .entities
-        .iter()
-        .filter(|(id, _)| Some(**id) != riding)
-        .filter_map(|(_, vehicle)| vehicle.boat_box());
-    let living = game
-        .entity_store
-        .living
-        .iter()
-        .filter(|&(&id, e)| Some(id) != riding && e.health > 0.0)
-        .filter_map(|(_, e)| {
-            let aabb = || crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
-            match e.entity_type {
-                // TODO: the lid of a peeking shulker.
-                EntityKind::Shulker => Some(aabb()),
-                EntityKind::HappyGhast if !e.is_baby => Some(aabb()).filter(|aabb| {
-                    game.player.position.y >= aabb.max.y
-                        || crate::physics::ridden::blocks_way(e, None)
-                }),
-                _ => None,
-            }
-        });
-    boats.chain(living).collect()
 }
 
 fn player_input_state(
@@ -1439,8 +1425,10 @@ impl AppCore {
         self.release_cursor(window);
     }
 
+    /// Vanilla `LocalPlayer.respawn`. Without a death screen it asks again
+    /// every tick until the server answers; the screen's button asks once.
     pub fn send_respawn(&mut self, connection: &ConnectionHandle, game: &mut GameState) {
-        if game.respawn_sent {
+        if game.respawn_sent && game.show_death_screen {
             return;
         }
         connection
@@ -2043,6 +2031,7 @@ impl AppCore {
                         tracing::warn!("Unexpected NetworkEvent::Connected, skipping");
                     }
                 }
+                NetworkEvent::ShowDeathScreen(show) => game.show_death_screen = show,
                 NetworkEvent::LevelChunksLoadStart => {
                     if let Some(tracker) = &mut game.level_load {
                         tracker.loading_packets_received();
@@ -2054,6 +2043,9 @@ impl AppCore {
                     renderer.clear_chunk_meshes();
                 }
                 NetworkEvent::DimensionName { name } => {
+                    if name != game.dimension {
+                        game.interaction.enter_level();
+                    }
                     game.dimension = name;
                 }
                 NetworkEvent::ChunkLoaded {
@@ -2079,6 +2071,7 @@ impl AppCore {
                     change,
                     relative,
                 } => {
+                    face_as_seen(game, renderer);
                     if game.apply_player_position(connection, id, &change, &relative) {
                         // The camera is the eye, as `sync_camera_pos` keeps it
                         // every frame; the feet would seed it a block and a half
@@ -2132,6 +2125,7 @@ impl AppCore {
                     x_rot,
                     relative_x,
                 } => {
+                    face_as_seen(game, renderer);
                     let new_look_dir = resolve_corrected_look(
                         game.player.look_dir,
                         y_rot,
@@ -3001,6 +2995,10 @@ impl AppCore {
                         None => {}
                     }
                     game.player.game_mode = game_mode;
+                    // `LocalPlayer.onGameModeChanged`.
+                    if crate::player::is_spectator(game_mode) {
+                        game.player.velocity.y = 0.0;
+                    }
                     // Vanilla GameType.updatePlayerAbilities, applied locally on
                     // setLocalMode (no packet).
                     // TODO: the instabuild/invulnerable/may_build halves
@@ -3559,7 +3557,19 @@ impl AppCore {
                                 0 => game.player.sync_shared_flags(flags),
                                 8 => {
                                     game.player.spinning = flags & 4 != 0;
-                                    game.interaction.sync_using_item_flag(flags & 1 != 0);
+                                    use crate::player::interaction::InteractionHand;
+                                    let hand = if flags & 2 != 0 {
+                                        InteractionHand::OffHand
+                                    } else {
+                                        InteractionHand::MainHand
+                                    };
+                                    let selected = self.input.selected_slot();
+                                    let stacks = game.player.inventory.hand_stacks(selected);
+                                    game.interaction.sync_using_item_flag(
+                                        flags & 1 != 0,
+                                        hand,
+                                        stacks[hand as usize],
+                                    );
                                 }
                                 _ => {}
                             }
@@ -3798,7 +3808,18 @@ impl AppCore {
                     game.entity_store.set_custom_name(id, name);
                     game.name_store.set_name(id, spans);
                 }
-                NetworkEvent::EntitySwing { id } => {
+                // `LocalPlayer.swing` tells the server of any swing, its own
+                // included; before 26.3 that's how it hears each twice.
+                NetworkEvent::EntitySwing { id, off_hand } if id == game.player.entity_id => {
+                    use azalea_protocol::packets::game::s_interact::InteractionHand;
+                    let hand = if off_hand {
+                        InteractionHand::OffHand
+                    } else {
+                        InteractionHand::MainHand
+                    };
+                    game.interaction.swing_use(&connection.packet_tx, hand);
+                }
+                NetworkEvent::EntitySwing { id, .. } => {
                     game.entity_store.start_swing(id);
                 }
                 NetworkEvent::EntityDamaged { id } => hurt_entity(game, id, None),
@@ -4426,6 +4447,17 @@ impl AppCore {
         // including dead-player ticks up through the removal tick.
         game.player.snapshot_render_state();
         if game.dead {
+            // Without a death screen the keys stay down but for the ones that
+            // can toggle, which `LocalPlayer.respawn` resets.
+            let held = if game.input_live() {
+                PlayerInputState {
+                    shift: false,
+                    sprint: false,
+                    ..held_input(&self.input)
+                }
+            } else {
+                held_input(&InputState::released())
+            };
             game.player.tick_death();
             let removed_this_tick = game.player.death_animation_finished();
             let hand_stacks = game
@@ -4464,6 +4496,7 @@ impl AppCore {
                     ),
                     game.block_registry.tags(),
                     game.riding_vehicle_id.is_some(),
+                    held.forward,
                 );
                 crate::entity::stop_walk_animation(
                     &mut game.player_walk_pos,
@@ -4477,15 +4510,13 @@ impl AppCore {
             game.interaction
                 .tick_dead_player_state(hand_stacks[0].as_ref(), !removed_this_tick);
 
-            let neutral = InputState::released();
             Self::send_abilities_packet(connection, game);
             self.send_fall_flying_command(connection, game);
-            Self::send_input_packet(&neutral, connection, game);
-            if game.riding_vehicle_id.is_some() {
-                self.send_passenger_packets(connection, game);
+            if crate::version::session_protocol() >= 777 {
+                // `Minecraft.tick`: a removed player has nothing more to say.
+                game.pending_sync = (!removed_this_tick).then_some(PendingSync { input: held });
             } else {
-                self.send_sprint_command(connection, game);
-                self.send_position_packet(connection, game);
+                self.send_changes(connection, game, held);
             }
 
             // Q/F presses queued while dead must not fire on respawn.
@@ -4525,6 +4556,14 @@ impl AppCore {
                 if !spectator {
                     // Vanilla `LocalPlayer.drop` always sends the action packet;
                     // only the swing is gated on something actually dropping.
+                    // 26.3 (`MultiPlayerGameMode.dropItem`) first makes sure
+                    // the server knows the slot.
+                    if crate::version::session_protocol() >= 777 {
+                        game.interaction.ensure_has_sent_carried_item(
+                            &connection.packet_tx,
+                            self.input.selected_slot(),
+                        );
+                    }
                     crate::player::interaction::send_drop(&connection.packet_tx, whole_stack);
                     if game
                         .player
@@ -4558,11 +4597,15 @@ impl AppCore {
                 }
             }
         }
-        let keys = crate::player::interaction::ClickKeys {
+        let mut keys = crate::player::interaction::ClickKeys {
             attacks: self.input.take_clicks(Action::Destroy),
             uses: self.input.take_clicks(Action::Use),
             sneaking: game.last_sent_input.shift,
             sprinting: game.player.sprinting,
+            spectator: crate::player::is_spectator(game.player.game_mode),
+            in_border: true,
+            may_dig: true,
+            opened_screen: std::mem::take(&mut game.key_opened_screen),
         };
         // A press queued while a menu or chat was open must not fire later.
         self.input.clear_click_counts();
@@ -4574,6 +4617,7 @@ impl AppCore {
         // carry slot 0 to the server (and swap the held item's attributes).
         let selected_slot = self.input.selected_slot();
 
+        finish_rider_turn(game, renderer);
         let camera_look = renderer.camera_look_dir();
         game.player.look_dir = if game.player.is_sleeping() {
             // `LivingEntity.tick` forces xRot to 0 while sleeping.
@@ -4613,6 +4657,27 @@ impl AppCore {
             attack_range.as_ref(),
             *game.player.velocity,
         );
+        if let Some(target) = game.interaction.target {
+            use crate::player::interaction::{HitResult, block_action_restricted};
+            let pos = match target {
+                HitResult::Block(hit) => {
+                    let pos = hit.block_pos;
+                    keys.may_dig = !block_action_restricted(
+                        game.player.game_mode,
+                        held_stack,
+                        game.chunk_store.get_block_state(pos.x, pos.y, pos.z),
+                        &game.block_registry,
+                    );
+                    pos
+                }
+                HitResult::Entity(hit) => crate::position::BlockPos {
+                    x: hit.entity_pos.x.floor() as i32,
+                    y: hit.entity_pos.y.floor() as i32,
+                    z: hit.entity_pos.z.floor() as i32,
+                },
+            };
+            keys.in_border = game.world_border.bounds(1.0).contains_block(pos);
+        }
         let legacy_mining = crate::tool::legacy_mining(
             held_stack,
             game.player
@@ -4622,21 +4687,29 @@ impl AppCore {
                 .filter_map(|stack| stack.as_present()),
             game.block_registry.protocol(),
         );
-        let hands = hand_stacks.map(|stack| crate::player::interaction::HandItem {
-            stack,
-            place_block: stack.and_then(|s| {
-                game.block_registry
-                    .placeable_block_for_item(&crate::player::inventory::item_resource_name(s.kind))
-            }),
-            worn: worn_for(
-                stack,
-                &game.player.inventory,
-                selected_slot,
-                creative,
-                &game.registries,
-            ),
-        });
         let player_aabb = game.player.bounding_box();
+        // What only a right click asks for.
+        let uses = keys.uses > 0 || input.performing_action(Action::Use);
+        let near = if uses {
+            near_entities(game)
+        } else {
+            Vec::new()
+        };
+        let campfire_inputs = game
+            .recipe_book
+            .data
+            .item_sets
+            .get("minecraft:campfire_input")
+            .filter(|_| uses)
+            .map(|items| items.iter().copied().collect())
+            .unwrap_or_default();
+        let wet = game.player_is_wet();
+        let climbing = movement::on_climbable(
+            &game.player,
+            &game.chunk_store,
+            game.block_registry.block_state_table(),
+            game.block_registry.tags(),
+        );
         let mut effects = crate::player::interaction::BreakEffects {
             particles: &mut game.particle_store,
             registry: game.block_registry.render_view(),
@@ -4654,7 +4727,7 @@ impl AppCore {
                     stack: hand_stacks[hand as usize],
                     main_hand: hand as usize == 0,
                     sneaking: keys.sneaking,
-                    game_master: game_master,
+                    game_master,
                     player: self.user.uuid,
                 };
                 let leash = match game.leashes.holders.get(&hit.entity_id) {
@@ -4687,6 +4760,26 @@ impl AppCore {
                     }
                 }
             };
+        // `EnvironmentAttributes.CREAKING_ACTIVE` as the overworld's day has it.
+        // TODO: the attribute itself.
+        let time = (game.sky_state.day_time as i64).rem_euclid(24000);
+        let aim_pos = game.player.aim_pos().into();
+        let mut world = crate::player::interaction::UseWorld {
+            inventory: &mut game.player.inventory,
+            cooldowns: &mut game.player.cooldowns,
+            registries: &game.registries,
+            item_tags: tags,
+            campfire_inputs,
+            entities: near,
+            dimension: &game.dimension,
+            creaking_active: (12600..23401).contains(&time),
+            water_evaporates: game.environment.water_evaporates,
+            adventure: game.player.game_mode == 2,
+            gliding: game.player.fall_flying,
+            climbing,
+            wet,
+            food: game.player.food,
+        };
         let dirty = game.interaction.tick_actions(
             &game.block_registry,
             input,
@@ -4695,14 +4788,14 @@ impl AppCore {
             &self.audio,
             game.player.position.into(),
             player_aabb,
-            game.player.aim_pos().into(),
+            aim_pos,
             game.player.look_dir,
             game.player.on_ground,
             creative,
-            game.player.food,
             selected_slot,
-            hands,
+            held_stack,
             keys,
+            &mut world,
             &use_entity,
             &game.player.attributes,
             &game.player.effects,
@@ -4729,14 +4822,17 @@ impl AppCore {
         if let Some((hand, ticks)) = game.interaction.take_released()
             && ticks >= 10
             && let Some(stack) = hand_stacks[hand as usize]
-            && let Some(strength) = riptide_strength(stack, &game.registries)
+            && let Some(strength) =
+                crate::player::interaction::riptide_strength(stack, &game.registries)
             && !crate::player::inventory::next_damage_will_break(stack)
             && game.player_is_wet()
         {
+            let solid = solid_entities(game);
             movement::riptide(
                 &mut game.player,
                 crate::physics::collision::CollisionWorld {
                     border: Some(&game.world_border),
+                    entities: &solid,
                     ..crate::physics::collision::CollisionWorld::with_block_entities(
                         &game.chunk_store,
                         game.block_registry.block_state_table(),
@@ -4806,6 +4902,7 @@ impl AppCore {
         }
         let vehicle = game.riding_vehicle_id.map(|_| movement::Vehicle {
             jumpable: game.riding_jumpable_vehicle(),
+            can_sprint: game.vehicle_can_sprint(),
         });
         let solid = solid_entities(game);
         movement::tick(
@@ -4825,10 +4922,6 @@ impl AppCore {
             game.interaction.slow_due_to_using_item(),
             vehicle,
         );
-        // Of what the jump key works, only a camel lets its rider sprint.
-        if vehicle.is_some() && !game.vehicle_can_sprint() {
-            game.player.set_sprinting(false);
-        }
         movement::tick_spin(&mut game.player, |swept| {
             game.entity_store.living.values().any(|entity| {
                 crate::entity::living_entity_dimensions(entity)
@@ -4882,13 +4975,14 @@ impl AppCore {
         // the rest after it.
         Self::send_abilities_packet(connection, game);
         self.send_fall_flying_command(connection, game);
-        Self::send_input_packet(input, connection, game);
-        game.hold_oars();
-        if game.riding_vehicle_id.is_some() {
-            self.send_passenger_packets(connection, game);
+        let held = held_input(input);
+        game.hold_oars(&held);
+        // From 26.3 the rest waits until the whole level ticked
+        // (`Minecraft.tick`'s `playerSync`).
+        if crate::version::session_protocol() >= 777 {
+            game.pending_sync = Some(PendingSync { input: held });
         } else {
-            self.send_sprint_command(connection, game);
-            self.send_position_packet(connection, game);
+            self.send_changes(connection, game, held);
         }
         if !dirty.is_empty() {
             let min_y = game.chunk_store.min_y();
@@ -4940,14 +5034,42 @@ impl AppCore {
         }
     }
 
-    fn send_input_packet(input: &InputState, connection: &ConnectionHandle, game: &mut GameState) {
+    /// The end of `LocalPlayer.tick`, 26.3's `LocalPlayer.sendChanges`: the
+    /// keys, the sprint, and where the player or its vehicle is.
+    fn send_changes(
+        &self,
+        connection: &ConnectionHandle,
+        game: &mut GameState,
+        input: PlayerInputState,
+    ) {
+        Self::send_input_packet(input, connection, game);
+        if game.riding_vehicle_id.is_some() {
+            self.send_passenger_packets(connection, game);
+        } else {
+            self.send_sprint_command(connection, game);
+            self.send_position_packet(connection, game);
+        }
+    }
+
+    /// 26.3's `Minecraft.tick` after the level's ticks: what the player's own
+    /// tick left to say.
+    pub fn send_pending_changes(&self, connection: &ConnectionHandle, game: &mut GameState) {
+        if let Some(sync) = game.pending_sync.take() {
+            // By now the boat has turned its rower.
+            if let Some(turn) = &game.rider_turn {
+                let look = game.player.look_dir;
+                game.player.look_dir = LookDirection::new(turn.end, look.x_rot_deg());
+            }
+            self.send_changes(connection, game, sync.input);
+        }
+    }
+
+    fn send_input_packet(
+        current: PlayerInputState,
+        connection: &ConnectionHandle,
+        game: &mut GameState,
+    ) {
         let sender = &connection.packet_tx;
-
-        let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
-
-        let current =
-            player_input_state(input, analog_move, input.performing_action(Action::Sprint));
-
         if current != game.last_sent_input {
             sender.send(ServerboundGamePacket::PlayerInput(
                 serverbound_player_input(&current),
@@ -5032,6 +5154,10 @@ impl AppCore {
     }
 
     pub fn send_position_packet(&self, connection: &ConnectionHandle, game: &mut GameState) {
+        // `isControlledCamera`: not while a spectator sees through a mob.
+        if game.camera_entity.is_some() {
+            return;
+        }
         let sender = &connection.packet_tx;
         use azalea_protocol::common::movements::MoveFlags;
         use azalea_protocol::packets::game::*;
@@ -5240,68 +5366,6 @@ pub(crate) fn chunk_lod(
     }
 }
 
-/// Vanilla `EnchantmentHelper.getTridentSpinAttackStrength`, where there is
-/// one.
-fn riptide_strength(
-    stack: &azalea_inventory::ItemStackData,
-    registries: &azalea_core::registry_holder::RegistryHolder,
-) -> Option<f32> {
-    use azalea_inventory::components::Enchantments;
-    use azalea_registry::DataRegistry;
-
-    if stack.kind != azalea_registry::builtin::ItemKind::Trident {
-        return None;
-    }
-    // TODO: a data pack's own `trident_spin_attack_strength` effects.
-    let enchantments = stack.get_component::<Enchantments>()?;
-    let (_, level) = enchantments.levels.iter().find(|(enchantment, _)| {
-        registries
-            .enchantment
-            .map
-            .get_index(enchantment.protocol_id() as usize)
-            .is_some_and(|(id, _)| id.to_string() == "minecraft:riptide")
-    })?;
-    (*level > 0).then(|| 1.5 + 0.75 * (*level - 1) as f32)
-}
-
-/// The [`Worn`](crate::player::interaction::Worn) for `stack`, if it's a
-/// swappable equippable.
-fn worn_for<'a>(
-    stack: Option<&azalea_inventory::ItemStackData>,
-    inventory: &'a crate::player::inventory::Inventory,
-    selected: u8,
-    creative: bool,
-    registries: &azalea_core::registry_holder::RegistryHolder,
-) -> crate::player::interaction::Worn<'a> {
-    use azalea_core::registry_holder::components::PreventArmorChange;
-    use azalea_inventory::components::{Enchantments, Equippable};
-    use azalea_registry::DataRegistry;
-
-    let Some(equippable) = stack
-        .and_then(|s| s.get_component::<Equippable>())
-        .filter(|e| e.swappable)
-    else {
-        return Default::default();
-    };
-    let worn = inventory.equipped(equippable.slot, selected);
-    let locked = !creative
-        && worn
-            .and_then(|w| w.get_component::<Enchantments>())
-            .is_some_and(|e| {
-                e.levels.keys().any(|enchantment| {
-                    registries
-                        .enchantment
-                        .map
-                        .get_index(enchantment.protocol_id() as usize)
-                        .is_some_and(|(_, data)| data.get::<PreventArmorChange>().is_some())
-                })
-            });
-    crate::player::interaction::Worn {
-        stack: worn,
-        locked,
-    }
-}
-
 /// Vanilla `AbstractClientPlayer.getFieldOfViewModifier`. `effect_scale` is the
 /// `fovEffectScale` accessibility value (1.0 = full effect).
 ///
@@ -5412,10 +5476,148 @@ fn is_end_portal(
     )
 }
 
-/// The non-living entities the crosshair can pick.
-fn pickables(game: &GameState) -> Vec<crate::player::interaction::Pickable> {
+/// What a tick of the player still has to tell a 26.3 server once the level
+/// has ticked.
+pub struct PendingSync {
+    input: PlayerInputState,
+}
+
+/// `KeyboardInput.tick`'s keys, as the server is told them.
+fn held_input(input: &InputState) -> PlayerInputState {
+    let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
+    player_input_state(input, analog_move, input.performing_action(Action::Sprint))
+}
+
+/// The boxes of the entities the player bumps into (`Entity.canCollideWith`):
+/// boats, shulkers, and a happy ghast it stands on or that holds still, but
+/// for the one it rides.
+fn solid_entities(game: &GameState) -> Vec<crate::physics::aabb::Aabb> {
+    use azalea_registry::builtin::EntityKind;
+    let riding = game.riding_vehicle_id;
+    let boats = game
+        .model_entities
+        .entities
+        .iter()
+        .filter(|(id, _)| Some(**id) != riding)
+        .filter_map(|(_, vehicle)| vehicle.boat_box());
+    let living = game
+        .entity_store
+        .living
+        .iter()
+        .filter(|&(&id, e)| Some(id) != riding && e.health > 0.0)
+        .filter_map(|(_, e)| {
+            let aabb = || crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
+            match e.entity_type {
+                // TODO: the lid of a peeking shulker.
+                EntityKind::Shulker => Some(aabb()),
+                EntityKind::HappyGhast if !e.is_baby => Some(aabb()).filter(|aabb| {
+                    game.player.position.y >= aabb.max.y
+                        || crate::physics::ridden::blocks_way(e, None)
+                }),
+                _ => None,
+            }
+        });
+    boats.chain(living).collect()
+}
+
+/// The entities a right click could find in its way: whatever stands where a
+/// block, a boat or a painting would go.
+fn near_entities(game: &GameState) -> Vec<crate::player::block_use::NearEntity> {
+    use azalea_registry::builtin::EntityKind;
+
+    use crate::physics::aabb::Aabb;
+    use crate::player::block_use::NearEntity;
+    use crate::world::block::model::Direction;
+
+    /// Past any block reach and the biggest entity.
+    const NEAR: f64 = 24.0;
+    let center = glam::DVec3::from(game.player.position);
+    let is_near = |aabb: &Aabb| ((aabb.min + aabb.max) / 2.0).distance(center) < NEAR;
+    let living = game.entity_store.living.values().filter_map(|e| {
+        let spectator = e
+            .player_uuid
+            .and_then(|uuid| game.tab_list.players.get(&uuid))
+            .is_some_and(|info| crate::player::is_spectator(info.game_mode));
+        let aabb = crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
+        (!spectator).then(|| NearEntity::new(e.entity_type, aabb))
+    });
+    let vehicles = game
+        .model_entities
+        .entities
+        .values()
+        .filter_map(|v| Some(NearEntity::new(v.kind, v.pick_box()?.0)));
+    let crystals = game
+        .end_crystals
+        .crystals
+        .values()
+        .map(|c| NearEntity::new(EntityKind::EndCrystal, c.bounding_box()));
+    let blocks = game
+        .falling_blocks
+        .blocks
+        .values()
+        .map(|b| NearEntity::new(EntityKind::FallingBlock, b.bounding_box()));
+    let projectiles = game
+        .thrown_items
+        .items
+        .values()
+        .filter_map(|item| Some(NearEntity::new(item.kind, item.pick_box()?)));
+    let frames = game.item_frames.frames.values().map(|frame| NearEntity {
+        facing: Some(Direction::VALUES[frame.facing as usize]),
+        ..NearEntity::new(EntityKind::ItemFrame, frame.bounding_box())
+    });
+    let paintings = game.paintings.paintings.values().filter_map(|p| {
+        // `Direction.from2DDataValue`.
+        let facing = [
+            Direction::South,
+            Direction::West,
+            Direction::North,
+            Direction::East,
+        ][usize::from(p.direction % 4)];
+        Some(NearEntity {
+            facing: Some(facing),
+            ..NearEntity::new(EntityKind::Painting, p.bounding_box()?)
+        })
+    });
+    living
+        .chain(vehicles)
+        .chain(crystals)
+        .chain(blocks)
+        .chain(projectiles)
+        .chain(frames)
+        .chain(paintings)
+        .filter(|e| is_near(&e.aabb))
+        .collect()
+}
+
+/// The non-living entities the crosshair can pick, and the living it can't:
+/// spectators, and whatever shares the player's ride.
+fn pickables(game: &GameState) -> crate::player::interaction::Pickables {
     use crate::player::entity_use::Thing;
-    use crate::player::interaction::Pickable;
+    use crate::player::interaction::{Pickable, Pickables};
+
+    let living = &game.entity_store.living;
+    // `Entity.getRootVehicle`.
+    let root = |mut id: i32| {
+        for _ in 0..living.len() {
+            match living.get(&id).and_then(|e| e.vehicle) {
+                Some(vehicle) => id = vehicle,
+                None => break,
+            }
+        }
+        id
+    };
+    let own_root = game.riding_vehicle_id.map(root);
+    let passed_over = living
+        .iter()
+        .filter(|&(&id, e)| {
+            own_root.is_some_and(|own| root(id) == own)
+                || e.entity_type == azalea_registry::builtin::EntityKind::EnderDragon
+                || e.player_uuid
+                    .and_then(|uuid| game.tab_list.players.get(&uuid))
+                    .is_some_and(|info| crate::player::is_spectator(info.game_mode))
+        })
+        .map(|(&id, _)| id)
+        .collect();
     let interactions = game.interactions.entities.iter().map(|(&id, e)| Pickable {
         id,
         aabb: e.bounding_box(),
@@ -5459,11 +5661,56 @@ fn pickables(game: &GameState) -> Vec<crate::player::interaction::Pickable> {
                 thing,
             })
         });
-    interactions
-        .chain(crystals)
-        .chain(frames)
-        .chain(vehicles)
-        .collect()
+    let paintings = game.paintings.paintings.iter().filter_map(|(&id, p)| {
+        Some(Pickable {
+            id,
+            aabb: p.bounding_box()?,
+            position: p.center()?,
+            thing: Thing::Unhurt,
+        })
+    });
+    let blocks = game.falling_blocks.blocks.iter().map(|(&id, b)| Pickable {
+        id,
+        aabb: b.bounding_box(),
+        position: *b.position,
+        thing: Thing::Unhurt,
+    });
+    let projectiles = game.thrown_items.items.iter().filter_map(|(&id, item)| {
+        Some(Pickable {
+            id,
+            aabb: item.pick_box()?,
+            position: *item.position,
+            thing: Thing::Unhurt,
+        })
+    });
+    // `EnderDragonPart`s stand in for the dragon, numbered on from it. One
+    // without AI never puts them in place.
+    let dragons = living
+        .iter()
+        .filter(|(_, e)| {
+            e.entity_type == azalea_registry::builtin::EntityKind::EnderDragon && !e.no_ai
+        })
+        .flat_map(|(&id, e)| {
+            let parts = e.dragon.parts(*e.position, e.look_dir.y_rot_deg());
+            (id + 1..).zip(parts).map(|(id, aabb)| Pickable {
+                id,
+                aabb,
+                position: ((aabb.min + aabb.max) / 2.0).with_y(aabb.min.y),
+                thing: Thing::Unhurt,
+            })
+        });
+    Pickables {
+        things: interactions
+            .chain(crystals)
+            .chain(frames)
+            .chain(vehicles)
+            .chain(paintings)
+            .chain(blocks)
+            .chain(projectiles)
+            .chain(dragons)
+            .collect(),
+        passed_over,
+    }
 }
 
 /// How much of the way to where the loading has got the pack bar's fill

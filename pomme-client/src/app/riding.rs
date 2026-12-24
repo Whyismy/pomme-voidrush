@@ -10,6 +10,7 @@ use glam::DVec3;
 use pomme_protocol::entity::Relative;
 use pomme_protocol::wire::{encode_move_vehicle, encode_paddle_boat};
 
+use crate::app::core::PlayerInputState;
 use crate::app::phases::in_game::{GameState, display_seat};
 use crate::entity::components::{LookDirection, Position};
 use crate::entity::display::DisplayEntity;
@@ -17,7 +18,7 @@ use crate::entity::model_entity::{self, ModelEntityStore};
 use crate::entity::{LivingEntity, is_animal, living_entity_dimensions, vehicle_attachment};
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
-use crate::physics::boat;
+use crate::physics::boat::{self, RiderTurn};
 use crate::physics::collision::CollisionWorld;
 use crate::physics::ridden::{self, Ride, Rider};
 use crate::physics::vehicle::{Place, Pose};
@@ -36,11 +37,6 @@ const GLIDE_STEPS: i32 = 3;
 pub struct Riding {
     /// The hotbar slot in hand, which leads a pig or a strider.
     pub slot: u8,
-    /// The degrees a boat turned its rider last tick. The view makes the turn
-    /// over the frames to the next one (`yRotO` to `yRot`).
-    turned: f32,
-    /// Where the rider really faces while their view is still turning there.
-    facing: Option<f32>,
 }
 
 /// A change of place and speed the server sent for a vehicle.
@@ -581,10 +577,9 @@ impl GameState {
         ))
     }
 
-    /// The end of `LocalPlayer.rideTick`: a rower's keys go to the boat, and
-    /// keep their hands busy.
-    pub fn hold_oars(&mut self) {
-        let held = &self.last_sent_input;
+    /// The end of `LocalPlayer.rideTick`: the keys a rower holds go to the
+    /// boat, and keep their hands busy.
+    pub fn hold_oars(&mut self, held: &PlayerInputState) {
         let keys = boat::Keys {
             left: held.left,
             right: held.right,
@@ -600,48 +595,34 @@ impl GameState {
 
     /// `positionRider` for the local player once everything has moved: their
     /// seat, and in a boat their look, which turns with it and stays within
-    /// 105 degrees of its bow. `facing` is the view's; the new one.
-    pub fn settle_rider(&mut self, facing: f32) -> f32 {
-        self.riding.turned = 0.0;
+    /// 105 degrees of its bow. The view makes the turn over the frames to the
+    /// next tick, and before 26.3 the server hears of it then.
+    pub fn settle_rider(&mut self) {
         let Some(vehicle) = self.riding_vehicle_id else {
-            return facing;
+            return;
         };
         if let Some(seat) = self.riding_seat() {
             self.player.position = seat.into();
         }
-        let Some(boat) = self.boat(vehicle) else {
-            return facing;
-        };
-        let turned = boat.drive.delta_rotation;
-        let look = boat::rider_look(boat.y_rot, facing + turned);
-        self.riding.turned = turned;
-        self.player.look_dir = LookDirection::new(look, self.player.look_dir.x_rot_deg());
-        look
+        let from = self.player.look_dir.y_rot_deg();
+        self.rider_turn = self.boat(vehicle).map(|boat| {
+            let turned = from + boat.drive.delta_rotation;
+            let end = boat::rider_look(boat.y_rot, turned);
+            RiderTurn::new(from, boat.drive.delta_rotation + (end - turned), end)
+        });
     }
 
     /// `AbstractBoat.onPassengerTurned`: how far a rider facing `facing` may
     /// look.
     pub fn clamp_rider_look(&self, facing: f32) -> f32 {
-        match self.riding_vehicle_id.and_then(|id| self.boat(id)) {
-            Some(boat) => boat::rider_look(boat.y_rot, facing),
-            None => facing,
-        }
-    }
-}
-
-impl Riding {
-    /// The view is about to be drawn `partial_tick` into the tick while it
-    /// faces `facing`: where it faces so far.
-    pub fn view(&mut self, facing: f32, partial_tick: f32) -> f32 {
-        if self.turned == 0.0 {
-            return facing;
-        }
-        self.facing = Some(facing);
-        facing - self.turned * (1.0 - partial_tick)
-    }
-
-    /// The view was drawn: where the rider faces, if not where it does.
-    pub fn facing(&mut self) -> Option<f32> {
-        self.facing.take()
+        let boat = self.riding_vehicle_id.and_then(|id| self.boat(id));
+        boat.map_or(facing, |boat| {
+            let off = crate::entity::wrap_degrees(facing - boat.y_rot);
+            if off.abs() > 105.0 {
+                boat::rider_look(boat.y_rot, facing)
+            } else {
+                facing
+            }
+        })
     }
 }

@@ -261,6 +261,17 @@ impl ModelEntity {
                 Thing::Boat { chest },
             ));
         }
+        match self.kind {
+            EntityKind::LeashKnot => {
+                let aabb = Aabb::from_center(*self.position, 0.1875, 0.25);
+                return Some((aabb, Thing::LeashKnot));
+            }
+            EntityKind::ShulkerBullet => {
+                let aabb = Aabb::from_center(*self.position, 0.15625, 0.15625);
+                return Some((aabb, Thing::Inert));
+            }
+            _ => {}
+        }
         minecart(self.kind)?;
         let thing = match self.kind {
             EntityKind::Minecart => Thing::Minecart {
@@ -762,6 +773,11 @@ impl ModelEntityStore {
                             super::wrap_degrees(entity.server_y_rot - entity.y_rot) / steps;
                         entity.x_rot += (entity.server_x_rot - entity.x_rot) / steps;
                         entity.lerp_steps -= 1;
+                    }
+                    // A boat nobody rows here is at rest whatever speed the
+                    // server gives it, and at rest when it is boarded.
+                    if boat(kind).is_some() && driven != Some(id) {
+                        entity.velocity = DVec3::ZERO;
                     }
                     // `AbstractBoat.tickBubbleColumn`: over a column the
                     // rocking builds, and off it dies away faster.

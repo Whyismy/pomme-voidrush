@@ -372,6 +372,47 @@ pub fn tick(boat: &mut Boat, drive: &mut Drive, place: Place<'_>) -> [bool; 2] {
     paddles
 }
 
+/// A tick's turn of a rower with their boat, as the view makes it over the
+/// frames to the next tick.
+pub struct RiderTurn {
+    turn: f32,
+    turned: f32,
+    /// Where the rower faces once turned, exactly as vanilla adds it up; the
+    /// view gets there in steps that round differently.
+    pub end: f32,
+    /// What the view last faced, or none once the mouse moved it as well.
+    shown: Option<f32>,
+}
+
+impl RiderTurn {
+    pub fn new(from: f32, turn: f32, end: f32) -> Self {
+        Self {
+            turn,
+            turned: 0.0,
+            end,
+            shown: Some(from),
+        }
+    }
+
+    /// Where the view, which faces `y_rot`, does `partial_tick` into the tick.
+    pub fn show(&mut self, y_rot: f32, partial_tick: f32) -> f32 {
+        let turned = self.turn * partial_tick;
+        let now = y_rot + (turned - self.turned);
+        self.turned = turned;
+        self.shown = (self.shown == Some(y_rot)).then_some(now);
+        now
+    }
+
+    /// Where it does at the end of the tick.
+    pub fn finish(self, y_rot: f32) -> f32 {
+        if self.shown == Some(y_rot) {
+            self.end
+        } else {
+            y_rot + (self.turn - self.turned)
+        }
+    }
+}
+
 /// `AbstractBoat.clampRotation`: where a rider facing `rider_y_rot` looks,
 /// at most 105 degrees off the boat's bow.
 pub fn rider_look(boat_y_rot: f32, rider_y_rot: f32) -> f32 {
@@ -508,6 +549,22 @@ mod tests {
         let mut boat = rowing;
         tick(&mut boat, &mut Drive::default(), place(&chunks, &[around]));
         assert_eq!(boat.position.z, free.position.z);
+    }
+
+    /// Without the mouse the view ends the tick exactly where vanilla's
+    /// does, and with it exactly the mouse's turn further.
+    #[test]
+    fn a_turn_shared_between_frames_ends_where_it_should() {
+        let mut still = RiderTurn::new(-26.1, -2.3, -26.1 - 2.3);
+        let mut view = -26.1;
+        for frame in 1..7 {
+            view = still.show(view, frame as f32 / 7.0);
+        }
+        assert_eq!(still.finish(view), -26.1 - 2.3);
+
+        let mut moved = RiderTurn::new(10.0, 4.0, 14.0);
+        let view = moved.show(10.0, 0.5) + 30.0;
+        assert_eq!(moved.finish(view), 44.0);
     }
 
     /// A rider may look 105 degrees either side of the bow and no further.

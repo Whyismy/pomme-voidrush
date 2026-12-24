@@ -56,16 +56,14 @@
 //!   `place_ghost_recipe`, `update_recipes`)
 //! - serverbound `player_action` inserted `CHANGE_DESTROY_DIRECTION` at 1,
 //!   which pomme never sends (it only steers the server's new destroy-progress
-//!   level events, 2019/2020, which drop client-side); `sign_update` reordered
-//!   its slot field (pomme never sends it)
+//!   level events, 2019/2020, which drop client-side); `sign_update` moved the
+//!   side written on behind the lines, as an id (back 0, front 1)
 //! - `accept_teleportation` appends the accepted pose, and 26.3's
 //!   `handleMovePlayer` no longer follows it with a `move_player_pos_rot` (a
 //!   second position packet in one tick disconnects): the accept is held and
 //!   folded together with the PosRot pomme sends right after it
 //! - `punch` is sent only for attacks; use swings are server-side
 //!   (`reports_use_swings`)
-//! - TODO: 26.3 skips applying a teleport to a passenger and sends
-//!   `ABORT_DESTROY_BLOCK` after one; pomme does neither
 //! - `move_vehicle`, `open_sign_editor`, the chunk sections and the item and
 //!   component-patch codecs are byte-identical
 //!
@@ -76,8 +74,8 @@
 //!   encrypted connection instead, so the game loop substitutes that
 //! - game `set_player_team` reordered its `Parameters` fields and turned the
 //!   color from a `ChatFormatting` ordinal into an `Optional<TeamColor>`
-//! - serverbound slot 62 was replaced (`spectate_entity` ->
-//!   `spectator_action`); pomme sends neither
+//! - serverbound slot 62 was replaced (`spectate_entity` -> `spectator_action`,
+//!   whose entity is optional)
 //! - the `color` argument type was renamed `team_color` at the same id;
 //!   `commands` remaps every parser id by name, so the rename is bridged
 //! - 26.1 alone: item and component layouts are 26.2's, but item ids shift and
@@ -474,6 +472,8 @@ struct GameIds {
     /// registration order shifts between versions).
     serializer_map: fn(u32) -> Option<u32>,
     set_entity_data_id: u32,
+    /// Native `spectator_action`, where the wire has 26.1's `spectate_entity`.
+    spectate_entity_id: Option<u32>,
     commands_id: u32,
     /// Names the wire-space ids the rewrites size by (command parsers,
     /// particles, slot and recipe displays).
@@ -807,6 +807,8 @@ struct Ids777 {
     punch_old_id: u32,
     player_action_id: u32,
     player_action_old_id: u32,
+    sign_update_id: u32,
+    sign_update_old_id: u32,
     accept_teleportation_id: u32,
     accept_teleportation_old_id: u32,
     move_player_pos_rot_id: u32,
@@ -1369,6 +1371,9 @@ impl Translation {
             if id == v777.player_action_id {
                 return translate_player_action_777(v777.player_action_old_id, &frame[pos..]);
             }
+            if id == v777.sign_update_id {
+                return translate_sign_update_777(v777.sign_update_old_id, &frame[pos..]);
+            }
             if id == v777.accept_teleportation_id {
                 return translate_accept_teleportation_777(v777, &frame[pos..]);
             }
@@ -1377,6 +1382,11 @@ impl Translation {
             {
                 return frames;
             }
+        }
+        if let (Some(spectator_action), Some(old)) = (ids.spectate_entity_id, old)
+            && id == spectator_action
+        {
+            return translate_spectator_action_775(old, &frame[pos..]);
         }
         if let Some(v774) = &ids.v774 {
             // Entity clicks go by `entity_click_frames`.
@@ -1601,6 +1611,8 @@ const RENAMED: &[(&str, &str)] = &[
     // form maps to push (`translate_resource_pack_764` synthesizes its
     // UUID). The serverbound reply kept the name and matches directly.
     ("resource_pack", "resource_pack_push"),
+    // `translate_outbound_game_frame` takes the option off the entity.
+    ("spectate_entity", "spectator_action"),
 ];
 
 impl GameIds {
@@ -1627,7 +1639,7 @@ impl GameIds {
     /// native. `None` when translation-by-id is a no-op: every inbound id
     /// maps to itself and every outbound id maps to itself or to nothing
     /// (26.1's only divergence is 26.2's `spectate_entity` ->
-    /// `spectator_action` rename, which pomme never sends).
+    /// `spectator_action` rename).
     fn build(protocol: i32, table: &PacketTable, native: &PacketTable) -> Option<GameIds> {
         use Direction::{Clientbound, Serverbound};
         let inbound = id_map(table, native, Phase::Game, Clientbound);
@@ -1654,6 +1666,7 @@ impl GameIds {
                 p => panic!("no serializer map for protocol {p}"),
             },
             set_entity_data_id: id(Clientbound, "set_entity_data"),
+            spectate_entity_id: (protocol == 775).then(|| id(Serverbound, "spectator_action")),
             commands_id: id(Clientbound, "commands"),
             wire_registries: RegistryTable::for_protocol(protocol).expect("wire registries"),
             v774: (protocol <= 774).then(|| Ids774 {
@@ -1691,6 +1704,8 @@ impl GameIds {
                 punch_old_id: required_id(table, Phase::Game, Serverbound, "punch"),
                 player_action_id: id(Serverbound, "player_action"),
                 player_action_old_id: required_id(table, Phase::Game, Serverbound, "player_action"),
+                sign_update_id: id(Serverbound, "sign_update"),
+                sign_update_old_id: required_id(table, Phase::Game, Serverbound, "sign_update"),
                 accept_teleportation_id: id(Serverbound, "accept_teleportation"),
                 accept_teleportation_old_id: required_id(
                     table,
@@ -5529,8 +5544,27 @@ fn translate_player_action_777(old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
     };
     let mut out = Vec::with_capacity(payload.len() + 1);
     wire::write_varint(&mut out, old_id);
-    wire::write_varint(&mut out, action + u32::from(action >= 1));
+    let action = match action {
+        wire::CHANGE_DESTROY_DIRECTION => 1,
+        0 => 0,
+        later => later + 1,
+    };
+    wire::write_varint(&mut out, action);
     out.extend_from_slice(&payload[p..]);
+    vec![out]
+}
+
+/// Rewrites `sign_update` (position, whether the front, four lines) for 26.3,
+/// which ends it with the side as an id: back 0, front 1.
+fn translate_sign_update_777(old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+    let Some((pos, [front, lines @ ..])) = payload.split_at_checked(8) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    wire::write_varint(&mut out, old_id);
+    out.extend_from_slice(pos);
+    out.extend_from_slice(lines);
+    wire::write_varint(&mut out, u32::from(*front != 0));
     vec![out]
 }
 
@@ -5907,6 +5941,19 @@ fn read_i32(cur: &mut Cursor<&[u8]>) -> Option<i32> {
 /// [`pomme_protocol::codec::Reader::skip_nbt_payload`].
 fn skip_nbt_payload(cur: &mut Cursor<&[u8]>, tag: u8, depth: u32) -> Option<()> {
     pomme_protocol::codec::Reader::on_cursor(cur, |r| r.skip_nbt_payload(tag, depth)).ok()
+}
+
+/// 26.1's `spectate_entity`: the entity's id outright, and nothing at all
+/// for a click on none.
+fn translate_spectator_action_775(old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut pos = 0;
+    let Some(entity) = wire::read_varint(payload, &mut pos).and_then(|id| id.checked_sub(1)) else {
+        return Vec::new();
+    };
+    let mut frame = Vec::new();
+    wire::write_varint(&mut frame, old_id);
+    wire::write_varint(&mut frame, entity);
+    vec![frame]
 }
 
 #[cfg(test)]

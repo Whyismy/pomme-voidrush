@@ -98,12 +98,9 @@ pub fn after_tick(connection: &ConnectionHandle, game: &GameState) {
     });
 }
 
-/// How long a held tick waits for all the server answers to it.
-const HOLD: std::time::Duration = std::time::Duration::from_millis(130);
-
-/// In step with the server (`POMME_PARITY_LEAD=step`), a frame runs one tick
-/// so that what the server said can come between any two; `left` keeps the
-/// others for the next frames.
+/// Catching up with the server (`POMME_PARITY_LEAD=step`), a frame runs one
+/// tick so that what the server said can come between any two; `left` keeps
+/// the others for the next frames.
 pub fn ticks_in_frame(due: u32, left: &mut f32, tick_len: f32) -> u32 {
     CURRENT.with_borrow(|current| {
         if due > 1 && current.as_ref().is_some_and(|trace| trace.step) {
@@ -124,6 +121,19 @@ enum Line {
     End(u32),
 }
 
+/// How long a held command waits for all the server answers to it.
+const HOLD: std::time::Duration = std::time::Duration::from_millis(130);
+
+/// The time the last tick stood still for a held command, which no ticks
+/// make up for.
+pub fn take_stall() -> f32 {
+    CURRENT.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .map_or(0.0, |trace| std::mem::take(&mut trace.stall))
+    })
+}
+
 pub struct Trace {
     lines: std::collections::VecDeque<Line>,
     out: PathBuf,
@@ -134,9 +144,13 @@ pub struct Trace {
     /// which of them.
     ticks: u64,
     held: std::collections::VecDeque<(u64, crate::net::NetworkEvent)>,
-    /// Whether every command and key stops the client until the server has
-    /// answered it: as good as running in step with it, as vanilla's
-    /// recorder does. The client's ticks catch up afterwards.
+    /// Whether a command stops the client until the server has answered it,
+    /// as good as running in step with it, and for how long one just did.
+    hold: bool,
+    stall: f32,
+    /// Whether every key does too, and the client then catches up with the
+    /// server a tick a frame, for scenarios where the server's own clock
+    /// matters (a horse that rears, a camel that sits down).
     step: bool,
     /// The tick about to run is one the server is to answer.
     asks: bool,
@@ -177,6 +191,27 @@ impl Trace {
                 }
             });
         }
+        // Vanilla's recorder runs a command on the server's own thread, in
+        // step with the client; one sent from here takes a tick or so to
+        // get there, which this makes up for.
+        let lead = std::env::var("POMME_PARITY_LEAD").unwrap_or_default();
+        let hold = lead == "hold";
+        if let Ok(lead) = lead.parse::<u32>() {
+            for line in &mut lines {
+                if let Line::Act(Some(at), words) = line
+                    && words[0] == "cmd"
+                {
+                    *at = at.saturating_sub(lead);
+                }
+            }
+            let begin = lines.iter().position(|line| matches!(line, Line::Begin));
+            lines.make_contiguous()[begin.map_or(0, |at| at + 1)..].sort_by_key(
+                |line| match line {
+                    Line::Act(Some(at), _) | Line::End(at) => *at,
+                    _ => 0,
+                },
+            );
+        }
         Ok(Self {
             lines,
             out,
@@ -185,7 +220,9 @@ impl Trace {
             states: Vec::new(),
             ticks: 0,
             held: Default::default(),
-            step: std::env::var("POMME_PARITY_LEAD").is_ok_and(|lead| lead == "step"),
+            hold,
+            stall: 0.0,
+            step: lead == "step",
             asks: false,
             stopped: None,
             result: None,
@@ -193,9 +230,12 @@ impl Trace {
     }
 
     /// Waits for what the server has to say to what it was just sent.
-    fn hold(&mut self, connection: &ConnectionHandle) {
-        if self.step {
+    fn hear_answers(&mut self, connection: &ConnectionHandle) {
+        if self.hold || self.step {
             std::thread::sleep(HOLD);
+            if self.hold {
+                self.stall += HOLD.as_secs_f32();
+            }
             while let Ok(event) = connection.event_rx.try_recv() {
                 self.held.push_back((self.ticks, event));
             }
@@ -231,8 +271,8 @@ impl Trace {
             match self.lines.pop_front().expect("checked above") {
                 Line::Command(command) => {
                     connection.packet_tx.send_chat(format!("/{command}"));
-                    if !matches!(self.lines.front(), Some(Line::Command(_))) {
-                        self.hold(connection);
+                    if self.step && !matches!(self.lines.front(), Some(Line::Command(_))) {
+                        self.hear_answers(connection);
                     }
                 }
                 Line::Wait(ticks) => {
@@ -244,10 +284,16 @@ impl Trace {
                     self.tick = Some(0);
                 }
                 Line::Act(_, words) if words[0] == "cmd" => {
-                    connection
-                        .packet_tx
-                        .send_chat(format!("/{}", words[1..].join(" ")));
-                    self.hold(connection);
+                    let command = words[1..].join(" ");
+                    // From where the server's own commands run, as vanilla's
+                    // recorder has it.
+                    let from = if command.contains('~') {
+                        "execute positioned 0.0 -60 0.0 rotated 0 0 run "
+                    } else {
+                        ""
+                    };
+                    connection.packet_tx.send_chat(format!("/{from}{command}"));
+                    self.hear_answers(connection);
                 }
                 Line::Act(_, words) => {
                     act(core, gfx, game, &words)?;
@@ -267,8 +313,8 @@ impl Trace {
     /// Runs after each client tick has marked its end.
     fn after_tick(&mut self, connection: &ConnectionHandle, game: &GameState) {
         self.ticks += 1;
-        if std::mem::take(&mut self.asks) {
-            self.hold(connection);
+        if std::mem::take(&mut self.asks) && self.step {
+            self.hear_answers(connection);
         }
         if let Some(tick) = &mut self.tick
             && self.stopped.is_none()
@@ -343,6 +389,7 @@ fn release_all(core: &mut AppCore) {
     for button in [
         winit::event::MouseButton::Left,
         winit::event::MouseButton::Right,
+        winit::event::MouseButton::Middle,
     ] {
         core.input
             .on_mouse_button(button, winit::event::ElementState::Released);
@@ -364,6 +411,7 @@ fn act(
                     game.close_inventory();
                 } else {
                     game.open_inventory();
+                    game.key_opened_screen = true;
                 }
             }
             Ok(())
@@ -371,10 +419,10 @@ fn act(
         ["key", name, state] => key(core, name, state == "down"),
         ["mouse", button, state] => {
             core.input.on_mouse_button(
-                if button == "left" {
-                    MouseButton::Left
-                } else {
-                    MouseButton::Right
+                match button {
+                    "left" => MouseButton::Left,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Right,
                 },
                 if state == "down" {
                     ElementState::Pressed
@@ -387,6 +435,8 @@ fn act(
         ["look", y, x] => {
             let parse = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
             let look = LookDirection::new(parse(y)?, parse(x)?);
+            // It says where to look outright, a boat's turn included.
+            game.rider_turn = None;
             game.player.look_dir = look;
             gfx.renderer.reset_camera(game.player.eye_pos(), look);
             Ok(())

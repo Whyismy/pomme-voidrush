@@ -1,20 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use azalea_block::BlockState;
-use azalea_inventory::ItemStackData;
+use azalea_core::registry_holder::RegistryHolder;
+use azalea_core::registry_holder::components::PreventArmorChange;
 use azalea_inventory::components::{
-    AttackRange, BlocksAttacks, ChargedProjectiles, Consumable, Equippable, Food, ItemUseAnimation,
+    self, AttackRange, BlocksAttacks, ChargedProjectiles, Consumable, Equippable, ItemUseAnimation,
     KineticWeapon, MinimumAttackCharge, PiercingWeapon, UseEffects,
 };
 use azalea_inventory::default_components::{DefaultableComponent, get_default_component};
+use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_protocol::packets::game::ServerboundGamePacket;
 pub use azalea_protocol::packets::game::s_interact::InteractionHand;
 use azalea_protocol::packets::game::s_player_action::{Action, ServerboundPlayerAction};
 use azalea_protocol::packets::game::s_set_carried_item::ServerboundSetCarriedItem;
 use azalea_protocol::packets::game::s_use_item::ServerboundUseItem;
 use azalea_protocol::packets::game::s_use_item_on::{BlockHit, ServerboundUseItemOn};
-use azalea_registry::HolderSet;
 use azalea_registry::builtin::{EntityKind, ItemKind};
+use azalea_registry::{DataRegistry, HolderSet, Registry};
 use glam::DVec3;
 use pomme_protocol::wire;
 
@@ -28,17 +30,21 @@ use crate::net::sender::{EntityClick, PacketSender};
 use crate::particle::ParticleStore;
 use crate::physics::aabb::{self, Aabb, Axis, Face};
 use crate::physics::block_shape::{self, LocalBox};
+use crate::player::block_use::{BlockClick, Clicker, NearEntity, use_block};
+use crate::player::cooldowns::{ItemCooldowns, cooldown_group};
 use crate::player::entity_use::{EntityUse, Thing, UseResult};
-use crate::player::inventory::item_resource_name;
+use crate::player::inventory::{Inventory, item_resource_name};
+use crate::player::item_use::{ItemClick, instrument_ticks, use_item};
 use crate::position::BlockPos;
+use crate::recipe::ItemTags;
 use crate::renderer::entity_model::spear::KineticTimings;
 use crate::renderer::pipelines::held_item::{HandRenderSelection, UseAnim};
 use crate::tool::{LegacyMiningEnchantments, stack_tool, sword_instantly_mines_legacy};
-use crate::world::block::BlockStateTable;
 use crate::world::block::block_registry::BlockRegistry;
 use crate::world::block::model::Direction;
 use crate::world::block::render_assets::BlockRenderView;
 use crate::world::block::sound::block_sounds_for_id;
+use crate::world::block::{BlockStateTable, FluidKind};
 use crate::world::chunk::ChunkStore;
 
 const DESTROY_COOLDOWN: u32 = 5;
@@ -51,7 +57,6 @@ const SWING_DURATION: i32 = 6;
 /// then a burst every 4 ticks.
 const CONSUME_EFFECTS_START_FRACTION: f32 = 0.21875;
 const CONSUME_EFFECTS_INTERVAL: i32 = 4;
-const MAX_FOOD_LEVEL: u32 = 20;
 
 /// Handles the predicted-break effects need (vanilla level event 2001 spawns
 /// break particles alongside the sound).
@@ -80,6 +85,8 @@ pub struct EntityHitResult {
     /// `Entity.hurtClient`: the client itself takes a hit on it as landed,
     /// as only another player and what has no health do.
     pub lands: bool,
+    /// How far its box is from the eye.
+    pub distance: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,12 +98,25 @@ pub enum HitResult {
 /// Vanilla `InteractionHand.values()`, the order `startUseItem` tries them.
 pub const HANDS: [InteractionHand; 2] = [InteractionHand::MainHand, InteractionHand::OffHand];
 
-/// What one hand holds for a right click: its stack and the block it places.
-#[derive(Debug, Clone, Copy)]
-pub struct HandItem<'a> {
-    pub stack: Option<&'a ItemStackData>,
-    pub place_block: Option<BlockState>,
-    pub worn: Worn<'a>,
+/// What a right click changes at once, and what of the world and the player
+/// its outcome depends on.
+pub struct UseWorld<'a> {
+    pub inventory: &'a mut Inventory,
+    pub cooldowns: &'a mut ItemCooldowns,
+    pub registries: &'a RegistryHolder,
+    pub item_tags: &'a ItemTags,
+    /// `RecipePropertySet.CAMPFIRE_INPUT`.
+    pub campfire_inputs: HashSet<u32>,
+    pub entities: Vec<NearEntity>,
+    pub dimension: &'a str,
+    pub creaking_active: bool,
+    pub water_evaporates: bool,
+    pub adventure: bool,
+    pub gliding: bool,
+    pub climbing: bool,
+    /// `isInWaterOrRain`.
+    pub wet: bool,
+    pub food: u32,
 }
 
 /// The clicks a tick has to answer, and the player's state as of the last
@@ -107,6 +127,71 @@ pub struct ClickKeys {
     pub uses: u32,
     pub sneaking: bool,
     pub sprinting: bool,
+    pub spectator: bool,
+    /// Whether what the player aims at is inside the world border.
+    pub in_border: bool,
+    /// Whether the game mode lets the player dig what they aim at
+    /// ([`block_action_restricted`]).
+    pub may_dig: bool,
+    /// Whether a key has just opened a screen, which lets go of the mouse in
+    /// the middle of `Minecraft.handleKeybinds`.
+    pub opened_screen: bool,
+}
+
+/// Vanilla `Player.blockActionRestricted`: a spectator digs nothing, and in
+/// adventure mode only what the held item's `can_break` names.
+pub fn block_action_restricted(
+    game_mode: u8,
+    held: Option<&ItemStackData>,
+    state: BlockState,
+    registry: &BlockRegistry,
+) -> bool {
+    match game_mode {
+        3 => true,
+        2 => !held
+            .and_then(stack_component::<components::CanBreak>)
+            .is_some_and(|can_break| {
+                let predicates = &can_break.predicate.predicates;
+                predicates.iter().any(|p| block_matches(p, state, registry))
+            }),
+        _ => false,
+    }
+}
+
+/// Vanilla `BlockPredicate.matches` of a block in the world.
+// TODO: a predicate over a block entity's data never matches.
+fn block_matches(
+    predicate: &components::BlockPredicate,
+    state: BlockState,
+    registry: &BlockRegistry,
+) -> bool {
+    let data = registry.block_state_data(state);
+    let is_one = match &predicate.blocks {
+        None => true,
+        Some(HolderSet::Named { key, .. }) => registry.tags().contains(&key.to_string(), data.id()),
+        // The ids are the server's own.
+        Some(HolderSet::Direct { contents }) => contents.iter().any(|kind| {
+            registry.block_state_table().registry_name(kind.to_u32()) == Some(data.id())
+        }),
+    };
+    let has_properties = predicate.properties.iter().flatten().all(|matcher| {
+        let Some(value) = data.properties().get(&matcher.name) else {
+            return false;
+        };
+        match &matcher.value_matcher {
+            components::BlockStateValueMatcher::Exact { value: wanted } => value == wanted,
+            components::BlockStateValueMatcher::Range { min, max } => {
+                let number = |s: &str| s.parse::<i32>().ok();
+                let bound = |bound: &Option<String>, fits: fn(i32, i32) -> bool| {
+                    bound.as_deref().is_none_or(|bound| {
+                        matches!((number(value), number(bound)), (Some(v), Some(b)) if fits(v, b))
+                    })
+                };
+                bound(min, |v, b| v >= b) && bound(max, |v, b| v <= b)
+            }
+        }
+    });
+    is_one && has_properties && predicate.nbt.is_none()
 }
 
 /// What a hand's swappable equippable would swap with, vanilla
@@ -153,6 +238,41 @@ struct ActiveUse {
     kinetic: Option<KineticTimings>,
 }
 
+impl ActiveUse {
+    /// `stack` in use for `duration` ticks.
+    fn new(hand: InteractionHand, stack: &ItemStackData, duration: i32) -> Self {
+        let bundle = crate::ui::bundle::is_bundle(stack)
+            .then(|| crate::ui::bundle::contents(stack).map_or(0, |c| c.items.len()));
+        let held = held_animation(stack);
+        let consumable =
+            stack_component::<Consumable>(stack).filter(|_| held.is_none() && bundle.is_none());
+        let consumed = consumable.is_some() || bundle.is_some();
+        Self {
+            hand,
+            kind: stack.kind,
+            // A bundle's BUNDLE animation is the plain swing pose, which
+            // `None` already draws.
+            anim: match &consumable {
+                Some(consumable) => consumable.animation,
+                None => held.unwrap_or(ItemUseAnimation::None),
+            },
+            sound: match &consumable {
+                Some(consumable) => SoundRef::resolve(&consumable.sound),
+                None if bundle.is_some() => SoundRef::event("item.bundle.drop_contents"),
+                None => SoundRef::event("intentionally_empty"),
+            },
+            has_particles: consumable.is_some_and(|c| c.has_consume_particles),
+            bundle,
+            texture: format!("item/{}", item_resource_name(stack.kind)),
+            use_effects: stack_component::<UseEffects>(stack).unwrap_or_default(),
+            duration,
+            remaining: duration,
+            held: !consumed,
+            kinetic: kinetic_weapon(stack).as_ref().map(KineticTimings::from),
+        }
+    }
+}
+
 pub struct InteractionState {
     pub target: Option<HitResult>,
     /// Whether the target is within the active item's `attack_range`
@@ -177,6 +297,8 @@ pub struct InteractionState {
     last_teleport_seq: u32,
     pending_predictions: HashMap<BlockPos, ServerVerifiedState>,
     is_destroying: bool,
+    /// The face the server knows the dug block is dug from.
+    destroy_direction: Option<Direction>,
     destroy_pos: BlockPos,
     /// Held stack captured when the break started, vanilla `destroyingItem`;
     /// a mid-mine change of item or components restarts the break.
@@ -235,6 +357,7 @@ impl InteractionState {
             last_teleport_seq: 0,
             pending_predictions: HashMap::new(),
             is_destroying: false,
+            destroy_direction: None,
             destroy_pos: BlockPos {
                 x: -1,
                 y: -1,
@@ -288,8 +411,23 @@ impl InteractionState {
         }
     }
 
-    pub fn on_teleport(&mut self) {
-        self.last_teleport_seq = self.seq;
+    /// A new `ClientLevel` predicts afresh: its sequence starts over.
+    pub fn enter_level(&mut self) {
+        self.seq = 0;
+        self.last_teleport_seq = 0;
+        self.pending_predictions.clear();
+    }
+
+    pub fn on_teleport(&mut self, sender: &PacketSender) {
+        let protocol = crate::version::session_protocol();
+        // `BlockStatePredictionHandler.onTeleport` came with 26.1.
+        if protocol >= 775 {
+            self.last_teleport_seq = self.seq;
+        }
+        // 26.3's `handleMovePlayer` also gives up the block being dug.
+        if protocol >= 777 {
+            self.stop_destroying(sender);
+        }
     }
 
     /// Applies a predicted break locally: remembers the server state for
@@ -306,16 +444,22 @@ impl InteractionState {
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
     ) {
+        let data = block_registry.block_state_data(state);
+        if !self.game_master && crate::ui::game_master::is_game_master_block(data.id()) {
+            return;
+        }
         self.retain_known_server_state(pos, state, player_pos);
-        chunks.set_block_state(
-            pos.x,
-            pos.y,
-            pos.z,
-            BlockState::AIR,
-            block_registry.block_state_table(),
-        );
+        // `FluidState.createLegacyBlock`: the water a block stood in stays.
+        let fluid = data.fluid();
+        let table = block_registry.block_state_table();
+        let left = if fluid.kind == FluidKind::Water && fluid.amount == 8 {
+            table.first_state_of("water").unwrap_or(BlockState::AIR)
+        } else {
+            BlockState::AIR
+        };
+        chunks.set_block_state(pos.x, pos.y, pos.z, left, table);
         mark_dirty(&pos, dirty_chunks);
-        play_break_sound_for_id(audio, block_registry.block_state_data(state).id(), pos);
+        play_break_sound_for_id(audio, data.id(), pos);
         effects.particles.add_destroy_block_effect(
             pos,
             state,
@@ -323,7 +467,6 @@ impl InteractionState {
             chunks,
             effects.biome_climate,
         );
-        self.destroy_delay = DESTROY_COOLDOWN;
     }
 
     /// Vanilla `endPredictionsUpTo` + `ClientLevel.syncBlockState`: resolves
@@ -444,8 +587,9 @@ impl InteractionState {
         send_swing(sender, InteractionHand::MainHand);
     }
 
-    /// A swing from using an item or entity; see [`send_use_swing`].
-    fn swing_use(&mut self, sender: &PacketSender, hand: InteractionHand) {
+    /// A swing from using an item or entity, or one the server started; see
+    /// [`send_use_swing`].
+    pub(crate) fn swing_use(&mut self, sender: &PacketSender, hand: InteractionHand) {
         self.start_swing(hand);
         send_use_swing(sender, hand);
     }
@@ -478,7 +622,7 @@ impl InteractionState {
         look_dir: LookDirection,
         chunks: &ChunkStore,
         entities: &EntityStore,
-        pickables: &[Pickable],
+        pickables: &Pickables,
         attributes: &AttributeMap,
         creative: bool,
         held_item: Option<&str>,
@@ -540,10 +684,10 @@ impl InteractionState {
         look: LookDirection,
         on_ground: bool,
         creative: bool,
-        food: u32,
         selected_slot: u8,
-        hands: [HandItem; 2],
+        held_stack: Option<&ItemStackData>,
         keys: ClickKeys,
+        world: &mut UseWorld,
         use_entity: &dyn Fn(&EntityHitResult, InteractionHand) -> EntityUse,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
@@ -552,7 +696,6 @@ impl InteractionState {
         effects: &mut BreakEffects,
     ) -> Vec<BlockPos> {
         let mut dirty_chunks = Vec::new();
-        let held_stack = hands[0].stack;
 
         self.selected_slot = selected_slot;
         if self.use_delay > 0 {
@@ -560,8 +703,15 @@ impl InteractionState {
         }
 
         // With a screen up no key is read, and mining goes on as far as the
-        // server knows; the first tick after it lets go of both.
+        // server knows; the first tick after it lets go of both. A screen a
+        // key opened came up while the keys were read, and does so at once.
         if !input.is_cursor_captured() {
+            if keys.opened_screen {
+                if self.using_item.is_some() {
+                    self.release_using_item(sender);
+                }
+                self.stop_destroying(sender);
+            }
             self.miss_time = SCREEN_MISS_TIME;
             return dirty_chunks;
         }
@@ -599,10 +749,8 @@ impl InteractionState {
         // key continues it and releasing sends RELEASE_USE_ITEM (an early
         // cancel; consumables finish on the server's own timer, never on
         // release).
-        if using {
-            if !input.performing_action(input::Action::Use) {
-                self.release_using_item(sender);
-            }
+        if using && !input.performing_action(input::Action::Use) {
+            self.release_using_item(sender);
         }
         // Each click in turn, then the key held down, unless a click has
         // just begun to use the item.
@@ -634,10 +782,10 @@ impl InteractionState {
                 player_aabb,
                 eye_pos,
                 look,
-                hands,
-                food,
+                world,
                 creative,
-                keys.sneaking,
+                interaction_ranges(attributes, creative, block_registry.protocol()),
+                keys,
                 use_entity,
                 effects,
                 &mut dirty_chunks,
@@ -661,6 +809,7 @@ impl InteractionState {
             if attack_down {
                 self.continue_attack(
                     block_registry,
+                    keys,
                     chunks,
                     sender,
                     audio,
@@ -784,6 +933,13 @@ impl InteractionState {
         std::mem::take(&mut self.attack_slows)
     }
 
+    /// The swing `Minecraft.startAttack` ends in, which a spectator has not.
+    fn swing_attack(&mut self, sender: &PacketSender, keys: ClickKeys) {
+        if !keys.spectator {
+            self.swing(sender);
+        }
+    }
+
     /// Vanilla `Player.cannotAttackWithItem(stack, 0)` (the one call site
     /// passes no tolerance); the ratio is unclamped, unlike the scale.
     fn cannot_attack_with_item(
@@ -822,6 +978,17 @@ impl InteractionState {
             return;
         }
 
+        // From 26.1 a spectator's click has a packet of its own, and 26.2's
+        // also tells of clicking nothing.
+        if keys.spectator && block_registry.protocol() >= 775 {
+            let entity = match self.target {
+                Some(HitResult::Entity(hit)) => Some(hit.entity_id),
+                _ => None,
+            };
+            sender.send_raw(wire::encode_spectator_action(entity));
+            return;
+        }
+
         if self.cannot_attack_with_item(held_stack, attributes) {
             return;
         }
@@ -829,7 +996,9 @@ impl InteractionState {
         // Vanilla `Minecraft.startAttack`'s PIERCING_WEAPON branch: a spear
         // jabs along its own reach whatever the crosshair is on, and the
         // server finds what it pierces (and gives Lunge's push).
-        if let Some(weapon) = held_stack.and_then(stack_component::<PiercingWeapon>) {
+        if !keys.spectator
+            && let Some(weapon) = held_stack.and_then(stack_component::<PiercingWeapon>)
+        {
             self.sync_carried_slot(sender);
             sender.send_raw(wire::encode_stab());
             // `Player.stabAttack` resets only the attack strength: the
@@ -845,7 +1014,8 @@ impl InteractionState {
                     fastrand::u64(..),
                 );
             }
-            self.swing(sender);
+            // From 26.3 the jab itself says the arm swings.
+            self.swing_use(sender, InteractionHand::MainHand);
             return;
         }
 
@@ -854,12 +1024,12 @@ impl InteractionState {
                 // Vanilla `Minecraft.startAttack` MISS branch.
                 self.miss(creative);
                 self.reset_attack_strength();
-                self.swing(sender);
+                self.swing_attack(sender, keys);
                 return;
             }
             // Out of the item's `attack_range`: the arm swings at nothing.
             Some(HitResult::Entity(_)) if !self.target_in_attack_range => {
-                self.swing(sender);
+                self.swing_attack(sender, keys);
                 return;
             }
             Some(HitResult::Entity(hit)) => {
@@ -868,8 +1038,16 @@ impl InteractionState {
                     entity_id: hit.entity_id,
                     sneaking: keys.sneaking,
                 });
+                // The click makes the server show the world through it.
+                if keys.spectator {
+                    return;
+                }
                 self.attack_slows |= hit.lands && self.knocks_back(attributes, keys.sprinting);
                 self.reset_attack_strength();
+                // 26.3: a creative hit holds off the digging behind it.
+                if creative && block_registry.protocol() >= 777 {
+                    self.destroy_delay = DESTROY_COOLDOWN;
+                }
                 self.swing(sender);
                 let _ = input.weak_rumble_for_instant();
                 return;
@@ -881,12 +1059,13 @@ impl InteractionState {
         if block_registry.block_state_data(state).is_air() {
             self.miss(creative);
             self.reset_attack_strength();
-            self.swing(sender);
+            self.swing_attack(sender, keys);
             return;
         }
 
         self.start_destroy_block(
             block_registry,
+            keys,
             hit,
             chunks,
             sender,
@@ -902,13 +1081,14 @@ impl InteractionState {
             effects,
             dirty_chunks,
         );
-        self.swing(sender);
+        self.swing_attack(sender, keys);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn continue_attack(
         &mut self,
         block_registry: &BlockRegistry,
+        keys: ClickKeys,
         chunks: &ChunkStore,
         sender: &PacketSender,
         audio: &AudioEngine,
@@ -949,8 +1129,9 @@ impl InteractionState {
         }
 
         self.sync_carried_slot(sender);
-        self.continue_destroy_block(
+        let digging = self.continue_destroy_block(
             block_registry,
+            keys,
             hit,
             chunks,
             sender,
@@ -966,7 +1147,9 @@ impl InteractionState {
             effects,
             dirty_chunks,
         );
-        self.swing(sender);
+        if digging {
+            self.swing(sender);
+        }
     }
 
     /// Vanilla `Minecraft.startUseItem`: each hand in turn tries the target
@@ -983,10 +1166,10 @@ impl InteractionState {
         player_aabb: Aabb,
         eye_pos: DVec3,
         look: LookDirection,
-        hands: [HandItem; 2],
-        food: u32,
+        world: &mut UseWorld,
         creative: bool,
-        sneaking: bool,
+        (block_reach, entity_reach): (f64, f64),
+        keys: ClickKeys,
         use_entity: &dyn Fn(&EntityHitResult, InteractionHand) -> EntityUse,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
@@ -997,21 +1180,64 @@ impl InteractionState {
 
         self.use_delay = USE_DELAY;
 
-        // Vanilla `performUseItemOn`: sneaking with anything in either hand
-        // skips the block's own use.
-        let suppress_block_use = sneaking && hands.iter().any(|h| h.stack.is_some());
-        for (hand, held) in HANDS.into_iter().zip(hands) {
+        if self.target.is_some() && !keys.in_border {
+            if let Some(HitResult::Block(_)) = self.target {
+                self.sync_carried_slot(sender);
+            }
+            return false;
+        }
+        let table = block_registry.block_state_table();
+        let selected = self.selected_slot;
+        // A click before this one in the same tick may have changed them.
+        let stacks = world
+            .inventory
+            .hand_stacks(selected)
+            .map(Option::<&_>::cloned);
+        let hands = stacks.each_ref().map(Option::as_ref);
+        let by = Clicker {
+            protocol: block_registry.protocol(),
+            table,
+            chunks,
+            block_tags: block_registry.tags(),
+            item_tags: world.item_tags,
+            campfire_inputs: &world.campfire_inputs,
+            look,
+            eye: eye_pos,
+            aabb: player_aabb,
+            sneaking: keys.sneaking,
+            creative,
+            adventure: world.adventure,
+            spectator: keys.spectator,
+            game_master: self.game_master,
+            food: world.food,
+            gliding: world.gliding,
+            hands,
+            reach: block_reach,
+            entities: &world.entities,
+            dimension: world.dimension,
+            creaking_active: world.creaking_active,
+        };
+        for (hand, stack) in HANDS.into_iter().zip(hands) {
+            let main_hand = hand == InteractionHand::MainHand;
+            let cooldown = stack.is_some_and(|stack| world.cooldowns.is_on_cooldown(stack));
             let result = match self.target {
                 // The server does what comes of it (trading, feeding, leads);
                 // the client works out only whether the click was spent.
-                Some(HitResult::Entity(hit)) => {
-                    let used = use_entity(&hit, hand);
+                Some(HitResult::Entity(hit)) if hit.distance < entity_reach => {
+                    let used = if keys.spectator {
+                        EntityUse {
+                            result: UseResult::Pass,
+                            at: false,
+                        }
+                    } else {
+                        use_entity(&hit, hand)
+                    };
                     self.sync_carried_slot(sender);
                     sender.click_entity(EntityClick::Interact {
                         entity_id: hit.entity_id,
                         hand: hand as u32,
                         location: hit.location - hit.entity_pos,
-                        sneaking,
+                        sneaking: keys.sneaking,
                         at: used.at,
                     });
                     match used.result {
@@ -1019,28 +1245,88 @@ impl InteractionState {
                         result => result,
                     }
                 }
-                Some(HitResult::Block(hit)) => self.use_item_on(
-                    block_registry,
-                    sender,
-                    chunks,
-                    hit,
-                    hand,
-                    held.place_block,
-                    suppress_block_use,
-                    player_pos,
-                    player_aabb,
-                    dirty_chunks,
-                ),
-                None => UseResult::Pass,
+                Some(HitResult::Block(hit)) => {
+                    self.send_use_item_on(sender, hit, hand);
+                    let used = use_block(&BlockClick {
+                        by: &by,
+                        hit,
+                        main_hand,
+                        cooldown,
+                    });
+                    self.predict_blocks(&used.changes, table, chunks, player_pos, dirty_chunks);
+                    if used.opens_screen {
+                        self.open_block_screen = Some(hit.block_pos);
+                    }
+                    if let (Some(ticks), Some(stack)) = (used.starts_use, stack) {
+                        self.start_using(audio, player_pos, hand, stack, ticks);
+                    }
+                    used.held
+                        .apply(world.inventory, selected, main_hand, creative);
+                    used.result
+                }
+                _ => UseResult::Pass,
             };
             // A passing block use falls through to `useItem`, which is how
             // eating at the ground works.
-            let result = match (result, held.stack) {
+            let result = match (result, stack) {
                 (UseResult::Fail, _) => return false,
-                (UseResult::Pass, Some(stack)) => self.use_item(
-                    sender, audio, player_pos, eye_pos, look, hand, stack, held.worn, food,
-                    creative, effects,
-                ),
+                (UseResult::Pass, Some(stack)) if !keys.spectator => {
+                    self.send_use_item(sender, look, hand);
+                    if cooldown {
+                        continue;
+                    }
+                    let used = {
+                        let inventory: Vec<&ItemStackData> = world
+                            .inventory
+                            .slots()
+                            .iter()
+                            .filter_map(ItemStack::as_present)
+                            .collect();
+                        use_item(&ItemClick {
+                            by: &by,
+                            stack,
+                            worn: worn_for(
+                                stack,
+                                world.inventory,
+                                selected,
+                                creative,
+                                world.registries,
+                            ),
+                            inventory: &inventory,
+                            riptide: riptide_strength(stack, world.registries).is_some(),
+                            wet: world.wet,
+                            climbing: world.climbing,
+                            water_evaporates: world.water_evaporates,
+                        })
+                    };
+                    let success = matches!(used.result, UseResult::Success { .. });
+                    if success && stack.kind == ItemKind::WritableBook {
+                        self.open_book_edit = Some(hand);
+                    }
+                    self.predict_blocks(&used.changes, table, chunks, player_pos, dirty_chunks);
+                    if let Some(ticks) = used.starts_use {
+                        self.start_using(audio, player_pos, hand, stack, ticks);
+                    } else if success && stack_component::<Consumable>(stack).is_some() {
+                        // Vanilla `Consumable.startConsuming`: a zero-duration
+                        // consumable skips the use timer and is consumed on
+                        // the spot (`onConsume`).
+                        emit_consume_effects(
+                            &ActiveUse::new(hand, stack, 0),
+                            16,
+                            audio,
+                            effects.particles,
+                            player_pos,
+                            eye_pos,
+                            look,
+                        );
+                    }
+                    if let Some(ticks) = used.cooldown {
+                        world.cooldowns.set(cooldown_group(stack), ticks);
+                    }
+                    used.held
+                        .apply(world.inventory, selected, main_hand, creative);
+                    used.result
+                }
                 (result, _) => result,
             };
             if let UseResult::Success { swing } = result {
@@ -1053,22 +1339,13 @@ impl InteractionState {
         false
     }
 
-    /// Vanilla `MultiPlayerGameMode.useItemOn`: the block's own use (main
-    /// hand only, as `useWithoutItem`) and then the item's placement.
-    #[allow(clippy::too_many_arguments)]
-    fn use_item_on(
+    /// The packet of `MultiPlayerGameMode.useItemOn`.
+    fn send_use_item_on(
         &mut self,
-        block_registry: &BlockRegistry,
         sender: &PacketSender,
-        chunks: &ChunkStore,
         hit: BlockHitResult,
         hand: InteractionHand,
-        place_block: Option<BlockState>,
-        suppress_block_use: bool,
-        player_pos: DVec3,
-        player_aabb: Aabb,
-        dirty_chunks: &mut Vec<BlockPos>,
-    ) -> UseResult {
+    ) {
         self.sync_carried_slot(sender);
         self.seq += 1;
         sender.send(ServerboundGamePacket::UseItemOn(ServerboundUseItemOn {
@@ -1086,56 +1363,11 @@ impl InteractionState {
             },
             seq: self.seq,
         }));
-        if hand == InteractionHand::MainHand && !suppress_block_use {
-            let target = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
-            let id = block_registry.block_state_data(target).id();
-            if opens_menu(id) {
-                return UseResult::Success { swing: true };
-            }
-            // `CommandBlock.useWithoutItem` and its like: the block's screen
-            // opens for a game master, and for no one else.
-            if self.game_master && crate::ui::game_master::is_game_master_block(id) {
-                self.open_block_screen = Some(hit.block_pos);
-                return UseResult::Success { swing: true };
-            }
-        }
-        // TODO: other `Item.useOn` successes (hoes, flint and steel, bone
-        // meal, ...) pass here and fall through to `useItem`.
-        if place_block.is_none() {
-            return UseResult::Pass;
-        }
-        self.predict_place(
-            block_registry.block_state_table(),
-            hit,
-            place_block,
-            chunks,
-            player_pos,
-            player_aabb,
-            dirty_chunks,
-        );
-        UseResult::Success { swing: true }
     }
 
-    /// Vanilla `MultiPlayerGameMode.useItem` + `Item.use`: sends
-    /// `ServerboundUseItem` for any held item (the server decides what it
-    /// does) and predicts the result, beginning the local use timer when the
-    /// item is consumable and edible right now. An item on cooldown still
-    /// sends, but nothing is predicted for it.
-    #[allow(clippy::too_many_arguments)]
-    fn use_item(
-        &mut self,
-        sender: &PacketSender,
-        audio: &AudioEngine,
-        player_pos: DVec3,
-        eye_pos: DVec3,
-        look: LookDirection,
-        hand: InteractionHand,
-        stack: &ItemStackData,
-        worn: Worn,
-        food: u32,
-        creative: bool,
-        effects: &mut BreakEffects,
-    ) -> UseResult {
+    /// The packet of `MultiPlayerGameMode.useItem`, which goes out for any
+    /// held item, on cooldown or not.
+    fn send_use_item(&mut self, sender: &PacketSender, look: LookDirection, hand: InteractionHand) {
         self.sync_carried_slot(sender);
         self.seq += 1;
         sender.send(ServerboundGamePacket::UseItem(ServerboundUseItem {
@@ -1144,112 +1376,47 @@ impl InteractionState {
             y_rot: look.y_rot_deg(),
             x_rot: look.x_rot_deg(),
         }));
-        if self.on_cooldown[usize::from(hand == InteractionHand::OffHand)] {
-            return UseResult::Pass;
-        }
-        if stack.kind == ItemKind::WritableBook {
-            self.open_book_edit = Some(hand);
-        }
+    }
 
-        // `BundleItem`: a 200-tick use. Its BUNDLE animation is the plain
-        // swing pose, which `None` already draws.
-        if crate::ui::bundle::is_bundle(stack) {
-            if let Some(contents) = crate::ui::bundle::contents(stack) {
-                self.using_item = Some(ActiveUse {
-                    hand,
-                    kind: stack.kind,
-                    anim: ItemUseAnimation::None,
-                    bundle: Some(contents.items.len()),
-                    sound: SoundRef::event("item.bundle.drop_contents"),
-                    has_particles: false,
-                    texture: format!("item/{}", item_resource_name(stack.kind)),
-                    use_effects: stack_component::<UseEffects>(stack).unwrap_or_default(),
-                    duration: 200,
-                    remaining: 200,
-                    held: false,
-                    kinetic: None,
-                });
-            }
-            return UseResult::Success { swing: true };
+    /// Shows the blocks a click changed before the server has answered it.
+    fn predict_blocks(
+        &mut self,
+        changes: &[(BlockPos, BlockState)],
+        table: BlockStateTable,
+        chunks: &ChunkStore,
+        player_pos: DVec3,
+        dirty_chunks: &mut Vec<BlockPos>,
+    ) {
+        for &(pos, state) in changes {
+            let was = chunks.get_block_state(pos.x, pos.y, pos.z);
+            self.retain_known_server_state(pos, was, player_pos);
+            chunks.set_block_state(pos.x, pos.y, pos.z, state, table);
+            mark_dirty(&pos, dirty_chunks);
         }
+    }
 
-        // Vanilla `startUsingItem` from a bow, crossbow, trident, shield,
-        // spear, spyglass or goat horn: the use is held, and letting go
-        // (RELEASE_USE_ITEM) is what shoots, throws or lowers it.
-        if let Some((anim, duration)) = held_use(stack) {
-            let kinetic = kinetic_weapon(stack);
-            // `KineticWeapon.makeSound`: the server leaves the player's own
-            // to the client.
-            if let Some(sound) = kinetic.as_ref().and_then(|weapon| weapon.sound.as_ref()) {
-                audio.play_world_sound(
-                    &SoundRef::resolve(sound),
-                    CATEGORY_PLAYERS,
-                    Position::new(player_pos.x, player_pos.y, player_pos.z),
-                    1.0,
-                    1.0,
-                    fastrand::u64(..),
-                );
-            }
-            self.using_item = Some(ActiveUse {
-                hand,
-                kind: stack.kind,
-                anim,
-                bundle: None,
-                sound: SoundRef::event("intentionally_empty"),
-                has_particles: false,
-                texture: String::new(),
-                use_effects: stack_component::<UseEffects>(stack).unwrap_or_default(),
-                duration,
-                remaining: duration,
-                held: true,
-                kinetic: kinetic.as_ref().map(KineticTimings::from),
-            });
-            return item_use_result(stack, worn);
-        }
-
-        let Some(consumable) = stack_component::<Consumable>(stack) else {
-            return item_use_result(stack, worn);
-        };
-        // Vanilla `Consumable.canConsume` → `Player.canEat`: food needs
-        // hunger unless it can always be eaten; creative players (vanilla
-        // invulnerable) always can. Non-food consumables have no gate.
-        if let Some(f) = stack_component::<Food>(stack)
-            && !(creative || f.can_always_eat || food < MAX_FOOD_LEVEL)
-        {
-            return UseResult::Fail;
-        }
-
-        let duration = (consumable.consume_seconds * 20.0) as i32;
-        let active = ActiveUse {
-            hand,
-            kind: stack.kind,
-            anim: consumable.animation,
-            bundle: None,
-            sound: SoundRef::resolve(&consumable.sound),
-            has_particles: consumable.has_consume_particles,
-            texture: format!("item/{}", item_resource_name(stack.kind)),
-            use_effects: stack_component::<UseEffects>(stack).unwrap_or_default(),
-            duration,
-            remaining: duration,
-            held: false,
-            kinetic: None,
-        };
-        if duration > 0 {
-            self.using_item = Some(active);
-        } else {
-            // Vanilla `Consumable.startConsuming`: a zero-duration consumable
-            // skips the use timer and consumes on the spot (`onConsume`).
-            emit_consume_effects(
-                &active,
-                16,
-                audio,
-                effects.particles,
-                player_pos,
-                eye_pos,
-                look,
+    /// Vanilla `LivingEntity.startUsingItem`.
+    fn start_using(
+        &mut self,
+        audio: &AudioEngine,
+        player_pos: DVec3,
+        hand: InteractionHand,
+        stack: &ItemStackData,
+        ticks: i32,
+    ) {
+        // `KineticWeapon.makeSound`: the server leaves the player's own to
+        // the client.
+        if let Some(sound) = kinetic_weapon(stack).and_then(|weapon| weapon.sound) {
+            audio.play_world_sound(
+                &SoundRef::resolve(&sound),
+                CATEGORY_PLAYERS,
+                Position::new(player_pos.x, player_pos.y, player_pos.z),
+                1.0,
+                1.0,
+                fastrand::u64(..),
             );
         }
-        UseResult::Success { swing: false }
+        self.using_item = Some(ActiveUse::new(hand, stack, ticks));
     }
 
     /// A respawn constructs a fresh LocalPlayer in vanilla. Reset only the
@@ -1266,15 +1433,22 @@ impl InteractionState {
         self.last_item_in_main_hand = None;
     }
 
-    /// Client `LivingEntity.onSyncedDataUpdated(DATA_LIVING_ENTITY_FLAGS)`:
-    /// when the server clears the using-item bit, discard the local use state
-    /// immediately.
-    pub fn sync_using_item_flag(&mut self, is_using: bool) {
-        // TODO: vanilla also starts a use when the bit turns on with none
-        // active (a server-initiated use); pomme only starts uses from its own
-        // UseItem send.
-        if !is_using {
+    /// Vanilla `LocalPlayer.onSyncedDataUpdated` for the living flags the
+    /// server sent: its word that the player is using an item starts the use
+    /// of what `hand` holds, even one just let go of, and its word that it
+    /// isn't ends it.
+    pub fn sync_using_item_flag(
+        &mut self,
+        using: bool,
+        hand: InteractionHand,
+        stack: Option<&ItemStackData>,
+    ) {
+        if !using {
             self.using_item = None;
+        } else if self.using_item.is_none()
+            && let Some(stack) = stack
+        {
+            self.using_item = Some(ActiveUse::new(hand, stack, use_duration(stack)));
         }
     }
 
@@ -1507,51 +1681,13 @@ impl InteractionState {
         crate::entity::start_kinetic_hit(&mut self.kinetic_hit_ticks)
     }
 
-    /// Predicts placement locally for unambiguous single-state blocks,
-    /// mirroring `predict_destroy`: stores air for rollback, writes the
-    /// block, and marks it for remesh. `acknowledge` reverts it if the
-    /// server doesn't confirm. Skips anything not clearly placeable so the
-    /// worst case is just no prediction.
-    #[allow(clippy::too_many_arguments)]
-    fn predict_place(
-        &mut self,
-        block_state_table: BlockStateTable,
-        hit: BlockHitResult,
-        place_block: Option<BlockState>,
-        chunks: &ChunkStore,
-        player_pos: DVec3,
-        player_aabb: Aabb,
-        dirty_chunks: &mut Vec<BlockPos>,
-    ) {
-        let Some(state) = place_block else {
-            return;
-        };
-        let pos = hit.block_pos.relative(hit.face);
-
-        // Only predict into an empty cell; replacing grass/water isn't handled yet.
-        if !block_state_table
-            .block_state_data(chunks.get_block_state(pos.x, pos.y, pos.z))
-            .is_air()
-        {
-            return;
-        }
-
-        // Don't predict a solid block overlapping the player; the server denies it.
-        if block_state_table.block_state_data(state).has_collision()
-            && Aabb::block(pos.x, pos.y, pos.z).intersects(&player_aabb)
-        {
-            return;
-        }
-
-        self.retain_known_server_state(pos, BlockState::AIR, player_pos);
-        chunks.set_block_state(pos.x, pos.y, pos.z, state, block_state_table);
-        mark_dirty(&pos, dirty_chunks);
-    }
-
+    /// Vanilla `MultiPlayerGameMode.startDestroyBlock`; `false` when the
+    /// player may not dig there, which the server is not told of.
     #[allow(clippy::too_many_arguments)]
     fn start_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        keys: ClickKeys,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -1566,64 +1702,53 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> bool {
+        if !keys.may_dig || !keys.in_border {
+            return false;
+        }
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
-
-        let block_state_data = block_registry.block_state_data(state);
-        if block_state_data.is_air() {
-            return;
-        }
-
-        // Vanilla `Item.canDestroyBlock`.
-        if creative
-            && held_stack
-                .and_then(|stack| stack_tool(stack, block_registry.protocol()))
-                .is_some_and(|tool| !tool.can_destroy_blocks_in_creative)
-        {
-            self.seq += 1;
-            send_action(
-                sender,
-                Action::StartDestroyBlock,
-                hit.block_pos,
-                hit.face,
-                self.seq,
-            );
+        let broken = if creative {
             self.destroy_delay = DESTROY_COOLDOWN;
-            return;
-        }
-
-        let progress = destroy_progress(
-            block_registry,
-            state,
-            on_ground,
-            creative,
-            held_stack,
-            attributes,
-            mob_effects,
-            eyes_in_water,
-            legacy_mining,
-        );
-
-        if progress >= 1.0 {
+            // `Item.canDestroyBlock`: the click is sent all the same.
+            held_stack
+                .and_then(|stack| stack_tool(stack, block_registry.protocol()))
+                .is_none_or(|tool| tool.can_destroy_blocks_in_creative)
+        } else {
             if self.is_destroying {
+                if self.same_destroy_target(hit.block_pos, held_stack) {
+                    return true;
+                }
                 send_action(
                     sender,
                     Action::AbortDestroyBlock,
                     self.destroy_pos,
-                    Direction::Down,
+                    hit.face,
                     0,
                 );
-                self.is_destroying = false;
             }
-            self.seq += 1;
-            let seq = self.seq;
-            send_action(
-                sender,
-                Action::StartDestroyBlock,
-                hit.block_pos,
-                hit.face,
-                seq,
+            let progress = destroy_progress(
+                block_registry,
+                state,
+                on_ground,
+                creative,
+                held_stack,
+                attributes,
+                mob_effects,
+                eyes_in_water,
+                legacy_mining,
             );
+            if progress < 1.0 {
+                self.is_destroying = true;
+                self.destroy_pos = hit.block_pos;
+                self.destroy_direction = Some(hit.face);
+                self.destroying_item = held_stack.cloned();
+                self.destroy_progress = 0.0;
+                self.destroy_ticks = 0.0;
+            }
+            progress >= 1.0
+        };
+        self.seq += 1;
+        if broken && !block_registry.block_state_data(state).is_air() {
             self.predict_destroy(
                 block_registry,
                 hit.block_pos,
@@ -1634,44 +1759,22 @@ impl InteractionState {
                 effects,
                 dirty_chunks,
             );
-            return;
         }
-
-        if self.is_destroying && self.same_destroy_target(hit.block_pos, held_stack) {
-            return;
-        }
-
-        if self.is_destroying {
-            send_action(
-                sender,
-                Action::AbortDestroyBlock,
-                self.destroy_pos,
-                hit.face,
-                0,
-            );
-        }
-
-        self.seq += 1;
-        let seq = self.seq;
         send_action(
             sender,
             Action::StartDestroyBlock,
             hit.block_pos,
             hit.face,
-            seq,
+            self.seq,
         );
-
-        self.is_destroying = true;
-        self.destroy_pos = hit.block_pos;
-        self.destroying_item = held_stack.cloned();
-        self.destroy_progress = 0.0;
-        self.destroy_ticks = 0.0;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
     fn continue_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        keys: ClickKeys,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -1686,15 +1789,16 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> bool {
         if self.destroy_delay > 0 {
             self.destroy_delay -= 1;
-            return;
+            return true;
         }
 
-        if !self.same_destroy_target(hit.block_pos, held_stack) {
-            self.start_destroy_block(
+        if creative || !self.same_destroy_target(hit.block_pos, held_stack) {
+            return self.start_destroy_block(
                 block_registry,
+                keys,
                 hit,
                 chunks,
                 sender,
@@ -1710,14 +1814,13 @@ impl InteractionState {
                 effects,
                 dirty_chunks,
             );
-            return;
         }
 
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         let block_state_data = block_registry.block_state_data(state);
         if block_state_data.is_air() {
             self.is_destroying = false;
-            return;
+            return false;
         }
 
         self.destroy_progress += destroy_progress(
@@ -1759,7 +1862,17 @@ impl InteractionState {
             self.is_destroying = false;
             self.destroy_progress = 0.0;
             self.destroy_ticks = 0.0;
+            self.destroy_delay = DESTROY_COOLDOWN;
+            self.destroy_direction = None;
+        } else if block_registry.protocol() >= 777 && self.destroy_direction != Some(hit.face) {
+            // 26.3 tells the server of a turn to another face of the block.
+            self.destroy_direction = Some(hit.face);
+            sender.send_raw(wire::encode_change_destroy_direction(
+                [hit.block_pos.x, hit.block_pos.y, hit.block_pos.z],
+                hit.face as u32,
+            ));
         }
+        true
     }
 
     /// Ports vanilla `MultiPlayerGameMode.ensureHasSentCarriedItem`: tell the
@@ -1844,83 +1957,51 @@ fn same_item_same_components(a: Option<&ItemStackData>, b: Option<&ItemStackData
     }
 }
 
-/// Vanilla `Item.use` past the consumable and bundle cases: the component
-/// uses, then the `Item` subclasses whose use always succeeds.
-// TODO: the conditional subclass uses (buckets, bottles, boats, spawn eggs,
-// eyes of ender, gliding fireworks, items on a stick) and the failures of
-// bows, crossbows, tridents and knowledge books.
-fn item_use_result(stack: &ItemStackData, worn: Worn) -> UseResult {
-    if let Some(equippable) = stack_component::<Equippable>(stack).filter(|e| e.swappable) {
-        return equip_swap_result(&equippable, stack, worn);
-    }
-    if stack_component::<BlocksAttacks>(stack).is_some()
-        || stack_component::<KineticWeapon>(stack).is_some()
-    {
-        return UseResult::Success { swing: false };
-    }
-    match item_resource_name(stack.kind).as_str() {
-        "snowball" | "egg" | "blue_egg" | "brown_egg" | "ender_pearl" | "experience_bottle"
-        | "splash_potion" | "lingering_potion" | "wind_charge" | "fishing_rod"
-        | "writable_book" | "written_book" | "map" | "knowledge_book" => {
-            UseResult::Success { swing: true }
-        }
-        "bow" | "crossbow" | "trident" | "spyglass" | "goat_horn" => {
-            UseResult::Success { swing: false }
-        }
-        _ => UseResult::Pass,
+/// What `stack` would swap with, if it's a swappable equippable.
+fn worn_for<'a>(
+    stack: &ItemStackData,
+    inventory: &'a Inventory,
+    selected: u8,
+    creative: bool,
+    registries: &RegistryHolder,
+) -> Worn<'a> {
+    let Some(equippable) = stack_component::<Equippable>(stack).filter(|e| e.swappable) else {
+        return Worn::default();
+    };
+    let worn = inventory.equipped(equippable.slot, selected);
+    let locked = !creative
+        && worn
+            .and_then(|w| w.get_component::<components::Enchantments>())
+            .is_some_and(|e| {
+                e.levels.keys().any(|enchantment| {
+                    registries
+                        .enchantment
+                        .map
+                        .get_index(enchantment.protocol_id() as usize)
+                        .is_some_and(|(_, data)| data.get::<PreventArmorChange>().is_some())
+                })
+            });
+    Worn {
+        stack: worn,
+        locked,
     }
 }
 
-/// Vanilla `Equippable.swapWithEquipmentSlot` for a player, whose
-/// `canUseSlot` is always true.
-fn equip_swap_result(equippable: &Equippable, stack: &ItemStackData, worn: Worn) -> UseResult {
-    // TODO: a tag of allowed entities is taken to include the player.
-    if let Some(HolderSet::Direct { contents }) = &equippable.allowed_entities
-        && !contents.contains(&EntityKind::Player)
-    {
-        return UseResult::Pass;
+/// `EnchantmentHelper.getTridentSpinAttackStrength`; `None` without Riptide.
+pub(crate) fn riptide_strength(stack: &ItemStackData, registries: &RegistryHolder) -> Option<f32> {
+    if stack.kind != ItemKind::Trident {
+        return None;
     }
-    if worn.locked
-        || worn
-            .stack
-            .is_some_and(|w| w.is_same_item_and_components(stack))
-    {
-        return UseResult::Fail;
-    }
-    UseResult::Success { swing: true }
-}
-
-/// Whether right-clicking this block is the block's own to answer (its
-/// `useWithoutItem` succeeds or consumes): it opens a menu or a screen, so
-/// the click places no block and uses no item.
-fn opens_menu(id: &str) -> bool {
-    matches!(
-        id,
-        "crafting_table"
-            | "furnace"
-            | "blast_furnace"
-            | "smoker"
-            | "chest"
-            | "trapped_chest"
-            | "ender_chest"
-            | "barrel"
-            | "hopper"
-            | "dispenser"
-            | "dropper"
-            | "crafter"
-            | "enchanting_table"
-            | "grindstone"
-            | "cartography_table"
-            | "smithing_table"
-            | "brewing_stand"
-            | "stonecutter"
-            | "loom"
-            | "beacon"
-            | "lectern"
-    ) || id.ends_with("shulker_box")
-        || id.ends_with("copper_chest")
-        || id.ends_with("anvil")
-        || id.ends_with("_sign")
+    // TODO: a data pack's own `trident_spin_attack_strength` effects.
+    let enchantments = stack.get_component::<components::Enchantments>()?;
+    let (_, level) = enchantments.levels.iter().find(|(enchantment, _)| {
+        registries
+            .enchantment
+            .map
+            .get_index(enchantment.protocol_id() as usize)
+            .is_some_and(|(id, _)| id.to_string() == "minecraft:riptide")
+    })?;
+    (*level > 0).then(|| 1.5 + 0.75 * (*level - 1) as f32)
 }
 
 /// Vanilla `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`
@@ -2007,6 +2088,7 @@ fn destroy_speed(
 
     if let Some(amplifier) = mob_effects.amplifier(MINING_FATIGUE) {
         speed *= match amplifier {
+            _ if protocol >= 777 => 0.3_f64.powf(f64::from(amplifier + 1)) as f32,
             0 => 0.3,
             1 => 0.09,
             2 => 0.0027,
@@ -2103,21 +2185,43 @@ pub(crate) fn blocks_attacks(stack: &ItemStackData) -> bool {
     stack_component::<BlocksAttacks>(stack).is_some()
 }
 
-fn held_use(stack: &ItemStackData) -> Option<(ItemUseAnimation, i32)> {
-    if stack_component::<BlocksAttacks>(stack).is_some() {
-        return Some((ItemUseAnimation::BlockKind, 72_000));
-    }
-    if stack_component::<KineticWeapon>(stack).is_some() {
-        return Some((ItemUseAnimation::Spear, 72_000));
-    }
+/// `ItemStack.getUseDuration`.
+fn use_duration(stack: &ItemStackData) -> i32 {
     match stack.kind {
-        ItemKind::Bow => Some((ItemUseAnimation::Bow, 72_000)),
-        // `CrossbowItem.getUseDuration`: the 25-tick charge and three more.
-        ItemKind::Crossbow if !is_charged_crossbow(stack) => Some((ItemUseAnimation::Crossbow, 28)),
-        ItemKind::Trident => Some((ItemUseAnimation::Spear, 72_000)),
-        ItemKind::Spyglass => Some((ItemUseAnimation::Spyglass, 1_200)),
-        ItemKind::GoatHorn => Some((ItemUseAnimation::TootHorn, 140)),
-        _ => None,
+        ItemKind::Bow | ItemKind::Crossbow | ItemKind::Trident => 72_000,
+        ItemKind::Spyglass => 1_200,
+        ItemKind::Brush => 200,
+        ItemKind::GoatHorn => stack_component::<components::Instrument>(stack)
+            .map_or(0, |horn| instrument_ticks(&horn)),
+        _ if crate::ui::bundle::is_bundle(stack) => 200,
+        _ => match stack_component::<Consumable>(stack) {
+            Some(consumable) => (consumable.consume_seconds * 20.0) as i32,
+            None if held_animation(stack).is_some() => 72_000,
+            None => 0,
+        },
+    }
+}
+
+/// `getUseAnimation` of an item that's held in use and let go of, rather
+/// than used up.
+fn held_animation(stack: &ItemStackData) -> Option<ItemUseAnimation> {
+    match stack.kind {
+        ItemKind::Bow => return Some(ItemUseAnimation::Bow),
+        ItemKind::Brush => return Some(ItemUseAnimation::Brush),
+        ItemKind::Crossbow => return Some(ItemUseAnimation::Crossbow),
+        ItemKind::Trident => return Some(ItemUseAnimation::Spear),
+        ItemKind::Spyglass => return Some(ItemUseAnimation::Spyglass),
+        ItemKind::GoatHorn => return Some(ItemUseAnimation::TootHorn),
+        _ => {}
+    }
+    if stack_component::<Consumable>(stack).is_some() {
+        None
+    } else if stack_component::<BlocksAttacks>(stack).is_some() {
+        Some(ItemUseAnimation::BlockKind)
+    } else if stack_component::<KineticWeapon>(stack).is_some() {
+        Some(ItemUseAnimation::Spear)
+    } else {
+        None
     }
 }
 
@@ -2248,24 +2352,39 @@ pub fn raycast_shapes(
     block_state_table: BlockStateTable,
     shape_of: &dyn Fn(&crate::world::block::BlockStateData) -> &'static [LocalBox],
 ) -> Option<BlockHitResult> {
-    if from == to {
-        return None;
-    }
-    let clip = |x: i32, y: i32, z: i32| {
+    clip_cells(from, to, &|x, y, z| {
         let data = block_state_table.block_state_data(chunks.get_block_state(x, y, z));
         if data.is_air() {
             return None;
         }
         let offset = data.outline_shape_position(x, y, z);
-        let (hit_point, face, inside) = clip_shape(from, to, offset, shape_of(data))?;
+        let (hit_point, mut face, inside) = clip_shape(from, to, offset, shape_of(data))?;
+        // Vanilla `BlockGetter.clipWithInteractionOverride`.
+        let interaction = block_shape::interaction_shape(data);
+        if let Some((at, at_face, _)) = clip_shape(from, to, offset, interaction)
+            && at.distance_squared(from) < hit_point.distance_squared(from)
+        {
+            face = at_face;
+        }
         Some(BlockHitResult {
             block_pos: BlockPos { x, y, z },
             face,
             hit_point,
             inside,
         })
-    };
+    })
+}
 
+/// Vanilla `BlockGetter.traverseBlocks`: the first hit `clip` finds in the
+/// cells on the way `from`..`to`.
+pub(super) fn clip_cells(
+    from: DVec3,
+    to: DVec3,
+    clip: &dyn Fn(i32, i32, i32) -> Option<BlockHitResult>,
+) -> Option<BlockHitResult> {
+    if from == to {
+        return None;
+    }
     // Both ends are drawn out a hair, so a ray along a face picks a side.
     const OVERSHOOT: f64 = -1.0e-7;
     let end = to + (from - to) * OVERSHOOT;
@@ -2316,6 +2435,14 @@ pub struct Pickable {
     pub thing: Thing,
 }
 
+/// What the crosshair can pick besides the living, and whom of the living it
+/// passes over.
+#[derive(Default)]
+pub struct Pickables {
+    pub things: Vec<Pickable>,
+    pub passed_over: Vec<i32>,
+}
+
 /// Vanilla `LocalPlayer.pick`: what is under the crosshair within the
 /// player's ordinary block and entity reach.
 #[allow(clippy::too_many_arguments)]
@@ -2325,7 +2452,7 @@ fn pick_in_reach(
     look_dir: LookDirection,
     chunks: &ChunkStore,
     entities: &EntityStore,
-    pickables: &[Pickable],
+    pickables: &Pickables,
     attributes: &AttributeMap,
     creative: bool,
     held_item: Option<&str>,
@@ -2395,7 +2522,7 @@ fn pick_in_attack_range(
     look_dir: LookDirection,
     chunks: &ChunkStore,
     entities: &EntityStore,
-    pickables: &[Pickable],
+    pickables: &Pickables,
     attributes: &AttributeMap,
     creative: bool,
     held_item: Option<&str>,
@@ -2465,14 +2592,16 @@ fn clip_entity_box_within(
 fn nearest_entity_hit(
     eye: DVec3,
     entities: &EntityStore,
-    pickables: &[Pickable],
+    pickables: &Pickables,
     clip: impl Fn(&Aabb) -> Option<DVec3>,
 ) -> Option<EntityHitResult> {
     // `ArmorStand.isPickable`: never a marker.
     let living = entities
         .living
         .iter()
-        .filter(|(_, entity)| !entity.is_armor_stand_marker())
+        .filter(|(id, entity)| {
+            !entity.is_armor_stand_marker() && !pickables.passed_over.contains(id)
+        })
         .map(|(&id, entity)| {
             let dims = living_entity_dimensions(entity);
             let position: DVec3 = entity.position.into();
@@ -2480,6 +2609,7 @@ fn nearest_entity_hit(
             (id, dims.make_bounding_box(position), position, None, lands)
         });
     let others = pickables
+        .things
         .iter()
         .map(|p| (p.id, p.aabb, p.position, Some(p.thing), p.thing.lands()));
     let mut nearest_dist_sq = f64::MAX;
@@ -2497,6 +2627,7 @@ fn nearest_entity_hit(
                 entity_pos,
                 thing,
                 lands,
+                distance: eye.distance(eye.clamp(aabb.min, aabb.max)),
             });
         }
     }
@@ -2512,7 +2643,7 @@ const INSIDE_PROBE_FRACTION: f64 = 0.001;
 /// never hit, so the caller walks on to the next block. Vanilla's
 /// degenerate-ray guard is dropped; `raycast` always passes a scaled unit
 /// direction.
-fn clip_shape(
+pub(super) fn clip_shape(
     from: DVec3,
     to: DVec3,
     offset: DVec3,
@@ -2774,47 +2905,6 @@ mod tests {
         );
     }
 
-    /// Vanilla `Item.use`: a plain item passes so the other hand gets a go;
-    /// throwables swing, shields and bows start a use without one; armor
-    /// fails when the same piece is worn or the worn one is bound.
-    #[test]
-    fn item_use_results_follow_item_use() {
-        let result = |kind| item_use_result(&ItemStackData::new(kind, 1), Worn::default());
-        assert_eq!(result(ItemKind::Stone), UseResult::Pass);
-        assert_eq!(
-            result(ItemKind::Snowball),
-            UseResult::Success { swing: true }
-        );
-        assert_eq!(
-            result(ItemKind::Shield),
-            UseResult::Success { swing: false }
-        );
-        assert_eq!(result(ItemKind::Bow), UseResult::Success { swing: false });
-        assert_eq!(
-            result(ItemKind::DiamondHelmet),
-            UseResult::Success { swing: true }
-        );
-
-        let helmet = ItemStackData::new(ItemKind::IronHelmet, 1);
-        let worn = |stack, locked| Worn {
-            stack: Some(stack),
-            locked,
-        };
-        let other = ItemStackData::new(ItemKind::GoldenHelmet, 1);
-        assert_eq!(
-            item_use_result(&helmet, worn(&helmet, false)),
-            UseResult::Fail
-        );
-        assert_eq!(
-            item_use_result(&helmet, worn(&other, true)),
-            UseResult::Fail
-        );
-        assert_eq!(
-            item_use_result(&helmet, worn(&other, false)),
-            UseResult::Success { swing: true }
-        );
-    }
-
     #[test]
     fn respawn_resets_player_owned_interaction_transients() {
         let mut state = InteractionState::new();
@@ -2837,15 +2927,102 @@ mod tests {
         assert!(state.using_item.is_none());
     }
 
+    /// Adventure mode digs only what the item in hand names, by id, by tag
+    /// or by a property's value; spectators dig nothing, the rest anything.
+    #[test]
+    fn game_modes_restrict_digging() {
+        use azalea_inventory::ItemStack;
+        use components::{
+            AdventureModePredicate, BlockPredicate, BlockStatePropertyMatcher,
+            BlockStateValueMatcher, CanBreak,
+        };
+
+        let mut registry = BlockRegistry::native();
+        let table = registry.block_state_table();
+        let id_of = |name: &str| {
+            (0..)
+                .find(|&id| table.registry_name(id) == Some(name))
+                .unwrap()
+        };
+        registry.replace_tags(vec![(
+            "minecraft:logs".to_owned(),
+            vec![id_of("oak_log") as i32],
+        )]);
+        let state = |name: &str| table.first_state_of(name).unwrap();
+        let pickaxe = |blocks, properties| {
+            let predicate = AdventureModePredicate {
+                predicates: vec![BlockPredicate {
+                    blocks,
+                    properties,
+                    nbt: None,
+                }],
+            };
+            let stack =
+                ItemStack::new(ItemKind::DiamondPickaxe, 1).with_component(CanBreak { predicate });
+            stack.as_present().unwrap().clone()
+        };
+        let restricted = |mode, held: Option<&ItemStackData>, name: &str| {
+            block_action_restricted(mode, held, state(name), &registry)
+        };
+
+        assert!(!restricted(0, None, "stone") && !restricted(1, None, "stone"));
+        assert!(restricted(2, None, "stone") && restricted(3, None, "stone"));
+        let stone = pickaxe(
+            Some(HolderSet::Direct {
+                contents: vec![Registry::from_u32(id_of("stone")).unwrap()],
+            }),
+            None,
+        );
+        assert!(!restricted(2, Some(&stone), "stone"));
+        assert!(restricted(2, Some(&stone), "dirt"));
+        assert!(restricted(3, Some(&stone), "stone"));
+        let logs = pickaxe(
+            Some(HolderSet::Named {
+                key: "minecraft:logs".into(),
+                contents: Vec::new(),
+            }),
+            None,
+        );
+        assert!(!restricted(2, Some(&logs), "oak_log"));
+        assert!(restricted(2, Some(&logs), "stone"));
+        let ripe = |min: &str| {
+            pickaxe(
+                None,
+                Some(vec![BlockStatePropertyMatcher {
+                    name: "age".to_owned(),
+                    value_matcher: BlockStateValueMatcher::Range {
+                        min: Some(min.to_owned()),
+                        max: None,
+                    },
+                }]),
+            )
+        };
+        assert!(!restricted(2, Some(&ripe("0")), "wheat"));
+        assert!(restricted(2, Some(&ripe("1")), "wheat"));
+        assert!(restricted(2, Some(&ripe("0")), "stone"));
+    }
+
     #[test]
     fn synced_using_item_flag_clears_server_stopped_use() {
         let mut state = InteractionState::new();
         state.using_item = Some(eating_apple(InteractionHand::MainHand));
 
-        state.sync_using_item_flag(true);
+        let main = InteractionHand::MainHand;
+        state.sync_using_item_flag(true, main, None);
         assert!(state.using_item.is_some());
-        state.sync_using_item_flag(false);
+        state.sync_using_item_flag(false, main, None);
         assert!(state.using_item.is_none());
+
+        // The server's word on a use begins one, but not with an empty hand.
+        state.sync_using_item_flag(true, main, None);
+        assert!(state.using_item.is_none());
+        let bow = ItemStackData::new(ItemKind::Bow, 1);
+        state.sync_using_item_flag(true, InteractionHand::OffHand, Some(&bow));
+        let using = state.using_item.as_ref().unwrap();
+        assert_eq!(
+            (using.hand, using.duration),
+            (InteractionHand::OffHand, 72_000)
+        );
     }
 
     #[test]
@@ -2915,6 +3092,7 @@ mod tests {
             entity_pos: DVec3::ZERO,
             thing: None,
             lands: false,
+            distance: 1.0,
         }));
         interaction.pick_block_or_entity(&sender, false);
         match rx.try_recv().expect("entity pick packet") {
@@ -2969,6 +3147,22 @@ mod tests {
 
     /// Vanilla clips straight through an empty shape (`LiquidBlock.getShape`),
     /// so the caller walks on to the block behind it.
+    /// Looking down into a cauldron, a click has the top's face although the
+    /// ray ends on the inside of a wall, and into a composter as well.
+    #[test]
+    fn a_click_into_a_hollow_block_has_the_top_face() {
+        let table = BlockStateTable::native();
+        for (name, y) in [("cauldron", 0.9), ("composter", 0.6)] {
+            let chunks = ChunkStore::with_origin_chunk();
+            chunks.set_block_state(0, 0, 0, table.first_state_of(name).unwrap(), table);
+            let from = dvec3(0.5, 2.0, 0.5);
+            let on_wall = dvec3(0.875, y, 0.5);
+            let to = from + (on_wall - from) * 1.5;
+            let hit = raycast(from, to, &chunks, table, None).unwrap();
+            assert_eq!(hit.face, Direction::Up, "{name}");
+        }
+    }
+
     #[test]
     fn ray_passes_through_an_empty_shape() {
         let block = DVec3::ZERO;

@@ -152,10 +152,6 @@ impl BlockRegistry {
         self.render_assets = render_assets;
     }
 
-    pub(crate) fn placeable_block_for_item(&self, item_name: &str) -> Option<BlockState> {
-        self.block_state_table.placeable_block_for_item(item_name)
-    }
-
     pub(crate) fn replace_tags(&mut self, raw_tags: Vec<(String, Vec<i32>)>) {
         let names: Vec<_> = registry_names(self.block_state_table.table()).collect();
         self.tags = resolve_block_tags(raw_tags, &names);

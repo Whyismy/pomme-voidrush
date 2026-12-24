@@ -29,9 +29,6 @@ use pomme_protocol::{ClientRegistry, Direction, PacketTable, Phase};
 /// dropped rather than misdecoded.
 // TODO: carry these once pomme owns the in-memory item type.
 pub(super) const DROPPED: &[&str] = &[
-    // BlockPredicate lacks `DataComponentMatchers`; value matchers inverted.
-    "can_place_on",
-    "can_break",
     // Vanilla sends these persistent-only components as NBT.
     "intangible_projectile",
     "recipes",
@@ -210,6 +207,7 @@ pub(super) fn transcode_to_azalea(id: u32, value: &[u8]) -> Option<Vec<u8>> {
         "death_protection" => transcode_effects(&mut r, true).ok()??,
         "trim" => transcode_trim(&mut r, true).ok()??,
         "banner_patterns" => transcode_banner_patterns(&mut r, true).ok()??,
+        "can_place_on" | "can_break" => transcode_block_predicates(&mut r, true).ok()?,
         _ => r.bytes(value.len()).ok()?.to_vec(),
     };
     r.ensure_eof().ok()?;
@@ -281,6 +279,9 @@ fn vanilla_component(
         DataComponentKind::DeathProtection => transcode_effects(&mut r, false).ok()??,
         DataComponentKind::Trim => transcode_trim(&mut r, false).ok()??,
         DataComponentKind::BannerPatterns => transcode_banner_patterns(&mut r, false).ok()??,
+        DataComponentKind::CanPlaceOn | DataComponentKind::CanBreak => {
+            transcode_block_predicates(&mut r, false).ok()?
+        }
         _ => return Some(azalea.to_vec()),
     };
     Some(bytes)
@@ -436,9 +437,73 @@ fn transcode_banner_patterns(r: &mut Reader, to_azalea: bool) -> DecodeResult<Op
     Ok(Some(out))
 }
 
+/// `AdventureModePredicate`'s block predicates: a property's matcher is
+/// told apart by a bool that is true for an exact value, where azalea counts
+/// the exact kind as 0, and azalea has no `DataComponentMatchers`, which
+/// nothing asks a block in the world about.
+fn transcode_block_predicates(r: &mut Reader, to_azalea: bool) -> DecodeResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let count = r.varint()?;
+    write_varint(&mut out, count);
+    for _ in 0..count {
+        let start = r.pos();
+        if r.bool()? {
+            match r.varint()? {
+                0 => {
+                    r.identifier()?;
+                }
+                n => {
+                    for _ in 1..n {
+                        r.varint()?;
+                    }
+                }
+            }
+        }
+        let properties = if r.bool()? { r.varint()? } else { 0 };
+        out.extend_from_slice(r.since(start));
+        for _ in 0..properties {
+            let start = r.pos();
+            r.utf(usize::from(u16::MAX))?;
+            out.extend_from_slice(r.since(start));
+            let first = r.bool()?;
+            out.push(u8::from(!first));
+            let start = r.pos();
+            if first == to_azalea {
+                r.utf(usize::from(u16::MAX))?;
+            } else {
+                for _ in 0..2 {
+                    if r.bool()? {
+                        r.utf(usize::from(u16::MAX))?;
+                    }
+                }
+            }
+            out.extend_from_slice(r.since(start));
+        }
+        let start = r.pos();
+        if r.bool()? {
+            r.nbt()?;
+        }
+        out.extend_from_slice(r.since(start));
+        if to_azalea {
+            for _ in 0..r.varint()? {
+                let id = r.varint()?;
+                ItemCodec::native().read_component(r, id)?;
+            }
+            for _ in 0..r.varint()? {
+                r.bool()?;
+                r.varint()?;
+                r.nbt()?;
+            }
+        } else {
+            out.extend([0, 0]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use azalea_inventory::components::{Damage, Equippable, Trim};
+    use azalea_inventory::components::{CanBreak, Damage, Equippable, Trim};
 
     use super::*;
 
@@ -553,14 +618,37 @@ mod tests {
         var(&mut bytes, ItemKind::DiamondPickaxe.to_u32());
         var(&mut bytes, 2);
         var(&mut bytes, 0);
-        var(&mut bytes, component("can_break"));
-        var(&mut bytes, 0); // no predicates
+        var(&mut bytes, component("recipes"));
+        bytes.extend([9, 0, 0, 0, 0, 0]); // an empty list
         var(&mut bytes, component("damage"));
         var(&mut bytes, 7);
         let stack = decode(&bytes);
         let data = stack.as_present().unwrap();
         assert_eq!(data.component_patch.get::<Damage>().unwrap().amount, 7);
-        assert!(!data.component_patch.has_kind(DataComponentKind::CanBreak));
+        assert!(!data.component_patch.has_kind(DataComponentKind::Recipes));
+    }
+
+    #[test]
+    fn block_predicates_survive_both_ways() {
+        let mut value = Vec::new();
+        var(&mut value, 1);
+        value.push(1); // blocks: one of them
+        var(&mut value, 2);
+        var(&mut value, 1);
+        value.push(1); // properties: lit=true, age from 1
+        var(&mut value, 2);
+        value.extend([3, b'l', b'i', b't', 1, 4, b't', b'r', b'u', b'e']);
+        value.extend([3, b'a', b'g', b'e', 0, 1, 1, b'1', 0]);
+        value.push(0); // no nbt
+        value.extend([0, 0]); // no component matchers
+        let stack = decode(&stack_with(ItemKind::DiamondPickaxe, "can_break", &value));
+        let can_break = stack.get_component::<CanBreak>().unwrap();
+        let properties = can_break.predicate.predicates[0]
+            .properties
+            .as_ref()
+            .unwrap();
+        assert_eq!(properties.len(), 2);
+        assert_eq!(&*from_azalea(&stack).unwrap().patch.added[0].1, &value[..]);
     }
 
     #[test]

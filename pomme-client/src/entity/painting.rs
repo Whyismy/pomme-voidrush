@@ -371,6 +371,24 @@ impl Painting {
         )
     }
 
+    /// `Painting.calculateBoundingBox`: the board, a sixteenth thick.
+    pub fn bounding_box(&self) -> Option<crate::physics::aabb::Aabb> {
+        let center = self.center()?;
+        let variant = self.variant.as_ref()?;
+        let half_width = f64::from(variant.width) / 2.0;
+        let half_depth = 0.03125;
+        let (x, z) = if self.direction.is_multiple_of(2) {
+            (half_width, half_depth)
+        } else {
+            (half_depth, half_width)
+        };
+        let half = DVec3::new(x, f64::from(variant.height) / 2.0, z);
+        Some(crate::physics::aabb::Aabb::new(
+            center - half,
+            center + half,
+        ))
+    }
+
     /// Which variants of the painting model draw it: its picture (or a
     /// blank board for one the game doesn't ship) and its back. `None` for
     /// a size no shipped painting has.
