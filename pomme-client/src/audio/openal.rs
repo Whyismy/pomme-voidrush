@@ -449,6 +449,12 @@ impl Context {
             unsafe { (api.alc_close_device)(device) };
             return Err(e);
         }
+        // A background client plays its sounds to no one.
+        if crate::background::on() {
+            // SAFETY: a live context is current and the gain is one f32, valid for the
+            // call.
+            unsafe { (api.al_listenerfv)(AL_GAIN, [0.0f32].as_ptr()) };
+        }
 
         let total_sources = query_source_count(&api, device).unwrap_or(30);
         let streaming = ((total_sources as f32).sqrt() as usize).clamp(2, 8);

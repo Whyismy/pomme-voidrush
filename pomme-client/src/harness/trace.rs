@@ -16,7 +16,7 @@ use crate::net::connection::ConnectionHandle;
 /// Every game frame written since the recording began, in the session's own
 /// protocol.
 static FRAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-/// 0 off, 1 on.
+/// 0 off, 1 on, 2 when its last frame has been written.
 static RECORDING: AtomicU8 = AtomicU8::new(0);
 
 /// Starts or stops recording, from the task that writes the frames.
@@ -24,11 +24,11 @@ pub fn mark(on: bool) {
     if on {
         FRAMES.lock().unwrap().clear();
     }
-    RECORDING.store(u8::from(on), Ordering::Release);
+    RECORDING.store(if on { 1 } else { 2 }, Ordering::Release);
 }
 
 pub fn record(frame: &[u8]) {
-    if RECORDING.load(Ordering::Acquire) != 0 {
+    if RECORDING.load(Ordering::Acquire) == 1 {
         FRAMES.lock().unwrap().push(frame.to_vec());
     }
 }
@@ -58,6 +58,9 @@ pub fn finished() -> Option<Result<(), String>> {
 pub fn next_event(
     rx: &crossbeam_channel::Receiver<crate::net::NetworkEvent>,
 ) -> Option<crate::net::NetworkEvent> {
+    if super::replay::on() {
+        return super::replay::next_event(rx);
+    }
     CURRENT.with_borrow_mut(|current| {
         let Some(trace) = current else {
             return rx.try_recv().ok();
@@ -74,12 +77,17 @@ pub fn next_event(
     })
 }
 
+/// Whether the client may tick now, or has to hear more from the server
+/// first.
 pub fn before_tick(
     core: &mut AppCore,
     gfx: &mut Gfx,
     connection: &ConnectionHandle,
     game: &mut GameState,
-) {
+) -> bool {
+    if super::replay::on() {
+        return super::replay::before_tick(core, gfx, connection, game);
+    }
     CURRENT.with_borrow_mut(|current| {
         if let Some(trace) = current
             && trace.result.is_none()
@@ -88,9 +96,11 @@ pub fn before_tick(
             trace.result = Some(Err(e));
         }
     });
+    true
 }
 
 pub fn after_tick(connection: &ConnectionHandle, game: &GameState) {
+    super::replay::after_tick(game);
     CURRENT.with_borrow_mut(|current| {
         if let Some(trace) = current {
             trace.after_tick(connection, game);
@@ -98,18 +108,35 @@ pub fn after_tick(connection: &ConnectionHandle, game: &GameState) {
     });
 }
 
-/// Catching up with the server (`POMME_PARITY_LEAD=step`), a frame runs one
-/// tick so that what the server said can come between any two; `left` keeps
-/// the others for the next frames.
-pub fn ticks_in_frame(due: u32, left: &mut f32, tick_len: f32) -> u32 {
-    CURRENT.with_borrow(|current| {
-        if due > 1 && current.as_ref().is_some_and(|trace| trace.step) {
-            *left += (due - 1) as f32 * tick_len;
-            1
-        } else {
-            due
+/// Whether a scenario is being played.
+pub fn plays() -> bool {
+    super::replay::on() || CURRENT.with_borrow(Option::is_some)
+}
+
+/// Records what the client sends and does from its next tick on, until
+/// [`end`], for a file `out`.
+pub(super) fn begin(connection: &ConnectionHandle, out: PathBuf) {
+    RECORDING.store(0, Ordering::Release);
+    connection.packet_tx.trace(true);
+    CURRENT.set(Some(Trace {
+        tick: Some(0),
+        ..Trace::new(out)
+    }));
+}
+
+/// Ends what [`begin`] began, and lets go of every key.
+pub(super) fn end(core: &mut AppCore, connection: &ConnectionHandle) -> Result<(), String> {
+    release_all(core);
+    connection.packet_tx.trace(false);
+    let asked = std::time::Instant::now();
+    while RECORDING.load(Ordering::Acquire) != 2 {
+        if asked.elapsed().as_secs() > 10 {
+            return Err("the last frames were never written".into());
         }
-    })
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let trace = CURRENT.take().ok_or("no scenario to end")?;
+    trace.write()
 }
 
 enum Line {
@@ -149,17 +176,38 @@ pub struct Trace {
     hold: bool,
     stall: f32,
     /// Whether every key does too, and the client then catches up with the
-    /// server a tick a frame, for scenarios where the server's own clock
-    /// matters (a horse that rears, a camel that sits down).
+    /// server, for scenarios where the server's own clock matters (a horse
+    /// that rears, a camel that sits down).
     step: bool,
     /// The tick about to run is one the server is to answer.
     asks: bool,
+    /// What the player rode last, whose place is recorded too.
+    vehicle: Option<i32>,
     /// Ticks since the recording stopped, for its last frames to be written.
     stopped: Option<u32>,
     result: Option<Result<(), String>>,
 }
 
 impl Trace {
+    fn new(out: PathBuf) -> Self {
+        Self {
+            lines: Default::default(),
+            out,
+            wait: 0,
+            tick: None,
+            states: Vec::new(),
+            ticks: 0,
+            held: Default::default(),
+            hold: false,
+            stall: 0.0,
+            step: false,
+            asks: false,
+            vehicle: None,
+            stopped: None,
+            result: None,
+        }
+    }
+
     pub fn load(path: &Path, out: PathBuf) -> Result<Self, String> {
         let source =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -214,18 +262,9 @@ impl Trace {
         }
         Ok(Self {
             lines,
-            out,
-            wait: 0,
-            tick: None,
-            states: Vec::new(),
-            ticks: 0,
-            held: Default::default(),
             hold,
-            stall: 0.0,
             step: lead == "step",
-            asks: false,
-            stopped: None,
-            result: None,
+            ..Self::new(out)
         })
     }
 
@@ -320,14 +359,10 @@ impl Trace {
             && self.stopped.is_none()
         {
             *tick += 1;
-            let p = &game.player;
-            let v = *p.velocity;
-            self.states.push(format!(
-                "S {:?} {:?} {:?} v {:?} {:?} {:?} look {:?} {:?} ground {} sprint {} crouch {} swim {} glide {} fly {}",
-                p.position.x, p.position.y, p.position.z, v.x, v.y, v.z,
-                p.look_dir.y_rot_deg(), p.look_dir.x_rot_deg(),
-                p.on_ground, p.sprinting, p.crouching, p.swimming, p.fall_flying, p.flying,
-            ) + &game.vehicle_state());
+            self.vehicle = game.riding_vehicle_id.or(self.vehicle);
+            let vehicle = self.vehicle.map(|id| game.vehicle_state(id));
+            self.states
+                .push(player_state(game) + &vehicle.unwrap_or_default());
         }
     }
 
@@ -357,6 +392,29 @@ impl Trace {
         }
         std::fs::write(&self.out, out).map_err(|e| format!("{}: {e}", self.out.display()))
     }
+}
+
+/// The player as a tick left it, as vanilla's recorder writes it.
+pub(super) fn player_state(game: &GameState) -> String {
+    let p = &game.player;
+    let v = *p.velocity;
+    format!(
+        "S {:?} {:?} {:?} v {:?} {:?} {:?} look {:?} {:?} ground {} sprint {} crouch {} swim {} glide {} fly {}",
+        p.position.x,
+        p.position.y,
+        p.position.z,
+        v.x,
+        v.y,
+        v.z,
+        p.look_dir.y_rot_deg(),
+        p.look_dir.x_rot_deg(),
+        p.on_ground,
+        p.sprinting,
+        p.movement_crouching,
+        p.swimming,
+        p.fall_flying,
+        p.flying,
+    )
 }
 
 const KEYS: [(&str, Action); 9] = [
@@ -396,7 +454,7 @@ fn release_all(core: &mut AppCore) {
     }
 }
 
-fn act(
+pub(super) fn act(
     core: &mut AppCore,
     gfx: &mut Gfx,
     game: &mut GameState,
@@ -449,8 +507,9 @@ fn act(
                     .map(|degrees| (degrees / f64::from(0.15_f32)) as f32 * 0.15)
                     .map_err(|e| e.to_string())
             };
+            crate::app::core::finish_rider_turn(game, &mut gfx.renderer);
             let look = gfx.renderer.camera_look_dir();
-            let facing = game.clamp_rider_look(look.y_rot_deg() + parse(y)?);
+            let facing = game.turn_rider(look.y_rot_deg() + parse(y)?);
             let look = LookDirection::new(facing, look.x_rot_deg() + parse(x)?);
             game.player.look_dir = look;
             gfx.renderer.reset_camera(game.player.eye_pos(), look);

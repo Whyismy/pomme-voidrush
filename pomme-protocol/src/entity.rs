@@ -31,6 +31,14 @@ pub struct Relative {
     pub rotate_delta: bool,
 }
 
+/// A stop on the way an entity took (`PositionStep`), and how many ticks
+/// after the one before it was there. In a move it is as far from that one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathStep {
+    pub position: DVec3,
+    pub ticks: i32,
+}
+
 impl Relative {
     /// `Relative.unpack`.
     pub fn from_bits(bits: i32) -> Self {
@@ -66,17 +74,20 @@ pub enum EntityPacket {
         ids: Vec<i32>,
     },
     /// The move packets; a `move_entity_rot` has no `delta` and a
-    /// `move_entity_pos` no rotation (`(y_rot, x_rot)`).
+    /// `move_entity_pos` no rotation (`(y_rot, x_rot)`). The `path` there is
+    /// 26.3's.
     Move {
         id: i32,
         delta: Option<DVec3>,
         rotation: Option<(f32, f32)>,
         on_ground: bool,
+        path: Vec<PathStep>,
     },
     PositionSync {
         id: i32,
         values: PositionMoveRotation,
         on_ground: bool,
+        path: Vec<PathStep>,
     },
     Teleport {
         id: i32,
@@ -162,6 +173,7 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<EntityPacket>> {
                 id: r.var_i32()?,
                 values: position_move_rotation(r)?,
                 on_ground: r.bool()?,
+                path: path(r, |r| r.vec3())?,
             })
         },
         // ClientboundTeleportEntityPacket.java:19
@@ -256,11 +268,7 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<EntityPacket>> {
 /// (`VecDeltaCodec`), then y and x rotation.
 fn read_move(r: &mut Reader, pos: bool, rot: bool) -> DecodeResult<EntityPacket> {
     let id = r.var_i32()?;
-    let delta = if pos {
-        Some(DVec3::new(delta(r)?, delta(r)?, delta(r)?))
-    } else {
-        None
-    };
+    let delta = if pos { Some(deltas(r)?) } else { None };
     let rotation = if rot {
         Some((angle(r)?, angle(r)?))
     } else {
@@ -271,11 +279,32 @@ fn read_move(r: &mut Reader, pos: bool, rot: bool) -> DecodeResult<EntityPacket>
         delta,
         rotation,
         on_ground: r.bool()?,
+        path: path(r, deltas)?,
     })
 }
 
-fn delta(r: &mut Reader) -> DecodeResult<f64> {
-    Ok(f64::from(r.i16()?) / 4096.0)
+/// Three shorts of 1/4096 block.
+fn deltas(r: &mut Reader) -> DecodeResult<DVec3> {
+    let mut delta = || r.i16().map(|d| f64::from(d) / 4096.0);
+    Ok(DVec3::new(delta()?, delta()?, delta()?))
+}
+
+/// The way an entity came, which only 26.3 tells: pomme's translation puts it
+/// behind the packet as 26.2 has it, a count and then each step's ticks and
+/// `position`.
+fn path(
+    r: &mut Reader,
+    position: fn(&mut Reader) -> DecodeResult<DVec3>,
+) -> DecodeResult<Vec<PathStep>> {
+    if r.remaining() == 0 {
+        return Ok(Vec::new());
+    }
+    r.list(usize::MAX, |r| {
+        Ok(PathStep {
+            ticks: r.var_i32()?,
+            position: position(r)?,
+        })
+    })
 }
 
 /// `ClientboundDamageEventPacket.readOptionalEntityId`: id + 1, 0 for none.
@@ -375,7 +404,8 @@ mod tests {
                 id: 3,
                 delta,
                 rotation: None,
-                on_ground: true
+                on_ground: true,
+                path: Vec::new()
             }
         );
         assert_eq!(
@@ -384,7 +414,8 @@ mod tests {
                 id: 3,
                 delta,
                 rotation: Some((90.0, -90.0)),
-                on_ground: false
+                on_ground: false,
+                path: Vec::new()
             }
         );
         assert_eq!(
@@ -393,7 +424,8 @@ mod tests {
                 id: 3,
                 delta: None,
                 rotation: Some((90.0, -90.0)),
-                on_ground: true
+                on_ground: true,
+                path: Vec::new()
             }
         );
     }
@@ -418,7 +450,8 @@ mod tests {
             EntityPacket::PositionSync {
                 id: 9,
                 values,
-                on_ground: true
+                on_ground: true,
+                path: Vec::new()
             }
         );
         assert_eq!(

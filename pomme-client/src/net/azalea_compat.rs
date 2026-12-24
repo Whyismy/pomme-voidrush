@@ -15,6 +15,7 @@ use azalea_registry::identifier::Identifier;
 use glam::DVec3;
 use pomme_protocol::chunk::{self, ChunkPacket};
 use pomme_protocol::container::{self, ContainerPacket};
+use pomme_protocol::entity::{self, EntityPacket, PathStep};
 use pomme_protocol::hud::{self, BossFlags, BossOp, HudPacket};
 use pomme_protocol::lifecycle::{self, LifecyclePacket};
 use pomme_protocol::packets::{Direction, PacketTable, Phase};
@@ -4343,8 +4344,8 @@ fn translate_passthrough_777() {
 /// 26.3's `move_entity_pos*` pack onGround and a step count into a
 /// `properties` varint and carry a `VecDelta` (`ClientboundMoveEntityPacket`
 /// and `VecDelta` in the 26.3 reference): a plain short triple maps byte
-/// for byte, stepped ones collapse to the summed displacement, and
-/// `move_entity_rot` moved onGround ahead of the rotation bytes.
+/// for byte, stepped ones to the summed displacement with the steps behind,
+/// and `move_entity_rot` moved onGround ahead of the rotation bytes.
 #[test]
 fn translate_move_entity_777() {
     use azalea_core::delta::PositionDelta8;
@@ -4396,11 +4397,27 @@ fn translate_move_entity_777() {
 
     // Two steps (properties = 2 << 1 | onGround) summing to the same delta.
     let mut old = head("move_entity_pos", (2 << 1) | 1);
-    for (ticks, d) in [(1, [40, -50, 100]), (2, [60, -150, 200])] {
+    let steps = [(1, [40, -50, 100]), (2, [60, -150, 200])];
+    for (ticks, d) in steps {
         wire::write_varint(&mut old, ticks);
         shorts(&mut old, d);
     }
-    assert_eq!(&translate(old)[..], &pos[..]);
+    let blocks = |d: [i16; 3]| DVec3::from(d.map(f64::from)) / 4096.0;
+    assert_eq!(
+        translate_and_read(777, old, "move_entity_pos", entity::read),
+        EntityPacket::Move {
+            id: 7,
+            delta: Some(blocks([100, -200, 300])),
+            rotation: None,
+            on_ground: true,
+            path: steps
+                .map(|(ticks, d)| PathStep {
+                    position: blocks(d),
+                    ticks: ticks as i32,
+                })
+                .to_vec(),
+        }
+    );
 
     let pos_rot = native(ClientboundGamePacket::MoveEntityPosRot(
         ClientboundMoveEntityPosRot {
@@ -4437,18 +4454,17 @@ fn translate_move_entity_777() {
         wire::write_varint(&mut old, 1);
         shorts(&mut old, [30000, 0, -30000]);
     }
-    let ClientboundGamePacket::MoveEntityPos(p) = translate_and_decode(777, old) else {
+    let read = translate_and_read(777, old, "move_entity_pos", entity::read);
+    let EntityPacket::Move { delta, path, .. } = read else {
         panic!("wrong packet");
     };
-    assert_eq!(
-        (p.delta.xa, p.delta.ya, p.delta.za),
-        (i16::MAX, 0, i16::MIN)
-    );
+    assert_eq!(delta, Some(blocks([i16::MAX, 0, i16::MIN])));
+    assert_eq!(path.len(), 2);
 }
 
 /// 26.3's `entity_position_sync` carries a `PositionPath` (`PositionPath`
 /// in the 26.3 reference: a tagged `Vec3`, or a counted `Vec3` + tick offset
-/// list ending at the last step) and no delta.
+/// list ending at the last step, which goes behind the packet) and no delta.
 #[test]
 fn translate_entity_position_sync_777() {
     use azalea_core::position::Vec3;
@@ -4492,12 +4508,19 @@ fn translate_entity_position_sync_777() {
     write_doubles(&mut stepped, [1.0, 65.0, -2.0]);
     wire::write_varint(&mut stepped, 2);
     finish(&mut stepped);
-    for old in [linear, stepped] {
-        let translated = translation_for(777)
-            .translate_game_frame(old.into_boxed_slice())
-            .unwrap();
-        assert_eq!(&translated[..], &frame[..]);
-    }
+    let translated = translation_for(777)
+        .translate_game_frame(linear.into_boxed_slice())
+        .unwrap();
+    assert_eq!(&translated[..], &frame[..]);
+    let read = translate_and_read(777, stepped, "entity_position_sync", entity::read);
+    let EntityPacket::PositionSync { values, path, .. } = read else {
+        panic!("wrong packet");
+    };
+    let end = DVec3::new(1.0, 65.0, -2.0);
+    assert_eq!((values.position, values.y_rot), (end, 90.0));
+    let step = |position, ticks| PathStep { position, ticks };
+    let start = DVec3::new(0.0, 64.0, 0.0);
+    assert_eq!(path, [step(start, 1), step(end, 2)]);
 }
 
 /// 26.3's `explode` appends a `playSound` bool; its particle and sound ids
@@ -6023,7 +6046,6 @@ fn entity_packets_match_azalea() {
     use azalea_protocol::packets::game::c_animate::AnimationAction;
     use azalea_protocol::packets::game::c_move_entity_pos_rot::CompactLookDirection;
     use azalea_protocol::packets::game::*;
-    use pomme_protocol::entity::{self, EntityPacket};
 
     let decode = |name, packet| decode_azalea(name, packet, entity::read);
     let id = MinecraftEntityId(7);
@@ -6100,6 +6122,7 @@ fn entity_packets_match_azalea() {
                 delta: delta_vec,
                 rotation: None,
                 on_ground: true,
+                path: Vec::new(),
             },
         ),
         (
@@ -6117,6 +6140,7 @@ fn entity_packets_match_azalea() {
                 delta: delta_vec,
                 rotation,
                 on_ground: false,
+                path: Vec::new(),
             },
         ),
         (
@@ -6131,6 +6155,7 @@ fn entity_packets_match_azalea() {
                 delta: None,
                 rotation,
                 on_ground: true,
+                path: Vec::new(),
             },
         ),
         (
@@ -6151,6 +6176,7 @@ fn entity_packets_match_azalea() {
                     x_rot: -10.0,
                 },
                 on_ground: true,
+                path: Vec::new(),
             },
         ),
         (
@@ -6280,8 +6306,6 @@ fn entity_packets_match_azalea() {
 /// reader agree on X and Y_ROT.
 #[test]
 fn teleport_relative_flags_are_a_big_endian_int() {
-    use pomme_protocol::entity::{self, EntityPacket};
-
     let mut raw = Vec::new();
     wire::write_varint(
         &mut raw,

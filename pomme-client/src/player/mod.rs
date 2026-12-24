@@ -292,8 +292,8 @@ pub struct LocalPlayer {
     pub was_forward_pressed: bool,
     pub was_shift_pressed: bool,
     pub in_water: bool,
-    /// In a boat that isn't under water, whose riders water doesn't touch.
-    pub afloat: bool,
+    /// The boat they sit in, which keeps them out of the water.
+    pub boat: Option<crate::physics::boat::Hull>,
     /// Vanilla `getFluidHeight(WATER)`: water surface height above the feet.
     pub fluid_height: f64,
     /// Vanilla `isInLava`, and `getFluidHeight(LAVA)`.
@@ -441,7 +441,7 @@ impl LocalPlayer {
             was_forward_pressed: false,
             was_shift_pressed: false,
             in_water: false,
-            afloat: false,
+            boat: None,
             fluid_height: 0.0,
             in_lava: false,
             lava_height: 0.0,
@@ -804,6 +804,15 @@ impl LocalPlayer {
         let height = self.height();
         const MARGIN: f64 = 0.001;
         let feet_y = self.position.y;
+        let mut bottom = feet_y + MARGIN;
+        if let Some(boat) = self.boat {
+            let within = self.bounding_box().deflate(MARGIN);
+            let protocol = crate::version::session_protocol();
+            match boat.wet_from(&within, kind, protocol) {
+                Some(wet_from) => bottom = wet_from,
+                None => return (0.0, glam::DVec3::ZERO),
+            }
+        }
         // Before 26.1 (`Entity.updateFluidHeightAndDoFluidPushing`) the depth
         // counted from the deflated box, from then on from the feet.
         let before_26 = crate::version::session_protocol() < 775;
@@ -815,7 +824,7 @@ impl LocalPlayer {
         };
         let x0 = (self.position.x - half_w + MARGIN).floor() as i32;
         let x1 = (self.position.x + half_w - MARGIN).ceil() as i32 - 1;
-        let y0 = (feet_y + MARGIN).floor() as i32;
+        let y0 = bottom.floor() as i32;
         let y1 = (feet_y + height - MARGIN).ceil() as i32 - 1;
         let z0 = (self.position.z - half_w + MARGIN).floor() as i32;
         let z1 = (self.position.z + half_w - MARGIN).ceil() as i32 - 1;
@@ -845,7 +854,7 @@ impl LocalPlayer {
                     } else {
                         f64::from(by) + f64::from(block_height)
                     };
-                    if fluid_top < feet_y + MARGIN {
+                    if fluid_top < bottom {
                         continue;
                     }
                     fluid_height = fluid_height.max(fluid_top - depth_from);
@@ -891,6 +900,10 @@ impl LocalPlayer {
         block_state_table: BlockStateTable,
         mid_move: bool,
     ) {
+        let eyes_dry = self.boat.is_some_and(|boat| {
+            let eye_y = self.position.y + f64::from(self.target_eye_height());
+            boat.covers_eyes(eye_y, crate::version::session_protocol())
+        });
         let (fluid_height, push) =
             self.fluid_contact(chunks, block_state_table, FluidKind::Water, 0.014);
         *self.velocity += push;
@@ -955,6 +968,10 @@ impl LocalPlayer {
             };
             eye_y <= f64::from(eye_block_y) + top
         };
+        if eyes_dry {
+            self.eyes_in_water = false;
+            self.eyes_in_lava = false;
+        }
     }
 
     fn update_swimming_state(

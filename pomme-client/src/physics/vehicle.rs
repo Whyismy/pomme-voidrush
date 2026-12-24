@@ -9,17 +9,24 @@ use glam::DVec3;
 use crate::entity::dimensions::EntityDimensions;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
+use crate::physics::boat::Hull;
 use crate::physics::collision::{
     CollisionWorld, find_supporting_block, no_collision, resolve_collision,
 };
-use crate::physics::movement::{DEG_TO_RAD, mth_cos, mth_sin};
+use crate::physics::movement::{
+    DEG_TO_RAD, Pushed, bubble_column_speed, cells_crossed, collided_axes, is_over,
+    limit_piston_movement, move_counts, mth_cos, mth_sin, restitute, speed_after_fall_on,
+};
 use crate::position::BlockPos;
-use crate::world::block::FluidKind;
+use crate::version::session_protocol;
+use crate::world::block::{BlockStateData, FluidKind};
 
 /// `Mth.EPSILON`, a float widened.
-const MTH_EPSILON: f64 = 1.0e-5_f32 as f64;
-/// The first protocol of the 26 versions.
-const PROTOCOL_26_1: i32 = 775;
+pub(crate) const MTH_EPSILON: f64 = 1.0e-5_f32 as f64;
+/// The protocols of the versions the rules changed in.
+pub const PROTOCOL_26_1: i32 = 775;
+pub const PROTOCOL_26_2: i32 = 776;
+pub const PROTOCOL_26_3: i32 = 777;
 /// What a water current adds to the speed a tick.
 const WATER_CURRENT: f64 = 0.014;
 /// And lava's, in most dimensions and where it is quick (`fast_lava`).
@@ -41,12 +48,15 @@ pub struct Contact {
     pub in_water: bool,
     pub water_height: f64,
     pub lava_height: f64,
+    /// `pistonDeltas` and `pistonDeltasGameTime`.
+    piston_deltas: [f64; 3],
+    piston_deltas_tick: u64,
 }
 
 /// How `checkFallDamage` goes for a body's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Falls {
-    /// `LivingEntity`: a dry one looks for water again once it moved.
+    /// `LivingEntity`: a dry one looks for fluids again once it moved.
     Living,
     /// `AbstractBoat`: notes how fast it fell.
     Boat,
@@ -68,6 +78,13 @@ pub struct Traits {
     pub weaving: bool,
     /// `canStandOnFluid` for lava: a strider.
     pub stands_on_lava: bool,
+    /// `getGravity`, and whether Slow Falling holds it down.
+    pub gravity: f64,
+    pub slow_falling: bool,
+    /// `getAirDrag` and `getEntityBounciness`, which a bounce answers to
+    /// from 26.2 on.
+    pub air_drag: f32,
+    pub bounciness: f64,
 }
 
 /// One `Entity.Movement`: from, to, and the move asked for where it was
@@ -83,6 +100,8 @@ pub struct Body {
     pub dims: EntityDimensions,
     pub traits: Traits,
     pub contact: Contact,
+    /// The boat it sits in.
+    pub hull: Option<Hull>,
     /// `AbstractBoat.lastYd`.
     pub last_yd: f64,
     /// Where the tick began (`oldPosition`).
@@ -99,73 +118,31 @@ pub struct Place<'a> {
     pub fast_lava: bool,
 }
 
-/// Where a vehicle is and which way it faces.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pose {
-    pub position: DVec3,
-    pub y_rot: f32,
-    pub x_rot: f32,
-}
+impl Pushed for Body {
+    fn aabb(&self) -> Aabb {
+        Body::aabb(self)
+    }
 
-/// `InterpolationHandler`: the few ticks a vehicle takes to where the server
-/// put it, what it does by itself meanwhile added to the way.
-#[derive(Clone, Debug, Default)]
-pub struct Glide {
-    steps: i32,
-    to: Option<Pose>,
-    /// Where the last step left it (`previousTickPosition` and `Rot`).
-    left: Option<Pose>,
-}
+    fn velocity(&mut self) -> &mut DVec3 {
+        &mut self.velocity
+    }
 
-impl Glide {
-    /// `interpolateTo`: `steps` ticks to `to` from `from`.
-    pub fn begin(&mut self, from: Pose, to: Pose, steps: i32) {
-        if self.goal() != Some(to) {
-            *self = Self {
-                steps,
-                to: Some(to),
-                left: Some(from),
-            };
+    fn stands_on(&self, pos: BlockPos, top: &Aabb) -> bool {
+        self.on_ground && (self.contact.support == Some(pos) || is_over(self.position, top))
+    }
+
+    fn push(&mut self, place: Place<'_>, delta: DVec3, tick: u64) {
+        let contact = &mut self.contact;
+        let (moved, at) = (&mut contact.piston_deltas, &mut contact.piston_deltas_tick);
+        let delta = limit_piston_movement(moved, at, delta, tick);
+        let from = self.position;
+        if delta != DVec3::ZERO {
+            self.let_loose();
+            self.move_by(place, delta);
         }
-    }
-
-    pub fn cancel(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Where it is on its way to, while it is.
-    pub fn goal(&self) -> Option<Pose> {
-        self.to.filter(|_| self.steps > 0)
-    }
-
-    /// `interpolate`: a tick further for a body of `dims` now at `at`.
-    pub fn step(&mut self, at: Pose, dims: EntityDimensions, world: CollisionWorld<'_>) -> Pose {
-        let Some(mut to) = self.goal() else {
-            self.cancel();
-            return at;
-        };
-        if let Some(left) = self.left {
-            let since = at.position - left.position;
-            let there = dims.make_bounding_box(to.position + since);
-            let ctx = CollisionContext::entity(at.position.y, false, false);
-            if no_collision(world, &there, &ctx) {
-                to.position += since;
-            }
-            to.y_rot += at.y_rot - left.y_rot;
-            to.x_rot += at.x_rot - left.x_rot;
-        }
-        let share = 1.0 / f64::from(self.steps);
-        let turn = |from: f32, by: f64| (f64::from(from) + share * by) as f32;
-        let y_off = f64::from(to.y_rot) - f64::from(at.y_rot);
-        let now = Pose {
-            position: at.position + (to.position - at.position) * share,
-            y_rot: turn(at.y_rot, (y_off + 180.0).rem_euclid(360.0) - 180.0),
-            x_rot: turn(at.x_rot, f64::from(to.x_rot) - f64::from(at.x_rot)),
-        };
-        self.steps -= 1;
-        self.to = Some(to);
-        self.left = Some(now);
-        now
+        // `moveEntityByPiston` has the blocks act on it at once.
+        self.movements.clear();
+        self.meet_blocks(place.world, vec![(from, self.position, None)]);
     }
 }
 
@@ -201,9 +178,55 @@ fn unit(v: DVec3) -> DVec3 {
     }
 }
 
-/// `Mth.equal`.
-fn mth_equal(a: f64, b: f64) -> bool {
-    (b - a).abs() < MTH_EPSILON
+/// What a current adds to a body's speed: `flow`, the sum of the `count`
+/// flows it touches, brought to `current` whatever their strength. Up to
+/// 1.21.11 (`Entity.updateFluidHeightAndDoFluidPushing`) any flow at all
+/// pushed; from 26.1 on (`EntityFluidInteraction`'s `applyCurrentTo`) not one
+/// next to nothing.
+fn current_push(flow: DVec3, count: u32, current: f64, at_rest: bool, protocol: i32) -> DVec3 {
+    /// A body at rest is always nudged at least this much.
+    const LEAST: f64 = 0.004_500_000_000_000_000_5;
+    let way = if protocol >= PROTOCOL_26_1 {
+        if flow.length_squared() < MTH_EPSILON {
+            return DVec3::ZERO;
+        }
+        flow
+    } else {
+        if flow == DVec3::ZERO {
+            return flow;
+        }
+        flow * (1.0 / f64::from(count))
+    };
+    let push = unit(way) * current;
+    if at_rest && push.length() < LEAST {
+        unit(push) * LEAST
+    } else {
+        push
+    }
+}
+
+/// How much of its fall the block under it throws back at a body, from 26.2
+/// on (`Entity.restituteMovementAfterCollisions`): none of one no faster than
+/// a tick's `gravity`, or on honey (`BlockTags.SUPPRESSES_BOUNCE`), and a
+/// fifth less of anything lifeless (`getBlockBounciness`).
+fn landing_lift(
+    under: &BlockStateData,
+    fall_y: f64,
+    gravity: f64,
+    bounciness: f64,
+    living: bool,
+    protocol: i32,
+) -> f64 {
+    let slow = if protocol >= PROTOCOL_26_3 {
+        -fall_y <= gravity
+    } else {
+        -fall_y < gravity
+    };
+    if slow || under.id() == "honey_block" {
+        return 0.0;
+    }
+    let block = under.bounce_restitution();
+    bounciness.max(f64::from(if living { block } else { block * 0.8 }))
 }
 
 /// The cells a box spans along one axis, as vanilla's `floor(min)..ceil(max)`.
@@ -262,6 +285,7 @@ impl Body {
             dims,
             traits,
             contact,
+            hull: None,
             last_yd: 0.0,
             old_position: position,
             movements: Vec::new(),
@@ -284,23 +308,40 @@ impl Body {
             .with_fall_distance(self.contact.fall_distance)
     }
 
-    /// `Entity.updateFluidHeightAndDoFluidPushing`: how deep the body is in
-    /// `kind`, `None` where it isn't, its current having pushed the body.
+    /// `getEffectiveGravity`.
+    pub fn gravity(&self) -> f64 {
+        if self.traits.slow_falling && self.velocity.y <= 0.0 {
+            self.traits.gravity.min(0.01)
+        } else {
+            self.traits.gravity
+        }
+    }
+
+    fn living(&self) -> bool {
+        self.traits.falls != Falls::Boat
+    }
+
+    /// `Entity.updateFluidHeightAndDoFluidPushing`, or from 26.1 on
+    /// `EntityFluidInteraction`: how deep the body is in `kind`, `None` where
+    /// it isn't, its current having pushed the body.
     fn touch_fluid(
         &mut self,
         world: CollisionWorld<'_>,
         kind: FluidKind,
         current: f64,
     ) -> Option<f64> {
-        let aabb = self.aabb().deflate(0.001);
-        // Before 26.1 (`EntityFluidInteraction`) the depth counted from the
-        // deflated box, and any current at all pushed.
-        let since_26 = crate::version::session_protocol() >= PROTOCOL_26_1;
-        let (floor, least_flow) = if since_26 {
-            (self.aabb().min.y, MTH_EPSILON)
+        let protocol = session_protocol();
+        let since_26 = protocol >= PROTOCOL_26_1;
+        let mut aabb = self.aabb().deflate(0.001);
+        // Before 26.1 the depth counted from the deflated box.
+        let floor = if since_26 {
+            self.aabb().min.y
         } else {
-            (aabb.min.y, 0.0)
+            aabb.min.y
         };
+        if let Some(hull) = self.hull {
+            aabb.min.y = hull.wet_from(&aabb, kind, protocol)?;
+        }
         let mut depth = 0.0_f64;
         let mut touched = false;
         let mut flow = DVec3::ZERO;
@@ -345,19 +386,8 @@ impl Body {
                 }
             }
         }
-        let length = flow.length();
-        if length > 0.0 && length >= least_flow {
-            let mut push = unit(flow * (1.0 / f64::from(count))) * current;
-            // A body at rest is always nudged at least this much.
-            const LEAST: f64 = 0.004_500_000_000_000_000_5;
-            if self.velocity.x.abs() < 0.003
-                && self.velocity.z.abs() < 0.003
-                && push.length() < LEAST
-            {
-                push = unit(push) * LEAST;
-            }
-            self.velocity += push;
-        }
+        let at_rest = self.velocity.x.abs() < 0.003 && self.velocity.z.abs() < 0.003;
+        self.velocity += current_push(flow, count, current, at_rest, protocol);
         touched.then_some(depth)
     }
 
@@ -371,16 +401,10 @@ impl Body {
         }
     }
 
-    /// `Entity.updateInWaterStateAndDoFluidPushing`, at the head of a tick.
-    /// `afloat`: it sits in a boat that isn't under water, which keeps it
-    /// dry.
-    pub fn touch_fluids(&mut self, place: Place<'_>, afloat: bool) {
-        self.contact.water_height = 0.0;
-        if afloat {
-            self.contact.in_water = false;
-        } else {
-            self.touch_water(place.world);
-        }
+    /// `Entity.updateInWaterStateAndDoFluidPushing`, or from 26.1 on
+    /// `updateFluidInteraction`.
+    fn touch_fluids(&mut self, place: Place<'_>) {
+        self.touch_water(place.world);
         let current = if place.fast_lava {
             FAST_LAVA_CURRENT
         } else {
@@ -389,6 +413,14 @@ impl Body {
         self.contact.lava_height = self
             .touch_fluid(place.world, FluidKind::Lava, current)
             .unwrap_or(0.0);
+    }
+
+    /// `Entity.baseTick`, as far as it moves the body.
+    pub fn base_tick(&mut self, place: Place<'_>) {
+        self.touch_fluids(place);
+        if self.in_lava() {
+            self.contact.fall_distance *= 0.5;
+        }
     }
 
     pub fn in_lava(&self) -> bool {
@@ -535,7 +567,8 @@ impl Body {
     }
 
     /// `checkFallDamage` for the body's kind, `fell` its move's rise.
-    fn fall(&mut self, world: CollisionWorld<'_>, fell: f64) {
+    fn fall(&mut self, place: Place<'_>, fell: f64) {
+        let world = place.world;
         match self.traits.falls {
             Falls::Never => return,
             Falls::Boat => {
@@ -551,7 +584,10 @@ impl Body {
                     self.contact.fall_distance = 0.0;
                     return;
                 }
-                if !self.contact.in_water {
+                // Before 26.1 it only looked for water.
+                if !self.contact.in_water && session_protocol() >= PROTOCOL_26_1 {
+                    self.touch_fluids(place);
+                } else if !self.contact.in_water {
                     self.touch_water(world);
                 }
                 if self.contact.in_water {
@@ -566,40 +602,77 @@ impl Body {
         }
     }
 
-    /// `Block.updateEntityMovementAfterFallOn`: most blocks stop a fall; a
-    /// slime block throws the body back as fast as it came and a bed two
-    /// thirds as fast, a boat a fifth slower than an animal. What rises keeps
-    /// its speed over either, vanilla's own quirk.
-    fn land_on(&mut self, id: &str) {
-        let bounce = match id {
-            "slime_block" => 1.0,
-            id if id.ends_with("_bed") => f64::from(0.66_f32),
-            _ => {
-                self.velocity.y = 0.0;
-                return;
+    /// What a move stopped on these axes leaves of the body's speed:
+    /// `Entity.restituteMovementAfterCollisions` from 26.2 on, before that
+    /// `Block.updateEntityMovementAfterFallOn`, whose bounces throw a boat
+    /// back a fifth slower than an animal. No mount holds a bounce down
+    /// (`isSuppressingBounce`): that takes the sneak key.
+    fn stop(&mut self, world: CollisionWorld<'_>, resolved_y: f64, [x, y, z]: [bool; 3]) {
+        if !(x || y || z) {
+            return;
+        }
+        let state = self.block_stood_on(world);
+        let under = world.block_state_table.block_state_data(state);
+        let protocol = session_protocol();
+        if protocol >= PROTOCOL_26_2 {
+            let bounciness = self.traits.bounciness;
+            let (fall_y, gravity) = (self.velocity.y, self.gravity());
+            let lift = if self.on_ground {
+                let living = self.living();
+                landing_lift(under, fall_y, gravity, bounciness, living, protocol)
+            } else {
+                bounciness
+            };
+            self.velocity = restitute(
+                self.velocity,
+                resolved_y,
+                [x, y, z],
+                bounciness,
+                lift,
+                gravity,
+                f64::from(self.traits.air_drag),
+            );
+            return;
+        }
+        if x {
+            self.velocity.x = 0.0;
+        }
+        if z {
+            self.velocity.z = 0.0;
+        }
+        if y {
+            let falls = self.velocity.y < 0.0;
+            self.velocity.y = speed_after_fall_on(under.id(), self.velocity.y, false);
+            if falls && !self.living() {
+                self.velocity.y *= 0.8;
             }
-        };
-        let share = if self.traits.falls == Falls::Boat {
-            0.8
-        } else {
-            1.0
-        };
-        if self.velocity.y < 0.0 {
-            self.velocity.y = -self.velocity.y * bounce * share;
         }
     }
 
     /// `Entity.move`, by the body's own speed.
-    // TODO: 26.2's `restituteMovementAfterCollisions` in place of `land_on`,
-    // and 26.3's step over solid entities.
     pub fn move_by_speed(&mut self, place: Place<'_>) {
-        let world = place.world;
-        let mut wanted = self.velocity;
-        if self.contact.stuck.length_squared() > 1.0e-7 {
-            wanted *= self.contact.stuck;
+        let (wanted, stuck) = (self.velocity, self.contact.stuck);
+        if self.let_loose() {
+            self.move_by(place, wanted * stuck);
+        } else {
+            self.move_by(place, wanted);
+        }
+    }
+
+    /// Ends the hold of what the body is stuck in, which stops it; whether
+    /// anything held it.
+    fn let_loose(&mut self) -> bool {
+        let held = self.contact.stuck.length_squared() > 1.0e-7;
+        if held {
             self.contact.stuck = DVec3::ZERO;
             self.velocity = DVec3::ZERO;
         }
+        held
+    }
+
+    /// The rest of `Entity.move`, by `wanted`.
+    fn move_by(&mut self, place: Place<'_>, wanted: DVec3) {
+        let world = place.world;
         let aabb = self.aabb();
         let mut others = world.entities.to_vec();
         let reach = aabb
@@ -617,30 +690,18 @@ impl Body {
             self.on_ground,
             &self.collision_context(),
         );
-        // A move too short to matter leaves the body where it is.
-        let length = moved.length_squared();
-        if length > 1.0e-7 || wanted.length_squared() - length < 1.0e-7 {
+        if move_counts(wanted, moved) {
             let from = self.position;
             self.position += moved;
             self.movements.push((from, self.position, Some(wanted)));
         }
-        let x = !mth_equal(wanted.x, moved.x);
-        let z = !mth_equal(wanted.z, moved.z);
-        let y = wanted.y != moved.y;
+        let collided = collided_axes(wanted, moved);
+        let [x, y, z] = collided;
         self.horizontal_collision = x || z;
         self.on_ground = y && wanted.y < 0.0;
         self.find_support(world, moved);
-        let under = block_id(world, self.block_stood_on(world));
-        self.fall(world, moved.y);
-        if x {
-            self.velocity.x = 0.0;
-        }
-        if z {
-            self.velocity.z = 0.0;
-        }
-        if y {
-            self.land_on(under);
-        }
+        self.fall(place, moved.y);
+        self.stop(world, moved.y, collided);
         let factor = f64::from(self.speed_factor(world));
         self.velocity.x *= factor;
         self.velocity.z *= factor;
@@ -670,9 +731,8 @@ impl Body {
         true
     }
 
-    /// `Entity.applyEffectsFromBlocks`: slime slows what walks on it, and
-    /// every block the body passed since the last time does what it does to
-    /// what's inside it (`checkInsideBlocks`).
+    /// `Entity.applyEffectsFromBlocks`, for all the body did since the last
+    /// time.
     pub fn apply_block_effects(&mut self, world: CollisionWorld<'_>) {
         let mut movements = std::mem::take(&mut self.movements);
         match movements.last() {
@@ -682,6 +742,13 @@ impl Body {
             }
             Some(_) => {}
         }
+        self.meet_blocks(world, movements);
+    }
+
+    /// Slime slows what walks on it, and every block the body passed on its
+    /// `movements` does what it does to what's inside it
+    /// (`checkInsideBlocks`).
+    fn meet_blocks(&mut self, world: CollisionWorld<'_>, movements: Vec<Movement>) {
         if self.on_ground && block_id(world, self.block_stood_on(world)) == "slime_block" {
             let speed = self.velocity.y.abs();
             if speed < 0.1 {
@@ -692,78 +759,11 @@ impl Body {
         }
         let mut met: Vec<[i32; 3]> = Vec::new();
         for (from, to, wanted) in movements {
-            let mut at = from;
-            let way = to - from;
-            let legs = match wanted {
-                // `Direction.axisStepOrder`: down first, then the longer way.
-                Some(wanted) if way.length_squared() > 0.0 => {
-                    let (x, y, z) = (
-                        DVec3::new(way.x, 0.0, 0.0),
-                        DVec3::new(0.0, way.y, 0.0),
-                        DVec3::new(0.0, 0.0, way.z),
-                    );
-                    if wanted.x.abs() < wanted.z.abs() {
-                        vec![y, z, x]
-                    } else {
-                        vec![y, x, z]
-                    }
-                }
-                _ => vec![way],
-            };
-            for leg in legs {
-                if wanted.is_some() && leg == DVec3::ZERO && way != DVec3::ZERO {
-                    continue;
-                }
-                let next = at + leg;
-                self.pass_blocks(world, at, next, &mut met);
-                at = next;
-            }
-        }
-    }
-
-    /// What the blocks between two places do to the body, each once.
-    fn pass_blocks(
-        &mut self,
-        world: CollisionWorld<'_>,
-        from: DVec3,
-        to: DVec3,
-        met: &mut Vec<[i32; 3]>,
-    ) {
-        let end = self.dims.make_bounding_box(to).deflate(MTH_EPSILON);
-        let way = to - from;
-        // A move along one axis sweeps a box; a slanted one is walked.
-        let straight = [way.x, way.y, way.z].iter().filter(|d| **d != 0.0).count() < 2;
-        let steps = if way.length_squared() < f64::from(1.0e-5_f32 * 1.0e-5_f32) {
-            0
-        } else if straight {
-            1
-        } else {
-            (way.length() / 0.25).ceil().min(64.0) as usize
-        };
-        let long = way.length_squared() > 0.999_990_000_002_526_f64.powi(2);
-        for step in (0..=steps).rev() {
-            let swept = if straight && steps > 0 {
-                if step == 0 {
-                    break;
-                }
-                end.minmax(&end.offset(-way))
-            } else if steps == 0 {
-                end
-            } else {
-                end.offset(-way * (step as f64 / steps as f64))
-            };
-            let min = swept.min.floor().as_ivec3();
-            let max = swept.max.floor().as_ivec3();
-            for x in min.x..=max.x {
-                for y in min.y..=max.y {
-                    for z in min.z..=max.z {
-                        if met.contains(&[x, y, z]) {
-                            continue;
-                        }
-                        met.push([x, y, z]);
-                        let inside = long || Aabb::block(x, y, z).intersects(&end);
-                        self.inside_block(world, BlockPos::new(x, y, z), inside);
-                    }
+            let end = self.dims.make_bounding_box(to);
+            for (cell, inside) in cells_crossed(&end, from - to, wanted) {
+                if !met.contains(&cell) {
+                    met.push(cell);
+                    self.inside_block(world, BlockPos::new(cell[0], cell[1], cell[2]), inside);
                 }
             }
         }
@@ -774,7 +774,7 @@ impl Body {
     fn inside_block(&mut self, world: CollisionWorld<'_>, pos: BlockPos, inside: bool) {
         let table = world.block_state_table;
         let data = table.block_state_data(state_at(world, pos));
-        let living = self.traits.falls != Falls::Boat;
+        let living = self.living();
         let stuck = match data.id() {
             "cobweb" if self.traits.weaving => DVec3::new(0.5, 0.25, 0.5),
             "cobweb" => DVec3::new(0.25, f64::from(0.05_f32), 0.25),
@@ -795,16 +795,11 @@ impl Body {
                     || above.collision_boxes().is_some_and(<[_]>::is_empty))
                     && above.fluid().amount == 0;
                 let down = data.properties().get("drag") == Some("true");
-                let y = self.velocity.y;
-                // `AbstractBoat.onAboveBubbleColumn` leaves the boat's speed
-                // to the server.
-                self.velocity.y = match (open, down) {
-                    (true, _) if !living => y,
-                    (true, true) => (y - 0.03).max(-0.9),
-                    (true, false) => (y + 0.1).min(1.8),
-                    (false, true) => (y - 0.03).max(-0.3),
-                    (false, false) => (y + 0.06).min(0.7),
-                };
+                // `AbstractBoat.onAboveBubbleColumn` only shakes a boat on
+                // top of one: the server has it launched or pulled under.
+                if living || !open {
+                    self.velocity.y = bubble_column_speed(self.velocity.y, down, open);
+                }
                 if !open {
                     self.contact.fall_distance = 0.0;
                 }
@@ -863,4 +858,51 @@ pub(super) fn relative_push(input: DVec3, speed: f32, y_rot: f32) -> DVec3 {
         along.y,
         along.z * cos + along.x * sin,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::BlockStateTable;
+
+    /// Currents push alike whatever their strength; next to none pushed as
+    /// hard as any up to 1.21.11, and doesn't push at all from 26.1 on.
+    #[test]
+    fn a_current_pushes_the_same_whatever_its_strength() {
+        let flow = DVec3::new(1.8, 0.0, 0.0);
+        for protocol in [774, PROTOCOL_26_1, PROTOCOL_26_3] {
+            let push = current_push(flow, 2, WATER_CURRENT, false, protocol);
+            assert!((push.x - WATER_CURRENT).abs() < 1.0e-12);
+        }
+        let trickle = DVec3::new(1.0e-3, 0.0, 0.0);
+        assert!(current_push(trickle, 1, WATER_CURRENT, false, 774).x > 0.0139);
+        assert_eq!(
+            current_push(trickle, 1, WATER_CURRENT, false, PROTOCOL_26_1),
+            DVec3::ZERO
+        );
+        // What lies still is nudged harder than slow lava would.
+        let nudge = current_push(flow, 2, LAVA_CURRENT, true, PROTOCOL_26_3);
+        assert!((nudge.x - 0.0045).abs() < 1.0e-12);
+    }
+
+    /// Slime throws all of a fall back at a horse and four fifths at a boat,
+    /// honey nothing. What falls no faster than a tick's gravity stays down,
+    /// from 26.3 on one falling exactly that fast too.
+    #[test]
+    fn a_landing_bounces_by_the_block() {
+        let table = BlockStateTable::native();
+        let lift = |id: &str, fall_y, bounciness, living, protocol| {
+            let block = table.block_state_data(table.find_state(id, &[]));
+            landing_lift(block, fall_y, 0.08, bounciness, living, protocol)
+        };
+        assert_eq!(lift("slime_block", -0.5, 0.0, true, PROTOCOL_26_2), 1.0);
+        let boat = lift("slime_block", -0.5, 0.0, false, PROTOCOL_26_2);
+        assert_eq!(boat, f64::from(0.8_f32));
+        assert_eq!(lift("stone", -0.5, 0.0, true, PROTOCOL_26_2), 0.0);
+        assert_eq!(lift("stone", -0.5, 0.3, true, PROTOCOL_26_2), 0.3);
+        assert_eq!(lift("honey_block", -0.5, 0.3, true, PROTOCOL_26_2), 0.0);
+        assert_eq!(lift("slime_block", -0.07, 0.0, true, PROTOCOL_26_2), 0.0);
+        assert_eq!(lift("slime_block", -0.08, 0.0, true, PROTOCOL_26_2), 1.0);
+        assert_eq!(lift("slime_block", -0.08, 0.0, true, PROTOCOL_26_3), 0.0);
+    }
 }

@@ -1,4 +1,4 @@
-//! A mount driven by its rider's client, as vanilla's is: the mount is
+//! The mounts. One driven by its rider's client, as vanilla's is, is
 //! `isLocalInstanceAuthoritative` for the player in its saddle, so the server
 //! stops moving it and waits for the client's `move_vehicle`.
 //! `LivingEntity.travelRidden` and the travelling under it, with what each
@@ -12,11 +12,15 @@ use crate::attribute::AttributeKind;
 use crate::entity::components::LookDirection;
 use crate::entity::{LivingEntity, is_equine, is_llama, wrap_degrees};
 use crate::mob_effect::ActiveMobEffects;
-use crate::physics::collision::CollisionWorld;
-use crate::physics::movement::{DEG_TO_RAD, look_angle, mth_cos, mth_sin, vanilla_yaw_sin_cos};
-use crate::physics::vehicle::{
-    Body, Contact, Falls, Glide, Place, Pose, Traits, relative_push, turned,
+use crate::physics::boat::Hull;
+use crate::physics::movement::{
+    DEG_TO_RAD, look_angle, modified_friction, mth_cos, mth_sin, vanilla_yaw_sin_cos,
 };
+use crate::physics::vehicle::{
+    Body, Contact, Falls, PROTOCOL_26_1, PROTOCOL_26_2, PROTOCOL_26_3, Place, Traits,
+    relative_push, turned,
+};
+use crate::version::session_protocol;
 use crate::world::block::{BlockTags, FluidKind};
 
 /// `AbstractHorse.standIfPossible`: how long a horse rears.
@@ -59,10 +63,10 @@ pub struct Mount {
     cold: bool,
     /// `HappyGhast.STAYS_STILL`.
     stays_still: bool,
+    /// `Entity.DATA_NO_GRAVITY`.
+    no_gravity: bool,
     /// The effects the server tells the mount's riders of.
     pub effects: ActiveMobEffects,
-    /// The way to where the server put it while its rider drives.
-    pub glide: Glide,
 }
 
 /// The mount's own synched data, by what it sets.
@@ -73,6 +77,7 @@ pub enum MountData {
     Boost(i32),
     Cold(bool),
     StaysStill(bool),
+    NoGravity(bool),
 }
 
 /// The rider as its mount finds it: the keys after the last tick and the
@@ -93,8 +98,12 @@ pub struct Ride<'a> {
     pub place: Place<'a>,
     pub tags: &'a BlockTags,
     pub game_time: i64,
-    /// It sits in a boat that isn't under water.
-    pub afloat: bool,
+    /// Whether this client moves the mount.
+    pub driven: bool,
+    /// The boat it sits in.
+    pub boat: Option<Hull>,
+    /// Whether the strider it sits on is cold, if it sits on one.
+    pub strider: Option<bool>,
 }
 
 pub fn is_camel(kind: EntityKind) -> bool {
@@ -103,6 +112,16 @@ pub fn is_camel(kind: EntityKind) -> bool {
 
 pub fn is_nautilus(kind: EntityKind) -> bool {
     matches!(kind, EntityKind::Nautilus | EntityKind::ZombieNautilus)
+}
+
+/// The mobs a player can drive.
+pub fn is_mount(kind: EntityKind) -> bool {
+    crate::entity::is_abstract_horse(kind)
+        || is_nautilus(kind)
+        || matches!(
+            kind,
+            EntityKind::Pig | EntityKind::Strider | EntityKind::HappyGhast
+        )
 }
 
 /// `EntityTypeTags.CAN_FLOAT_WHILE_RIDDEN`.
@@ -162,7 +181,13 @@ impl Mount {
             }
             MountData::Cold(cold) => self.cold = cold,
             MountData::StaysStill(still) => self.stays_still = still,
+            MountData::NoGravity(floats) => self.no_gravity = floats,
         }
+    }
+
+    /// `resetFallDistance`.
+    pub fn land(&mut self) {
+        self.contact.fall_distance = 0.0;
     }
 
     /// `Camel.isCamelSitting`.
@@ -283,54 +308,109 @@ fn attribute(mount: &LivingEntity, kind: AttributeKind) -> f64 {
         (AttributeKind::StepHeight, _) => 0.6,
         (AttributeKind::FlyingSpeed, _) => 0.05,
         (AttributeKind::Gravity, _) => 0.08,
+        (AttributeKind::FrictionModifier | AttributeKind::AirDragModifier, _) => 1.0,
         _ => 0.0,
     };
     mount.attributes.value(kind).unwrap_or(default)
 }
 
-fn traits(mount: &LivingEntity) -> Traits {
+/// `friction` under the mount's attribute `modifier`, which came with 26.2.
+fn friction_under(mount: &LivingEntity, friction: f32, modifier: AttributeKind) -> f32 {
+    modified_friction(friction, attribute(mount, modifier))
+}
+
+/// `steered`: a player has the reins.
+fn traits(mount: &LivingEntity, steered: bool) -> Traits {
     let kind = mount.entity_type;
+    let step = attribute(mount, AttributeKind::StepHeight) as f32;
     Traits {
         falls: if kind == EntityKind::HappyGhast {
             Falls::Never
         } else {
             Falls::Living
         },
-        // `maxUpStep` under a player's hand.
-        step: (attribute(mount, AttributeKind::StepHeight) as f32).max(1.0),
+        // `LivingEntity.maxUpStep`.
+        step: if steered { step.max(1.0) } else { step },
         drifts: !is_nautilus(kind),
         efficiency: attribute(mount, AttributeKind::MovementEfficiency) as f32,
         weaving: mount.mount.effects.has("weaving"),
         stands_on_lava: kind == EntityKind::Strider,
+        gravity: if mount.mount.no_gravity {
+            0.0
+        } else {
+            attribute(mount, AttributeKind::Gravity)
+        },
+        slow_falling: mount.mount.effects.has("slow_falling"),
+        air_drag: friction_under(mount, 0.98, AttributeKind::AirDragModifier),
+        bounciness: attribute(mount, AttributeKind::Bounciness),
     }
 }
 
-/// One tick of the mount under its rider: `LivingEntity.tick` as far as it
-/// moves the mount, then what the mount's own kind adds.
-pub fn tick(mount: &mut LivingEntity, rider: &Rider, ride: Ride<'_>) {
-    mount.prev_position = mount.position;
-    mount.prev_look_dir = mount.look_dir;
-    mount.prev_body_y_rot_deg = mount.body_y_rot_deg;
-    mount.prev_head_y_rot_deg = mount.head_y_rot_deg;
-    mount.mount.effects.tick();
-
-    let kind = mount.entity_type;
-    let place = ride.place;
-    let world = place.world;
+/// The mount as a body to be moved, until it is `put_back`.
+fn body(mount: &mut LivingEntity, steered: bool, boat: Option<Hull>) -> Body {
     let mut body = Body::new(
         *mount.position,
         mount.velocity,
         mount.on_ground,
         crate::entity::living_entity_dimensions(mount),
-        traits(mount),
+        traits(mount, steered),
         std::mem::take(&mut mount.mount.contact),
     );
+    body.hull = boat;
+    body
+}
+
+fn put_back(mount: &mut LivingEntity, body: Body) {
+    mount.position = body.position.into();
+    mount.velocity = body.velocity;
+    mount.on_ground = body.on_ground;
+    mount.mount.contact = body.contact;
+}
+
+/// Something beside its own tick moves the mount, which sits in `boat`.
+pub fn moved_by(
+    mount: &mut LivingEntity,
+    steered: bool,
+    boat: Option<Hull>,
+    act: impl FnOnce(&mut Body),
+) {
+    let mut body = body(mount, steered, boat);
+    act(&mut body);
+    put_back(mount, body);
+}
+
+/// One tick of a mount: `LivingEntity.tick` as far as it moves it, then what
+/// the mount's own kind adds. It goes on toward where the server put it and
+/// turns with the player at its reins, `rider`; if this client moves it, it
+/// goes where they want.
+pub fn tick(mount: &mut LivingEntity, rider: Option<&Rider>, ride: Ride<'_>) {
+    mount.begin_tick();
+    mount.mount.effects.tick();
+
+    let kind = mount.entity_type;
+    let place = ride.place;
+    let world = place.world;
+    let mut body = body(mount, rider.is_some(), ride.boat);
+    let glide = |mount: &mut LivingEntity, body: &mut Body| {
+        let glides = mount.tick_glide(world);
+        body.position = *mount.position;
+        glides
+    };
+    // From 26.3 on (`Entity.commonTick`) before anything else in the tick.
+    let first = (session_protocol() >= PROTOCOL_26_3).then(|| glide(mount, &mut body));
     if kind == EntityKind::Strider && !mount.no_ai {
         warm_up(mount, &body, ride);
     }
 
-    body.touch_fluids(place, ride.afloat);
-    body.position = glide(mount, &body, world);
+    body.base_tick(place);
+    let glides = first.unwrap_or_else(|| glide(mount, &mut body));
+    if !ride.driven && !glides {
+        body.velocity *= 0.98;
+    }
+    mount.turn_head();
+    if body.traits.slow_falling || mount.mount.effects.has("levitation") {
+        body.contact.fall_distance = 0.0;
+    }
     // `aiStep` drops what's too small to see.
     for v in [
         &mut body.velocity.x,
@@ -341,23 +421,29 @@ pub fn tick(mount: &mut LivingEntity, rider: &Rider, ride: Ride<'_>) {
             *v = 0.0;
         }
     }
-    if mount.health > 0.0 {
+    if let Some(rider) = rider.filter(|_| mount.health > 0.0) {
+        // `LivingEntity.travelRidden`.
         let input = ridden_input(mount, rider, ride.game_time);
-        tick_ridden(mount, &mut body, rider, input, place, ride.game_time);
-        let speed = ridden_speed(mount, rider, &body);
-        travel(mount, &mut body, input, speed, ride);
-    } else if !mount.no_ai {
+        tick_ridden(mount, &mut body, rider, input, ride);
+        if ride.driven {
+            let speed = ridden_speed(mount, rider, &body);
+            travel(mount, &mut body, input, speed, ride);
+        } else {
+            body.velocity = DVec3::ZERO;
+        }
+    } else if ride.driven && !mount.no_ai {
+        // TODO: the `travel` of what flies or swims, under a mount the player
+        // steers.
         travel(mount, &mut body, DVec3::ZERO, 0.0, ride);
     }
-    body.apply_block_effects(world);
+    if ride.driven {
+        body.apply_block_effects(world);
+    }
 
     if kind == EntityKind::Strider && body.in_lava() {
         float_strider(&mut body, place);
     }
-    mount.position = body.position.into();
-    mount.velocity = body.velocity;
-    mount.on_ground = body.on_ground;
-    mount.mount.contact = body.contact;
+    put_back(mount, body);
     count_down(mount);
     if is_camel(kind) && mount.mount.sits() && mount.mount.contact.in_water {
         // `standUpInstantly`.
@@ -379,7 +465,8 @@ fn warm_up(mount: &mut LivingEntity, body: &Body, ride: Ride<'_>) {
     let warm = warm(world.chunks.get_block_state(at.x, at.y, at.z))
         || warm(body.block_stood_on(world))
         || body.in_lava();
-    mount.mount.cold = !warm;
+    let cold = shivers(warm, ride.strider, session_protocol());
+    mount.mount.cold = cold;
     mount.attributes.set_modifier(
         AttributeKind::MovementSpeed,
         crate::attribute::AttributeModifier {
@@ -387,26 +474,24 @@ fn warm_up(mount: &mut LivingEntity, body: &Body, ride: Ride<'_>) {
             amount: f64::from(-0.34_f32),
             operation: crate::attribute::AttributeModifierOperation::MultipliedBase,
         },
-        !warm,
+        cold,
     );
 }
 
-/// This client moves the mount from now on: it still gets to where the server
-/// was moving it.
-pub fn take_over(mount: &mut LivingEntity) {
-    if let Some((position, look, steps)) = mount.take_interpolation() {
-        let from = Pose {
-            position: *mount.position,
-            y_rot: mount.look_dir.y_rot_deg(),
-            x_rot: mount.look_dir.x_rot_deg(),
-        };
-        let to = Pose {
-            position,
-            y_rot: look.y_rot_deg(),
-            x_rot: look.x_rot_deg(),
-        };
-        mount.mount.glide.begin(from, to, steps);
+/// Whether a strider is cold that is `warm` by itself or not, and that sits on
+/// one that is cold or isn't, if on any (`Strider.tick`): from 26.1 on it
+/// shares the warmth of that one, before it caught its cold.
+fn shivers(warm: bool, below: Option<bool>, protocol: i32) -> bool {
+    if protocol >= PROTOCOL_26_1 {
+        !warm && below != Some(false)
+    } else {
+        !warm || below == Some(true)
     }
+}
+
+/// Whether `mount` is cold (`Strider.isSuffocating`), if it is a strider.
+pub fn strider_is_cold(mount: &LivingEntity) -> Option<bool> {
+    (mount.entity_type == EntityKind::Strider).then_some(mount.mount.cold)
 }
 
 /// `HappyGhast.canBeCollidedWith`: whether the ghast is in the way of `mover`,
@@ -414,18 +499,6 @@ pub fn take_over(mount: &mut LivingEntity) {
 pub fn blocks_way(ghast: &LivingEntity, mover: Option<&LivingEntity>) -> bool {
     let kin = mover.is_some_and(|e| e.entity_type == EntityKind::HappyGhast);
     !ghast.is_baby && (kin && !ghast.passengers.is_empty() || ghast.mount.stays_still)
-}
-
-/// What is left of the way to where the server last put the mount.
-fn glide(mount: &mut LivingEntity, body: &Body, world: CollisionWorld<'_>) -> DVec3 {
-    let at = Pose {
-        position: body.position,
-        y_rot: mount.look_dir.y_rot_deg(),
-        x_rot: mount.look_dir.x_rot_deg(),
-    };
-    let now = mount.mount.glide.step(at, body.dims, world);
-    mount.look_dir = LookDirection::new(now.y_rot, now.x_rot);
-    now.position
 }
 
 /// Each mount's `getRiddenInput`: what its rider's keys ask of it, as left,
@@ -485,35 +558,34 @@ fn tick_ridden(
     body: &mut Body,
     rider: &Rider,
     input: DVec3,
-    place: Place<'_>,
-    game_time: i64,
+    ride: Ride<'_>,
 ) {
     let kind = mount.entity_type;
-    let (rider_y, rider_x) = (rider.look.y_rot_deg(), rider.look.x_rot_deg());
+    let game_time = ride.game_time;
+    let (rider_y, rider_x) = (rider.look.y_rot_deg(), rider.look.x_rot_deg() * 0.5);
     let y_rot = mount.look_dir.y_rot_deg();
-    let look = match kind {
+    let after = |share| y_rot + wrap_degrees(rider_y - y_rot) * share;
+    let (y_rot, x_rot) = match kind {
         // They turn after their rider, not with them.
-        EntityKind::HappyGhast => {
-            LookDirection::new(y_rot + wrap_degrees(rider_y - y_rot) * 0.08, rider_x * 0.5)
-        }
-        k if is_nautilus(k) => {
-            LookDirection::new(y_rot + wrap_degrees(rider_y - y_rot) * 0.5, rider_x * 0.5)
-        }
-        k if is_camel(k) && mount.mount.refuses(game_time) => mount.look_dir,
-        _ => LookDirection::new(rider_y, rider_x * 0.5),
+        EntityKind::HappyGhast => (after(0.08), rider_x),
+        k if is_nautilus(k) => (after(0.5), rider_x),
+        k if is_camel(k) && mount.mount.refuses(game_time) => (y_rot, mount.look_dir.x_rot_deg()),
+        _ => (rider_y % 360.0, rider_x),
     };
-    mount.look_dir = look;
-    mount.body_y_rot_deg = look.y_rot_deg();
-    mount.head_y_rot_deg = look.y_rot_deg();
+    // It faces there for the whole tick (`yRotO`).
+    mount.look_dir = LookDirection::new(y_rot % 360.0, x_rot);
+    mount.prev_look_dir = LookDirection::new(y_rot, mount.prev_look_dir.x_rot_deg());
+    mount.body_y_rot_deg = y_rot;
+    mount.head_y_rot_deg = y_rot;
     if matches!(kind, EntityKind::Pig | EntityKind::Strider) {
         mount.mount.tick_boost();
         return;
     }
 
-    if is_nautilus(kind) || body.on_ground {
+    if ride.driven && (is_nautilus(kind) || body.on_ground) {
         let scale = std::mem::take(&mut mount.mount.jump_pending);
         if scale > 0.0 {
-            jump(mount, body, rider, input, scale, place);
+            jump(mount, body, rider, input, scale, ride.place);
         }
     }
     if is_camel(kind)
@@ -601,16 +673,6 @@ fn ridden_speed(mount: &LivingEntity, rider: &Rider, body: &Body) -> f32 {
     }
 }
 
-/// `LivingEntity.getEffectiveGravity`.
-fn effective_gravity(mount: &LivingEntity, velocity_y: f64) -> f64 {
-    let gravity = attribute(mount, AttributeKind::Gravity);
-    if velocity_y <= 0.0 && mount.mount.effects.has("slow_falling") {
-        gravity.min(0.01)
-    } else {
-        gravity
-    }
-}
-
 /// `LivingEntity.travel`, or the mount's own.
 fn travel(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32, ride: Ride<'_>) {
     let kind = mount.entity_type;
@@ -679,17 +741,23 @@ fn on_climbable(mount: &LivingEntity, body: &Body, ride: Ride<'_>) -> bool {
 }
 
 /// `LivingEntity.travelInAir`.
-// TODO: 26.2's `friction_modifier` and `air_drag_modifier` attributes.
 fn travel_in_air(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32, ride: Ride<'_>) {
     let place = ride.place;
-    let grip = body.ground_friction(place.world);
-    let drag = f64::from(grip * 0.91);
-    // `getFrictionInfluencedSpeed`; in the air a mount under a player's hand
-    // has a tenth of its speed (`getFlyingSpeed`).
-    let accel = if body.on_ground {
+    let mut grip = 1.0;
+    if body.on_ground {
+        grip = body.ground_friction(place.world);
+        grip = friction_under(mount, grip, AttributeKind::FrictionModifier);
+    }
+    let drag = f64::from(grip * friction_under(mount, 0.91, AttributeKind::AirDragModifier));
+    // `getFrictionInfluencedSpeed`: only 26.2's attribute makes ground grippier
+    // than 0.6. In the air a mount under a player's hand has a tenth of its
+    // speed (`getFlyingSpeed`).
+    let accel = if !body.on_ground {
+        speed * 0.1
+    } else if f64::from(grip) > 0.6 {
         speed * (0.216_000_02 / (grip * grip * grip))
     } else {
-        speed * 0.1
+        speed
     };
     body.velocity += relative_push(input, accel, mount.look_dir.y_rot_deg());
     if on_climbable(mount, body, ride) {
@@ -707,11 +775,11 @@ fn travel_in_air(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32
     }
     y = match mount.mount.effects.amplifier(crate::mob_effect::LEVITATION) {
         Some(level) => y + (0.05 * f64::from(level + 1) - y) * 0.2,
-        None => y - effective_gravity(mount, body.velocity.y),
+        None => y - body.gravity(),
     };
     body.velocity = DVec3::new(
         body.velocity.x * drag,
-        y * f64::from(0.98_f32),
+        y * f64::from(body.traits.air_drag),
         body.velocity.z * drag,
     );
 }
@@ -758,7 +826,7 @@ fn travel_in_water(
     }
     let falling = body.velocity.y <= 0.0;
     let from_y = body.position.y;
-    let gravity = effective_gravity(mount, body.velocity.y);
+    let gravity = body.gravity();
     let mut slow = if kind == EntityKind::SkeletonHorse {
         0.96_f32
     } else {
@@ -790,11 +858,10 @@ fn travel_in_water(
 }
 
 /// `LivingEntity.travelInLava`.
-// TODO: 26.3 floats in lava too (`floatInLiquidWhileRidden`).
 fn travel_in_lava(mount: &LivingEntity, body: &mut Body, input: DVec3, ride: Ride<'_>) {
     let falling = body.velocity.y <= 0.0;
     let from_y = body.position.y;
-    let gravity = effective_gravity(mount, body.velocity.y);
+    let gravity = body.gravity();
     body.velocity += relative_push(input, 0.02, mount.look_dir.y_rot_deg());
     body.move_by_speed(ride.place);
     if body.contact.lava_height <= FLUID_JUMP_THRESHOLD {
@@ -838,14 +905,13 @@ pub fn seat(
     let kind = mount.entity_type;
     let y_rot = mount.look_dir.y_rot_deg();
     let size = crate::entity::entity_scale(mount) * if mount.is_baby { 0.5 } else { 1.0 };
-    let height = crate::entity::passenger_attachment_height(mount);
+    let on_top = crate::entity::passenger_attachment(mount);
     let point = match kind {
         EntityKind::HappyGhast => {
             // Its four seats, the last for whoever is over.
             let (x, z) = [(0.0, 1.7), (-1.7, 0.0), (0.0, -1.7), (1.7, 0.0)][index.min(3)];
-            DVec3::new(x * f64::from(size), height, z * f64::from(size))
+            on_top + DVec3::new(x * f64::from(size), 0.0, z * f64::from(size))
         }
-        k if is_llama(k) => DVec3::new(0.0, height, -0.3 * f64::from(size)),
         k if is_camel(k) => {
             let mut ahead = if riders > 1 && index > 0 {
                 -0.7
@@ -862,9 +928,9 @@ pub fn seat(
             // It rocks as it walks.
             let pace = mount.walk_anim_speed.min(0.25);
             let bob = 0.12 * mth_cos(mount.walk_anim_pos * 1.5) * 2.0 * pace;
-            DVec3::new(0.0, height + f64::from(bob * size), 0.0)
+            on_top + DVec3::new(0.0, f64::from(bob * size), 0.0)
         }
-        _ => DVec3::new(0.0, height, 0.0),
+        _ => on_top,
     };
     let mut seat = turned(point, y_rot);
     if is_equine(&kind) {
@@ -883,8 +949,13 @@ pub fn seat(
 /// it sits down and gets up, the front seat before the back one.
 fn camel_seat_height(mount: &LivingEntity, front: bool, size: f32, game_time: i64) -> f64 {
     let state = &mount.mount;
-    let dims = crate::entity::living_entity_dimensions(mount);
-    let mut seat = f64::from(dims.height - 0.375 * size);
+    let height = crate::entity::living_entity_dimensions(mount).height;
+    // From 26.2 on as far under its back whatever its size.
+    let mut seat = if session_protocol() >= PROTOCOL_26_2 {
+        f64::from(height) - if mount.is_baby { 0.09375 } else { 0.375 }
+    } else {
+        f64::from(height - 0.375 * size)
+    };
     let drop = size * CAMEL_SITTING_DROP;
     let folded = drop - size * 0.2;
     let sunk = drop - folded;
@@ -924,6 +995,7 @@ mod tests {
 
     use super::*;
     use crate::entity::components::Position;
+    use crate::physics::collision::CollisionWorld;
     use crate::world::block::BlockStateTable;
     use crate::world::chunk::ChunkStore;
 
@@ -949,8 +1021,9 @@ mod tests {
         mount
     }
 
-    /// A tick in empty air at `game_time`.
-    fn ride(mount: &mut LivingEntity, rider: &Rider, game_time: i64) {
+    /// A tick in empty air at `game_time` under `rider`'s hand, which is this
+    /// client's if it is `driven`.
+    fn tick_under(mount: &mut LivingEntity, rider: Option<&Rider>, game_time: i64, driven: bool) {
         let chunks = ChunkStore::new(2);
         let ride = Ride {
             place: Place {
@@ -959,9 +1032,49 @@ mod tests {
             },
             tags: &BlockTags::default(),
             game_time,
-            afloat: false,
+            driven,
+            boat: None,
+            strider: None,
         };
         tick(mount, rider, ride);
+    }
+
+    fn ride(mount: &mut LivingEntity, rider: &Rider, game_time: i64) {
+        tick_under(mount, Some(rider), game_time, true);
+    }
+
+    /// A mount that isn't this client's stays where the server has it. It
+    /// turns with the player who rides it, whose client knows its speed.
+    #[test]
+    fn another_players_horse_only_turns() {
+        let mut horse = mount(EntityKind::Horse);
+        horse.velocity = DVec3::new(0.0, -1.0, 0.5);
+        tick_under(&mut horse, None, 0, false);
+        assert_eq!(horse.velocity, DVec3::new(0.0, -0.98, 0.49));
+        let rider = Rider {
+            look: LookDirection::new(400.0, 20.0),
+            ..ahead()
+        };
+        tick_under(&mut horse, Some(&rider), 0, false);
+        assert_eq!((horse.position.y, horse.velocity), (80.0, DVec3::ZERO));
+        assert_eq!(horse.look_dir, LookDirection::new(40.0, 10.0));
+        assert_eq!(horse.prev_look_dir, LookDirection::new(40.0, 0.0));
+    }
+
+    /// A ghast looks where it turned to, a full turn less if it turned that
+    /// far, which the model doesn't.
+    #[test]
+    fn a_ghast_turns_after_its_rider() {
+        let mut ghast = mount(EntityKind::HappyGhast);
+        ghast.look_dir = LookDirection::new(359.0, 0.0);
+        let rider = Rider {
+            look: LookDirection::new(29.0, 0.0),
+            ..ahead()
+        };
+        ride(&mut ghast, &rider, 0);
+        assert!((ghast.head_y_rot_deg - 361.4).abs() < 1.0e-3);
+        assert!((ghast.look_dir.y_rot_deg() - 1.4).abs() < 1.0e-3);
+        assert_eq!(ghast.prev_look_dir.y_rot_deg(), ghast.body_y_rot_deg);
     }
 
     #[test]
@@ -1051,6 +1164,7 @@ mod tests {
     #[test]
     fn a_dash_waits_out_its_cooldown() {
         let mut nautilus = mount(EntityKind::Nautilus);
+        nautilus.on_ground = false;
         on_player_jump(&mut nautilus, 100);
         ride(&mut nautilus, &ahead(), 0);
         // A pace of half its speed, which the drag of the air has slowed.
@@ -1062,6 +1176,33 @@ mod tests {
             ride(&mut nautilus, &ahead(), 0);
         }
         assert!(charges_jump(&nautilus, 0));
+    }
+
+    /// A strider under another shares its warmth from 26.1 on, and only its
+    /// cold before.
+    #[test]
+    fn a_strider_feels_the_one_under_it() {
+        for protocol in [774, PROTOCOL_26_1, PROTOCOL_26_3] {
+            assert!(!shivers(true, None, protocol) && shivers(false, None, protocol));
+            assert!(!shivers(true, Some(false), protocol));
+            assert!(shivers(false, Some(true), protocol));
+        }
+        let (above_warm, above_cold) = (Some(false), Some(true));
+        assert!(shivers(false, above_warm, 774) && shivers(true, above_cold, 774));
+        assert!(!shivers(false, above_warm, PROTOCOL_26_1));
+        assert!(!shivers(true, above_cold, PROTOCOL_26_1));
+    }
+
+    #[test]
+    fn a_mount_without_gravity_stays_up() {
+        let mut horse = mount(EntityKind::Horse);
+        horse
+            .mount
+            .sync(EntityKind::Horse, MountData::NoGravity(true), true);
+        for _ in 0..5 {
+            ride(&mut horse, &ahead(), 0);
+        }
+        assert!(horse.position.y == 80.0 && horse.position.z > 0.5);
     }
 
     #[test]

@@ -145,6 +145,8 @@ impl ClickState {
 impl InputState {
     pub fn new() -> Self {
         let controller_manager = match Gilrs::new() {
+            // Whoever holds the controller isn't playing here.
+            Ok(_) if crate::background::on() => None,
             Ok(gilrs) => Some(gilrs),
             Err(err) => {
                 tracing::warn!("Controller support disabled: failed to initialize gilrs: {err}");

@@ -11,6 +11,7 @@ use super::collision::{
     CollisionWorld, find_supporting_block, no_collision, resolve_collision, state_boxes,
     suffocates_in,
 };
+use super::vehicle::Place;
 use crate::app::input::{self, InputState};
 use crate::attribute::AttributeKind;
 use crate::entity::components::Velocity;
@@ -1082,7 +1083,7 @@ pub(super) fn collided_axes(delta: DVec3, resolved: DVec3) -> [bool; 3] {
 /// slime block throws a falling player back up as fast as it came, and a
 /// bed two thirds as fast, unless the player sneaks (`isSuppressingBounce`).
 /// A rising player keeps its speed over either, vanilla's own quirk.
-fn speed_after_fall_on(id: &str, velocity_y: f64, sneaking: bool) -> f64 {
+pub(super) fn speed_after_fall_on(id: &str, velocity_y: f64, sneaking: bool) -> f64 {
     let bounce = match id {
         "slime_block" => 1.0,
         id if id.ends_with("_bed") => f64::from(0.66_f32),
@@ -1099,7 +1100,7 @@ fn speed_after_fall_on(id: &str, velocity_y: f64, sneaking: bool) -> f64 {
 
 /// Vanilla `LivingEntity.computeModifiedFriction`: how much speed a drag
 /// leaves under its attribute (`modifier`).
-fn modified_friction(friction: f32, modifier: f64) -> f32 {
+pub(super) fn modified_friction(friction: f32, modifier: f64) -> f32 {
     (1.0 - (1.0 - friction) * modifier as f32).clamp(0.0, 1.0)
 }
 
@@ -1108,7 +1109,7 @@ fn modified_friction(friction: f32, modifier: f64) -> f32 {
 /// back sideways, `lift` of it up or down. A bounce up starts from where in
 /// the tick the player landed, with that much of the tick's `gravity` and
 /// `air_drag`.
-fn restitute(
+pub(super) fn restitute(
     velocity: DVec3,
     resolved_y: f64,
     [x, y, z]: [bool; 3],
@@ -1235,7 +1236,7 @@ fn make_stuck(player: &mut LocalPlayer, multiplier: DVec3) {
 /// Vanilla `Entity.handleOnAboveBubbleColumn` and
 /// `handleOnInsideBubbleColumn`: a column's push on the vertical speed, up
 /// or (`drag_down`) down, stronger at its open top than inside it.
-fn bubble_column_speed(velocity_y: f64, drag_down: bool, open_above: bool) -> f64 {
+pub(super) fn bubble_column_speed(velocity_y: f64, drag_down: bool, open_above: bool) -> f64 {
     match (open_above, drag_down) {
         (true, true) => (velocity_y - 0.03).max(-0.9),
         (true, false) => (velocity_y + 0.1).min(1.8),
@@ -1694,7 +1695,11 @@ fn block_state_at_player_position(
 /// that met it also ended in it or was a block long (`entityInside`'s
 /// precise flag): vanilla `Entity.checkInsideBlocks`. A move that set out to
 /// go `wanted` counts as one leg up or down and then one along each side.
-fn cells_crossed(aabb: &Aabb, back: DVec3, wanted: Option<DVec3>) -> Vec<([i32; 3], bool)> {
+pub(super) fn cells_crossed(
+    aabb: &Aabb,
+    back: DVec3,
+    wanted: Option<DVec3>,
+) -> Vec<([i32; 3], bool)> {
     let mut cells = Vec::new();
     match wanted {
         Some(wanted) if back != DVec3::ZERO => {
@@ -2081,50 +2086,88 @@ fn vanilla_look_y(pitch_degrees: f32) -> f64 {
     -f64::from(mth_sin(angle))
 }
 
-/// What a piston's move of the player reads: the world, whether the player
-/// is descending (holding sneak), and the tick for the 0.51 budget.
-#[derive(Clone, Copy)]
-struct PistonMove<'a> {
-    world: CollisionWorld<'a>,
-    descending: bool,
-    tick: u64,
+/// What a moving piston pushes: the player, a mob or a vehicle.
+pub trait Pushed {
+    fn aabb(&self) -> Aabb;
+    fn velocity(&mut self) -> &mut DVec3;
+    /// `getEntities`' `NO_SPECTATORS`.
+    fn is_spectator(&self) -> bool {
+        false
+    }
+    /// `matchesStickyCritera`: whether it stands on the block at `pos`, or
+    /// with its middle over `top`.
+    fn stands_on(&self, pos: BlockPos, top: &Aabb) -> bool;
+    /// Vanilla `Entity.move` with `MoverType.PISTON`: no edge back-off and no
+    /// stuck-speed slowdown, but the usual collision.
+    fn push(&mut self, place: Place<'_>, delta: DVec3, tick: u64);
+}
+
+impl Pushed for LocalPlayer {
+    fn aabb(&self) -> Aabb {
+        self.bounding_box()
+    }
+
+    fn velocity(&mut self) -> &mut DVec3 {
+        &mut self.velocity
+    }
+
+    fn is_spectator(&self) -> bool {
+        is_spectator(self.game_mode)
+    }
+
+    fn stands_on(&self, pos: BlockPos, top: &Aabb) -> bool {
+        let support = self.main_supporting_block_pos;
+        self.on_ground && (support == Some(pos) || is_over(*self.position, top))
+    }
+
+    // TODO: `addMovementThisTick` for `applyEffectsFromBlocks`, which the
+    // player's own move doesn't do yet either.
+    fn push(&mut self, place: Place<'_>, delta: DVec3, tick: u64) {
+        let (moved, at) = (&mut self.piston_deltas, &mut self.piston_deltas_tick);
+        let delta = limit_piston_movement(moved, at, delta, tick);
+        if delta != DVec3::ZERO {
+            move_by_itself(self, place.world, self.was_shift_pressed, delta);
+        }
+    }
+}
+
+/// Whether `position` is over or under `area`.
+pub(super) fn is_over(position: DVec3, area: &Aabb) -> bool {
+    position.x >= area.min.x
+        && position.x <= area.max.x
+        && position.z >= area.min.z
+        && position.z <= area.max.z
 }
 
 /// Vanilla `Entity.limitPistonMovement`: a piston moves an entity along one
 /// axis, at most 0.51 per axis per game tick however many pistons push it.
-fn limit_piston_movement(player: &mut LocalPlayer, delta: DVec3, tick: u64) -> DVec3 {
+/// `moved` is how far they did in the tick `moved_at`.
+pub(super) fn limit_piston_movement(
+    moved: &mut [f64; 3],
+    moved_at: &mut u64,
+    delta: DVec3,
+    tick: u64,
+) -> DVec3 {
     if delta.length_squared() <= 1.0e-7 {
         return delta;
     }
     // Not the game time, which pomme advances outside the tick loop.
-    if tick != player.piston_deltas_tick {
-        player.piston_deltas = [0.0; 3];
-        player.piston_deltas_tick = tick;
+    if tick != *moved_at {
+        *moved = [0.0; 3];
+        *moved_at = tick;
     }
     let Some(axis) = (0..3).find(|&axis| delta[axis] != 0.0) else {
         return DVec3::ZERO;
     };
-    let total = (delta[axis] + player.piston_deltas[axis]).clamp(-0.51, 0.51);
-    let amount = total - player.piston_deltas[axis];
-    player.piston_deltas[axis] = total;
+    let total = (delta[axis] + moved[axis]).clamp(-0.51, 0.51);
+    let amount = total - moved[axis];
+    moved[axis] = total;
     if amount.abs() <= f64::from(1.0e-5_f32) {
         return DVec3::ZERO;
     }
     let mut out = DVec3::ZERO;
     out[axis] = amount;
     out
-}
-
-/// Vanilla `Entity.move` with `MoverType.PISTON`: no edge back-off and no
-/// stuck-speed slowdown, but the usual collision.
-// TODO: `addMovementThisTick` for `applyEffectsFromBlocks`, which the
-// player's own move doesn't do yet either.
-fn move_by_piston(player: &mut LocalPlayer, mv: PistonMove<'_>, delta: DVec3) {
-    let delta = limit_piston_movement(player, delta, mv.tick);
-    if delta == DVec3::ZERO {
-        return;
-    }
-    move_by_itself(player, mv.world, mv.descending, delta);
 }
 
 /// Vanilla `Entity.move` by `delta`, whatever the player's own speed.
@@ -2168,17 +2211,18 @@ fn move_by_itself(
 /// Vanilla `PistonMovingBlockEntity.moveEntityByPiston`: `piston_direction`
 /// stops its own moving blocks colliding while the entity moves.
 fn move_entity_by_piston(
-    player: &mut LocalPlayer,
-    mv: PistonMove<'_>,
+    entity: &mut impl Pushed,
+    place: Place<'_>,
+    tick: u64,
     piston_direction: Direction,
     delta: f64,
     movement: Direction,
 ) {
     let world = CollisionWorld {
         piston_noclip: Some(piston_direction),
-        ..mv.world
+        ..place.world
     };
-    move_by_piston(player, PistonMove { world, ..mv }, movement.step() * delta);
+    entity.push(Place { world, ..place }, movement.step() * delta, tick);
 }
 
 /// Vanilla `PistonMovingBlockEntity.getMovement`: how far `aabb` must move
@@ -2211,29 +2255,24 @@ fn movement_area(aabb: &Aabb, direction: Direction, amount: f64) -> Aabb {
     Aabb::new(min, max)
 }
 
-/// Vanilla `PistonMovingBlockEntity.tick`'s entity moves for the local player:
+/// Vanilla `PistonMovingBlockEntity.tick`'s move of `entity`:
 /// `moveCollidedEntities` (with its slime bounce and the source piston's
 /// `fixEntityWithinPistonBase`), then `moveStuckEntities` for honey. Runs
 /// before the moving block's progress reaches `new_progress`.
 pub fn push_by_moving_piston(
-    player: &mut LocalPlayer,
-    world: CollisionWorld<'_>,
+    entity: &mut impl Pushed,
+    place: Place<'_>,
     pos: BlockPos,
     piston: &MovingPiston,
     new_progress: f32,
     tick: u64,
 ) {
-    // `getEntities`' `NO_SPECTATORS`; honey's own filter needs `onGround`,
-    // which `Player.tick` clears for spectators.
-    if is_spectator(player.game_mode) {
+    // Honey's own filter needs `onGround`, which `Player.tick` clears for
+    // spectators.
+    if entity.is_spectator() {
         return;
     }
-    let blocks = world.block_state_table;
-    let mv = PistonMove {
-        world,
-        descending: player.was_shift_pressed,
-        tick,
-    };
+    let blocks = place.world.block_state_table;
     let moved_id = blocks.block_state_data(piston.moved_state).id();
     let movement = piston.movement_direction();
     let delta_progress = f64::from(new_progress - piston.progress);
@@ -2250,19 +2289,18 @@ pub fn push_by_moving_piston(
         &mut shape,
     );
     if let Some(aabb) = shape.iter().copied().reduce(|a, b| a.minmax(&b))
-        && player
-            .bounding_box()
+        && entity
+            .aabb()
             .intersects(&movement_area(&aabb, movement, delta_progress).minmax(&aabb))
     {
         if moved_id == "slime_block" {
-            player.velocity[movement.axis()] = movement.step()[movement.axis()];
+            entity.velocity()[movement.axis()] = movement.step()[movement.axis()];
         }
         let mut delta = 0.0_f64;
         for part in &shape {
             let moving = movement_area(part, movement, delta_progress);
-            let entity = player.bounding_box();
-            if moving.intersects(&entity) {
-                delta = delta.max(piston_movement(&moving, movement, &entity));
+            if moving.intersects(&entity.aabb()) {
+                delta = delta.max(piston_movement(&moving, movement, &entity.aabb()));
                 if delta >= delta_progress {
                     break;
                 }
@@ -2270,9 +2308,9 @@ pub fn push_by_moving_piston(
         }
         if delta > 0.0 {
             let delta = delta.min(delta_progress) + 0.01;
-            move_entity_by_piston(player, mv, movement, delta, movement);
+            move_entity_by_piston(entity, place, tick, movement, delta, movement);
             if !piston.extending && piston.source {
-                fix_entity_within_piston_base(player, mv, pos, movement, delta_progress);
+                fix_entity_within_piston_base(entity, place, tick, pos, movement, delta_progress);
             }
         }
     }
@@ -2292,18 +2330,11 @@ pub fn push_by_moving_piston(
         let top = honey.iter().map(|b| b.max.y).fold(cell.min.y, f64::max);
         let aabb = Aabb::new(
             dvec3(cell.min.x, top, cell.min.z),
-            dvec3(cell.max.x, cell.min.y + 1.500_001, cell.max.z),
+            dvec3(cell.max.x, cell.min.y + 1.500_001_000_000_000_1, cell.max.z),
         )
         .offset(piston.extension());
-        let p = player.position;
-        let sticks = player.on_ground
-            && (player.main_supporting_block_pos == Some(pos)
-                || p.x >= aabb.min.x
-                    && p.x <= aabb.max.x
-                    && p.z >= aabb.min.z
-                    && p.z <= aabb.max.z);
-        if sticks && player.bounding_box().intersects(&aabb) {
-            move_entity_by_piston(player, mv, movement, delta_progress, movement);
+        if entity.stands_on(pos, &aabb) && entity.aabb().intersects(&aabb) {
+            move_entity_by_piston(entity, place, tick, movement, delta_progress, movement);
         }
     }
 }
@@ -2321,23 +2352,24 @@ fn collision_related_state(blocks: BlockStateTable, piston: &MovingPiston) -> Bl
 /// Vanilla `PistonMovingBlockEntity.fixEntityWithinPistonBase`: an entity
 /// caught in the base cell of a retracting piston is pushed out the front.
 fn fix_entity_within_piston_base(
-    player: &mut LocalPlayer,
-    mv: PistonMove<'_>,
+    entity: &mut impl Pushed,
+    place: Place<'_>,
+    tick: u64,
     pos: BlockPos,
     direction: Direction,
     delta_progress: f64,
 ) {
-    let entity = player.bounding_box();
+    let aabb = entity.aabb();
     let cell = Aabb::block(pos.x, pos.y, pos.z);
-    if !entity.intersects(&cell) {
+    if !aabb.intersects(&cell) {
         return;
     }
     let opposite = direction.opposite();
-    let delta = piston_movement(&cell, opposite, &entity) + 0.01;
-    let delta_intersected = piston_movement(&cell, opposite, &entity.intersect(&cell)) + 0.01;
+    let delta = piston_movement(&cell, opposite, &aabb) + 0.01;
+    let delta_intersected = piston_movement(&cell, opposite, &aabb.intersect(&cell)) + 0.01;
     if (delta - delta_intersected).abs() < 0.01 {
         let delta = delta.min(delta_progress) + 0.01;
-        move_entity_by_piston(player, mv, direction, delta, opposite);
+        move_entity_by_piston(entity, place, tick, direction, delta, opposite);
     }
 }
 
@@ -3712,18 +3744,18 @@ mod tests {
 
     #[test]
     fn piston_movement_caps_at_0_51_per_axis_per_tick() {
-        let mut player = LocalPlayer::new();
-        let up = |player: &mut LocalPlayer, amount, time| {
-            limit_piston_movement(player, dvec3(0.0, amount, 0.0), time).y
+        let (mut moved, mut at) = ([0.0; 3], 0);
+        let mut push = |x, y, tick| {
+            let delta = limit_piston_movement(&mut moved, &mut at, dvec3(x, y, 0.0), tick);
+            (delta.x, delta.y)
         };
-        assert_eq!(up(&mut player, 0.3, 7), 0.3);
-        assert!((up(&mut player, 0.3, 7) - 0.21).abs() < 1e-12);
-        assert_eq!(up(&mut player, 0.3, 7), 0.0);
+        assert_eq!(push(0.0, 0.3, 7), (0.0, 0.3));
+        assert!((push(0.0, 0.3, 7).1 - 0.21).abs() < 1e-12);
+        assert_eq!(push(0.0, 0.3, 7), (0.0, 0.0));
         // A new tick starts the budget over.
-        assert_eq!(up(&mut player, 0.3, 8), 0.3);
+        assert_eq!(push(0.0, 0.3, 8), (0.0, 0.3));
         // Only the first non-zero axis moves.
-        let both = limit_piston_movement(&mut player, dvec3(0.2, 0.2, 0.0), 9);
-        assert_eq!(both, dvec3(0.2, 0.0, 0.0));
+        assert_eq!(push(0.2, 0.2, 9), (0.2, 0.0));
     }
 
     #[test]
@@ -3756,8 +3788,11 @@ mod tests {
         player.game_mode = game_mode;
         player.position = dvec3(8.5, 64.5, 8.5).into();
         player.on_ground = true;
-        let world = test_world(&chunks, &anim);
-        push_by_moving_piston(&mut player, world, pos, &piston, 1.0, 1);
+        let place = Place {
+            world: test_world(&chunks, &anim),
+            fast_lava: false,
+        };
+        push_by_moving_piston(&mut player, place, pos, &piston, 1.0, 1);
         player.position.y
     }
 

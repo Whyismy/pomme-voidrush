@@ -1,50 +1,121 @@
 //! The local player as a passenger: which of the vehicles under them this
-//! client moves itself, those vehicles' ticks, where everyone sits, and what
-//! the server hears of it (`LocalPlayer.tick` and `rideTick`, and
+//! client moves itself, how those tick, where everyone sits, and what the
+//! server hears of it (`LocalPlayer.tick` and `rideTick`, and
 //! `ClientPacketListener`'s vehicle packets).
 
 use std::collections::HashMap;
 
-use azalea_registry::builtin::EntityKind;
+use azalea_inventory::components::EquipmentSlot;
+use azalea_registry::builtin::{EntityKind, ItemKind};
 use glam::DVec3;
-use pomme_protocol::entity::Relative;
+use pomme_protocol::entity::{PathStep, Relative};
 use pomme_protocol::wire::{encode_move_vehicle, encode_paddle_boat};
 
 use crate::app::core::PlayerInputState;
 use crate::app::phases::in_game::{GameState, display_seat};
 use crate::entity::components::{LookDirection, Position};
+use crate::entity::dimensions::EntityDimensions;
 use crate::entity::display::DisplayEntity;
-use crate::entity::model_entity::{self, ModelEntityStore};
-use crate::entity::{LivingEntity, is_animal, living_entity_dimensions, vehicle_attachment};
+use crate::entity::glide::{Guided, Pose};
+use crate::entity::model_entity::{self, ModelEntity, ModelEntityStore};
+use crate::entity::{
+    LivingEntity, entity_scale, is_abstract_horse, is_animal, living_entity_dimensions,
+    vehicle_attachment, wrap_degrees,
+};
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
-use crate::physics::boat::{self, RiderTurn};
+use crate::physics::boat::{self, Hull, RiderTurn};
 use crate::physics::collision::CollisionWorld;
+use crate::physics::movement::push_by_moving_piston;
 use crate::physics::ridden::{self, Ride, Rider};
-use crate::physics::vehicle::{Place, Pose};
+use crate::physics::vehicle::{Body, PROTOCOL_26_3, Place, turn_about};
+use crate::position::BlockPos;
+use crate::version::session_protocol;
+use crate::world::block::BlockStateTable;
+use crate::world::block_entity_anim::BlockEntityAnimStore;
+use crate::world::border::WorldBorder;
+use crate::world::chunk::ChunkStore;
+use crate::world::piston::MovingPiston;
 
 /// Vehicles on vehicles; more than anyone stacks.
-const MOST_VEHICLES: usize = 16;
-/// How far a vehicle further off than this jumps to where the server puts
-/// it, rather than glide.
-const GLIDE_RANGE: f64 = 64.0;
-/// The ticks a glide takes
-/// (`InterpolationHandler.DEFAULT_INTERPOLATION_STEPS`).
-const GLIDE_STEPS: i32 = 3;
+pub(super) const MOST_VEHICLES: usize = 16;
 
 /// What the local player keeps for riding.
 #[derive(Default)]
 pub struct Riding {
     /// The hotbar slot in hand, which leads a pig or a strider.
     pub slot: u8,
+    /// Who rides the player.
+    pub carried: Vec<i32>,
+    /// `ClientPacketListener.removedPlayerVehicleId`: the vehicle the server
+    /// removed under the player, until they board another or its id comes back.
+    lost: Option<i32>,
 }
 
-/// A change of place and speed the server sent for a vehicle.
+impl Riding {
+    pub fn lost(&self, id: i32) -> bool {
+        self.lost == Some(id)
+    }
+
+    pub fn boarded(&mut self) {
+        self.lost = None;
+    }
+
+    pub fn entity_added(&mut self, id: i32) {
+        if self.lost(id) {
+            self.lost = None;
+        }
+    }
+}
+
+/// Whether the client answers a teleport of the vehicle it lost, which moves
+/// the player: from 26.3 on it no longer does (`handleTeleportEntity`).
+pub fn echoes_lost_teleport(protocol: i32) -> bool {
+    protocol < PROTOCOL_26_3
+}
+
+/// A change of place and speed the server sent for an entity.
 #[derive(Clone, Copy, Debug)]
 pub struct Moved {
     pub pose: Pose,
     pub velocity: DVec3,
     pub on_ground: bool,
+}
+
+impl Moved {
+    /// `PositionMoveRotation.calculateAbsolute`: what the change comes to for
+    /// something at `from` that goes as fast as `speed`, where it is
+    /// `relative` to that.
+    pub fn after(self, from: Pose, speed: DVec3, relative: Relative) -> Self {
+        let add = |on: bool, from: f64| if on { from } else { 0.0 };
+        let turn = |on: bool, from: f32| if on { from } else { 0.0 };
+        let y_rot = self.pose.y_rot + turn(relative.y_rot, from.y_rot);
+        let x_rot = (self.pose.x_rot + turn(relative.x_rot, from.x_rot)).clamp(-90.0, 90.0);
+        let speed = if relative.rotate_delta {
+            turn_about(speed, from.x_rot - x_rot, from.y_rot - y_rot)
+        } else {
+            speed
+        };
+        Self {
+            pose: Pose {
+                position: self.pose.position
+                    + DVec3::new(
+                        add(relative.x, from.position.x),
+                        add(relative.y, from.position.y),
+                        add(relative.z, from.position.z),
+                    ),
+                y_rot,
+                x_rot,
+            },
+            velocity: self.velocity
+                + DVec3::new(
+                    add(relative.delta_x, speed.x),
+                    add(relative.delta_y, speed.y),
+                    add(relative.delta_z, speed.z),
+                ),
+            on_ground: self.on_ground,
+        }
+    }
 }
 
 /// Everything riders sit on beside the living.
@@ -82,11 +153,176 @@ impl Carriers<'_> {
     }
 }
 
+/// Who sits on whom.
+#[derive(Clone, Copy)]
+pub(super) struct Rides<'a> {
+    pub player: i32,
+    /// What the player sits on, and who sits on them.
+    pub vehicle: Option<i32>,
+    pub carried: &'a [i32],
+    /// What they have in either hand.
+    pub hands: [Option<ItemKind>; 2],
+    pub living: &'a HashMap<i32, LivingEntity>,
+    pub models: &'a ModelEntityStore,
+}
+
+impl<'a> Rides<'a> {
+    pub fn is_player(self, id: i32) -> bool {
+        let kind = |id| self.living.get(id).map(|entity| entity.entity_type);
+        id == self.player || kind(&id) == Some(EntityKind::Player)
+    }
+
+    /// `Entity.getVehicle` of entity `id`.
+    pub fn vehicle_of(self, id: i32) -> Option<i32> {
+        if id == self.player {
+            return self.vehicle;
+        }
+        match self.living.get(&id) {
+            Some(mob) => mob.vehicle,
+            None => self.models.entities.get(&id)?.vehicle,
+        }
+    }
+
+    /// `Entity.getPassengers` of entity `id`.
+    pub fn riders(self, id: i32) -> &'a [i32] {
+        if id == self.player {
+            return self.carried;
+        }
+        match self.living.get(&id) {
+            Some(mob) => &mob.passengers,
+            None => self.models.passengers(id),
+        }
+    }
+
+    /// `Entity.getRootVehicle` of entity `id`.
+    pub fn root_vehicle(self, id: i32) -> i32 {
+        std::iter::successors(Some(id), |&id| self.vehicle_of(id))
+            .take(MOST_VEHICLES)
+            .last()
+            .unwrap_or(id)
+    }
+
+    /// What the player sits on, what that sits on and so on.
+    fn vehicles(self) -> impl Iterator<Item = i32> + 'a {
+        std::iter::successors(self.vehicle, move |&id| self.vehicle_of(id)).take(MOST_VEHICLES)
+    }
+
+    /// What player `id` has in either hand.
+    fn hands_of(self, id: i32) -> [Option<ItemKind>; 2] {
+        if id == self.player {
+            return self.hands;
+        }
+        let player = self.living.get(&id);
+        [EquipmentSlot::Mainhand, EquipmentSlot::Offhand]
+            .map(|slot| player?.equipment(slot).map(|stack| stack.kind()))
+    }
+
+    /// Whether `rider` controls `vehicle` (`getControllingPassenger`).
+    fn steers(self, rider: i32, vehicle: i32) -> bool {
+        if self.riders(vehicle).first() != Some(&rider) {
+            return false;
+        }
+        let mob = self.living.get(&rider);
+        if let Some(mount) = self.living.get(&vehicle) {
+            if self.is_player(rider) {
+                return ridden::obeys(mount, self.hands_of(rider));
+            }
+            // `Mob.getControllingPassenger`.
+            let led = is_mob(mount.entity_type) && !mount.no_ai;
+            return led && mob.is_some_and(|mob| leads(mob.entity_type));
+        }
+        // `AbstractBoat.getControllingPassenger`: whoever lives.
+        let vehicle = self.models.entities.get(&vehicle);
+        vehicle.is_some_and(|vehicle| model_entity::boat(vehicle.kind).is_some())
+            && (rider == self.player || mob.is_some())
+    }
+
+    /// The vehicles under the player that this client moves
+    /// (`isLocalInstanceAuthoritative`), the one they sit on first: a
+    /// vehicle's controlling passenger must itself be this client's.
+    fn driven(self) -> impl Iterator<Item = i32> + 'a {
+        let mut rider = self.player;
+        self.vehicles()
+            .take_while(move |&id| self.steers(std::mem::replace(&mut rider, id), id))
+    }
+}
+
+fn is_mob(kind: EntityKind) -> bool {
+    use EntityKind::{ArmorStand, Mannequin, Player};
+    !matches!(kind, ArmorStand | Mannequin | Player)
+}
+
+/// Whether a mob that sits first on another leads it
+/// (`Mob.canControlVehicle`), as all but the `NON_CONTROLLING_RIDER`s do.
+fn leads(kind: EntityKind) -> bool {
+    use EntityKind::{MagmaCube, Slime, SulfurCube};
+    is_mob(kind) && !matches!(kind, MagmaCube | Slime | SulfurCube)
+}
+
+/// `AbstractBoat.positionRider`: mob `id` in `boat` turns with it, an animal
+/// in a full one sits across it. From 26.3 on a mob faces ahead, and only one
+/// that this client moves (`driven`) turns its head along.
+fn turn_with_boat(
+    rider: &mut LivingEntity,
+    id: i32,
+    boat: &ModelEntity,
+    driven: bool,
+    protocol: i32,
+) {
+    let seats = match model_entity::boat(boat.kind) {
+        Some((_, chest, _)) if rider.entity_type != EntityKind::Breeze => 2 - usize::from(chest),
+        _ => return,
+    };
+    let across = is_animal(rider.entity_type) && boat.passengers.len() == seats;
+    let across = match id % 2 {
+        _ if !across => 0.0,
+        0 => 90.0,
+        _ => 270.0,
+    };
+    let turned = boat.drive.delta_rotation;
+    let (mut y_rot, x_rot) = (rider.look_dir.y_rot_deg(), rider.look_dir.x_rot_deg());
+    if protocol < PROTOCOL_26_3 {
+        y_rot = boat::rider_look(boat.y_rot, y_rot + turned);
+        rider.body_y_rot_deg = boat.y_rot + across;
+        rider.head_y_rot_deg = y_rot + across;
+    } else {
+        if driven {
+            y_rot += turned;
+            rider.head_y_rot_deg += turned;
+        }
+        let ahead = boat.y_rot + across;
+        rider.body_y_rot_deg = ahead;
+        if rider.entity_type == EntityKind::Player {
+            y_rot = boat::rider_look(ahead, y_rot);
+        } else {
+            y_rot = ahead;
+            // `Mob.clampHeadRotationToBody`.
+            let off = wrap_degrees(ahead - rider.head_y_rot_deg);
+            rider.head_y_rot_deg += off - off.clamp(-75.0, 75.0);
+        }
+    }
+    rider.look_dir = LookDirection::new(y_rot, x_rot);
+}
+
+/// The level as something moving through it finds it, `entities` in its way.
+pub(super) fn world_of<'a>(
+    chunks: &'a ChunkStore,
+    table: BlockStateTable,
+    moving: &'a BlockEntityAnimStore,
+    border: &'a WorldBorder,
+    entities: &'a [Aabb],
+) -> CollisionWorld<'a> {
+    CollisionWorld {
+        border: Some(border),
+        entities,
+        ..CollisionWorld::with_block_entities(chunks, table, moving)
+    }
+}
+
 impl GameState {
-    /// `Level.getGameTime` as the entities find it, which tick before the
-    /// level's time does.
-    pub fn entity_time(&self) -> i64 {
-        self.sky_state.game_time as i64 - 1
+    /// `Level.getGameTime`.
+    pub fn game_time(&self) -> i64 {
+        self.sky_state.game_time as i64
     }
 
     fn carriers(&self) -> Carriers<'_> {
@@ -99,81 +335,88 @@ impl GameState {
                 self.player.position,
                 self.player.eye_height,
             ),
-            game_time: self.entity_time(),
+            game_time: self.game_time(),
         }
     }
 
-    /// What the player sits on, what that sits on and so on: the last is
-    /// `getRootVehicle`.
-    fn vehicles(&self) -> Vec<i32> {
-        std::iter::successors(self.riding_vehicle_id, |id| {
-            self.entity_store.living.get(id)?.vehicle
-        })
-        .take(MOST_VEHICLES)
-        .collect()
+    pub(super) fn rides(&self) -> Rides<'_> {
+        let hands = self.player.inventory.hand_stacks(self.riding.slot);
+        Rides {
+            player: self.player.entity_id,
+            vehicle: self.riding_vehicle_id,
+            carried: &self.riding.carried,
+            hands: hands.map(|stack| stack.map(|stack| stack.kind)),
+            living: &self.entity_store.living,
+            models: &self.model_entities,
+        }
+    }
+
+    fn vehicle_slot(&mut self, id: i32) -> Option<&mut Option<i32>> {
+        if id == self.player.entity_id {
+            return Some(&mut self.riding_vehicle_id);
+        }
+        match self.entity_store.living.get_mut(&id) {
+            Some(mob) => Some(&mut mob.vehicle),
+            None => (self.model_entities.entities.get_mut(&id)).map(|entity| &mut entity.vehicle),
+        }
     }
 
     /// `hasIndirectPassenger` of the local player.
     pub fn rides_on(&self, vehicle: i32) -> bool {
-        self.vehicles().contains(&vehicle)
+        self.rides().vehicles().any(|id| id == vehicle)
     }
 
-    /// `getControllingPassenger` of `vehicle`, where that is `rider`.
-    fn steers(&self, rider: i32, vehicle: i32) -> bool {
-        if let Some(mount) = self.entity_store.living.get(&vehicle) {
-            let held = self
-                .player
-                .inventory
-                .hand_stacks(self.riding.slot)
-                .map(|stack| stack.map(|s| s.kind));
-            return rider == self.player.entity_id
-                && mount.passengers.first() == Some(&rider)
-                && ridden::obeys(mount, held);
+    /// Whatever has the id `id` and glides where the server puts it.
+    pub(super) fn guided(&self, id: i32) -> Option<&dyn Guided> {
+        match self.entity_store.living.get(&id) {
+            Some(mob) => Some(mob),
+            None => (self.model_entities.entities.get(&id)).map(|entity| entity as &dyn Guided),
         }
-        self.model_entities.passengers(vehicle).first() == Some(&rider)
-            && self.boat(vehicle).is_some()
     }
 
-    fn boat(&self, id: i32) -> Option<&model_entity::ModelEntity> {
+    fn guided_mut(&mut self, id: i32) -> Option<&mut dyn Guided> {
+        match self.entity_store.living.get_mut(&id) {
+            Some(mob) => Some(mob),
+            None => {
+                (self.model_entities.entities.get_mut(&id)).map(|entity| entity as &mut dyn Guided)
+            }
+        }
+    }
+
+    /// The player at the reins or the oars of `vehicle`, if one is.
+    fn steersman(&self, vehicle: i32) -> Option<i32> {
+        let rides = self.rides();
+        let rider = *rides.riders(vehicle).first()?;
+        (rides.is_player(rider) && rides.steers(rider, vehicle)).then_some(rider)
+    }
+
+    fn boat(&self, id: i32) -> Option<&ModelEntity> {
         self.model_entities
             .entities
             .get(&id)
             .filter(|vehicle| model_entity::boat(vehicle.kind).is_some())
     }
 
-    /// The vehicles under the player that this client moves
-    /// (`isLocalInstanceAuthoritative`), the one they sit on first: a
-    /// vehicle's controlling passenger must itself be this client's.
-    pub fn driven_vehicles(&self) -> Vec<i32> {
-        let mut rider = self.player.entity_id;
-        let mut driven = self.vehicles();
-        let steered = driven
-            .iter()
-            .take_while(|&&id| {
-                let steers = self.steers(rider, id);
-                rider = id;
-                steers
-            })
-            .count();
-        driven.truncate(steered);
-        driven
+    /// The vehicles under the player that this client moves.
+    pub(super) fn driven_vehicles(&self) -> impl Iterator<Item = i32> {
+        self.rides().driven()
     }
 
     /// Whether this client moves entity `id`, whatever the server says.
     pub fn drives_vehicle(&self, id: i32) -> bool {
-        self.riding_vehicle_id.is_some() && self.driven_vehicles().contains(&id)
+        self.driven_vehicles().any(|driven| driven == id)
     }
 
     /// The vehicle under all others, if this client moves it.
     fn driven_root(&self) -> Option<i32> {
-        let root = *self.vehicles().last()?;
+        let root = self.rides().vehicles().last()?;
         self.drives_vehicle(root).then_some(root)
     }
 
     /// `LocalPlayer.getControlledVehicle`.
     fn controlled_vehicle(&self) -> Option<i32> {
         self.riding_vehicle_id
-            .filter(|&id| self.steers(self.player.entity_id, id))
+            .filter(|&id| self.rides().steers(self.player.entity_id, id))
     }
 
     /// The boat the local player is at the oars of.
@@ -190,14 +433,14 @@ impl GameState {
     /// `LocalPlayer.jumpableVehicle() != null`.
     pub fn riding_jumpable_vehicle(&self) -> bool {
         self.controlled_mount()
-            .is_some_and(|mount| ridden::can_jump(mount, self.entity_time()))
+            .is_some_and(|mount| ridden::can_jump(mount, self.game_time()))
     }
 
     /// Whether the jump key charges the vehicle's jump: it can jump and has
     /// got over the last one (`getJumpCooldown`).
     pub fn charges_ride_jump(&self) -> bool {
         self.controlled_mount()
-            .is_some_and(|mount| ridden::charges_jump(mount, self.entity_time()))
+            .is_some_and(|mount| ridden::charges_jump(mount, self.game_time()))
     }
 
     /// `PlayerRideableJumping.onPlayerJump`.
@@ -226,214 +469,305 @@ impl GameState {
         Some(seat - DVec3::Y * vehicle_attachment(EntityKind::Player))
     }
 
-    /// Whom the vehicles under the player obey may have changed: this client
-    /// takes over the ones that are now its own where the server left them.
-    pub fn take_over_vehicles(&mut self) {
-        let driven = if self.riding_vehicle_id.is_some() {
-            self.driven_vehicles()
-        } else {
-            Vec::new()
-        };
-        self.model_entities.driven = None;
-        for id in driven {
-            if let Some(mount) = self.entity_store.living.get_mut(&id) {
-                ridden::take_over(mount);
-            } else {
-                self.model_entities.take_over(id);
-            }
-        }
-    }
-
     /// What `vehicle` bumps into that isn't a block: for a boat whatever can
     /// be pushed too (`AbstractBoat.canVehicleCollide`), for a mount only
     /// what `canBeCollidedWith`.
-    fn obstacles(&self, vehicle: i32, at: DVec3) -> Vec<Aabb> {
-        let root = |id: i32| {
-            std::iter::successors(Some(id), |id| self.entity_store.living.get(id)?.vehicle)
-                .take(MOST_VEHICLES)
-                .last()
+    fn obstacles(&self, vehicle: i32) -> Vec<Aabb> {
+        let Some(at) = self.guided(vehicle).map(|vehicle| vehicle.at().position) else {
+            return Vec::new();
         };
-        let own = root(vehicle);
-        let apart = |id: i32| root(id) != own;
+        let rides = self.rides();
+        let own = rides.root_vehicle(vehicle);
         let rows = self.boat(vehicle).is_some();
         let mover = self.entity_store.living.get(&vehicle);
-        let solid = |mob: &LivingEntity| {
-            mob.health > 0.0
-                && match mob.entity_type {
-                    EntityKind::Shulker => true,
-                    EntityKind::HappyGhast => ridden::blocks_way(mob, mover),
-                    _ => false,
-                }
+        let solid = |mob: &LivingEntity| match mob.entity_type {
+            EntityKind::Shulker => true,
+            EntityKind::HappyGhast => ridden::blocks_way(mob, mover),
+            _ => false,
         };
-        let pushed = |mob: &LivingEntity| {
-            mob.health > 0.0
-                && match mob.entity_type {
-                    EntityKind::ArmorStand | EntityKind::Bat => false,
-                    kind => !crate::entity::is_abstract_horse(kind) || mob.passengers.is_empty(),
-                }
+        let pushed = |mob: &LivingEntity| match mob.entity_type {
+            EntityKind::ArmorStand | EntityKind::Bat => false,
+            kind => !is_abstract_horse(kind) || mob.passengers.is_empty(),
         };
-        let mobs = self
-            .entity_store
-            .living
-            .iter()
-            .filter(|(id, mob)| (solid(mob) || rows && pushed(mob)) && apart(**id))
-            .map(|(_, mob)| living_entity_dimensions(mob).make_bounding_box(*mob.position));
-        let vehicles = self
-            .model_entities
-            .entities
-            .iter()
-            .filter(|(id, other)| {
-                (rows || model_entity::boat(other.kind).is_some()) && Some(**id) != own
-            })
-            .filter_map(|(_, other)| Some(other.pick_box()?.0));
+        let mobs = (self.entity_store.living.iter())
+            .filter(|(_, mob)| mob.health > 0.0 && (solid(mob) || rows && pushed(mob)))
+            .map(|(id, mob)| {
+                let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
+                (*id, aabb)
+            });
+        let vehicles = (self.model_entities.entities.iter())
+            .filter(|(_, other)| rows || model_entity::boat(other.kind).is_some())
+            .filter_map(|(id, other)| Some((*id, other.pick_box()?.0)));
         mobs.chain(vehicles)
-            .filter(|aabb| {
+            .filter(|(id, aabb)| {
                 let near = aabb.min.clamp(at, at).distance_squared(aabb.min) < 144.0;
-                near && aabb.max.distance_squared(at) < 144.0
+                near && aabb.max.distance_squared(at) < 144.0 && rides.root_vehicle(*id) != own
             })
+            .map(|(_, aabb)| aabb)
             .collect()
     }
 
-    /// `ClientLevel.tickEntities` for the vehicles under the player this
-    /// client moves, which tick before their riders: they answer the keys
-    /// the rider had after the last tick, and the look of this one.
-    pub fn tick_vehicles(&mut self, sender: &PacketSender) {
-        self.take_over_vehicles();
-        // A boat that is afloat keeps its riders dry.
-        // TODO: from 26.1 on only below its top
-        // (`modifyPassengerFluidInteractionBox`), which a waterfall shows.
-        self.player.afloat = self
-            .riding_vehicle_id
-            .and_then(|id| self.boat(id))
-            .is_some_and(|boat| !boat.drive.is_under_water());
-        let driven = self.driven_vehicles();
-        for &id in driven.iter().rev() {
-            let Some(at) = self.vehicle_pose(id).map(|pose| pose.position) else {
-                continue;
-            };
-            let obstacles = self.obstacles(id, at);
-            if self.boat(id).is_some() {
-                self.tick_boat(id, &obstacles, sender);
-            } else {
-                self.tick_mount(id, &obstacles);
-            }
-        }
-    }
-
-    fn tick_boat(&mut self, id: i32, obstacles: &[Aabb], sender: &PacketSender) {
+    /// `AbstractBoat.tick` or `AbstractMinecart.tick` for `id`. The server
+    /// hears how the player rows.
+    pub(super) fn tick_vehicle(
+        &mut self,
+        id: i32,
+        vehicle: Option<i32>,
+        driven: bool,
+        sender: &PacketSender,
+    ) {
+        let obstacles = if driven {
+            self.obstacles(id)
+        } else {
+            Vec::new()
+        };
         let place = Place {
-            world: CollisionWorld {
-                border: Some(&self.world_border),
-                entities: obstacles,
-                ..CollisionWorld::with_block_entities(
-                    &self.chunk_store,
-                    self.block_registry.block_state_table(),
-                    &self.block_entity_anim,
-                )
-            },
+            world: world_of(
+                &self.chunk_store,
+                self.block_registry.block_state_table(),
+                &self.block_entity_anim,
+                &self.world_border,
+                &obstacles,
+            ),
             fast_lava: self.player.fast_lava,
         };
         let Some(entity) = self.model_entities.entities.get_mut(&id) else {
             return;
         };
-        let mut body = boat::Boat {
-            position: *entity.position,
-            velocity: entity.velocity,
-            y_rot: entity.y_rot,
-            x_rot: entity.x_rot,
-        };
-        let paddles = boat::tick(&mut body, &mut entity.drive, place);
-        entity.rowed(body, paddles);
-        sender.send_raw(encode_paddle_boat(paddles[0], paddles[1]));
-    }
-
-    fn tick_mount(&mut self, id: i32, obstacles: &[Aabb]) {
-        let rider = Rider {
-            look: self.player.look_dir,
-            forward: self.player.move_forward,
-            strafe: self.player.move_strafe,
-            jumping: self.last_sent_input.jump,
-            sprinting: self.player.sprinting,
-        };
-        let vehicle = self
-            .entity_store
-            .living
-            .get(&id)
-            .and_then(|mount| mount.vehicle);
-        // `Entity.updateInWaterStateAndDoFluidPushing`: dry in a boat that is
-        // afloat.
-        let afloat = vehicle
-            .and_then(|boat| self.boat(boat))
-            .is_some_and(|boat| !boat.drive.is_under_water());
-        let game_time = self.entity_time();
-        let ride = Ride {
-            place: Place {
-                world: CollisionWorld {
-                    border: Some(&self.world_border),
-                    entities: obstacles,
-                    ..CollisionWorld::with_block_entities(
-                        &self.chunk_store,
-                        self.block_registry.block_state_table(),
-                        &self.block_entity_anim,
-                    )
-                },
-                fast_lava: self.player.fast_lava,
-            },
-            tags: self.block_registry.tags(),
-            game_time,
-            afloat,
-        };
-        let Some(mount) = self.entity_store.living.get_mut(&id) else {
-            return;
-        };
         if vehicle.is_some() {
             // `Entity.rideTick`.
-            mount.velocity = DVec3::ZERO;
+            entity.velocity = DVec3::ZERO;
         }
-        ridden::tick(mount, &rider, ride);
-        let Some(vehicle) = vehicle else { return };
+        if let Some([left, right]) = entity.tick_vehicle(place, driven) {
+            sender.send_raw(encode_paddle_boat(left, right));
+        }
+    }
+
+    /// The tick of mount `id`, or of what a mount sits on, as far as it moves
+    /// it: with the keys the player had after their last tick, and the look
+    /// of this one.
+    pub(super) fn tick_mount(&mut self, id: i32, driven: bool) {
+        let rider = self.steersman(id).map(|rider| {
+            let still = Rider {
+                look: self.player.look_dir,
+                forward: 0.0,
+                strafe: 0.0,
+                jumping: false,
+                sprinting: false,
+            };
+            match self.entity_store.living.get(&rider) {
+                // The keys of other players are theirs to know.
+                Some(player) => Rider {
+                    look: player.look_dir,
+                    ..still
+                },
+                None => Rider {
+                    forward: self.player.move_forward,
+                    strafe: self.player.move_strafe,
+                    jumping: self.last_sent_input.jump,
+                    sprinting: self.player.sprinting,
+                    ..still
+                },
+            }
+        });
+        let vehicle = self.rides().vehicle_of(id);
+        let obstacles = if driven {
+            self.obstacles(id)
+        } else {
+            Vec::new()
+        };
+        let ride = Ride {
+            boat: vehicle.and_then(|vehicle| self.hull(vehicle)),
+            strider: vehicle
+                .and_then(|vehicle| self.entity_store.living.get(&vehicle))
+                .and_then(ridden::strider_is_cold),
+            driven,
+            game_time: self.game_time(),
+            tags: self.block_registry.tags(),
+            place: Place {
+                world: world_of(
+                    &self.chunk_store,
+                    self.block_registry.block_state_table(),
+                    &self.block_entity_anim,
+                    &self.world_border,
+                    &obstacles,
+                ),
+                fast_lava: self.player.fast_lava,
+            },
+        };
+        if let Some(mount) = self.entity_store.living.get_mut(&id) {
+            ridden::tick(mount, rider.as_ref(), ride);
+        }
+    }
+
+    /// The end of `rideTick` for `id`, which sits on `vehicle`
+    /// (`Entity.positionRider`).
+    pub(super) fn seat_rider(&mut self, id: i32, vehicle: i32, driven: bool) {
         let seat = self.carriers().seat(vehicle, id, &self.entity_store.living);
-        let boat = self
-            .boat(vehicle)
-            .map(|boat| (boat.y_rot, boat.drive.delta_rotation));
-        let Some(mount) = self.entity_store.living.get_mut(&id) else {
+        // `AbstractHorse.positionRider`, and a chicken's.
+        let body = (self.entity_store.living.get(&vehicle))
+            .filter(|mount| {
+                is_abstract_horse(mount.entity_type) || mount.entity_type == EntityKind::Chicken
+            })
+            .map(|mount| mount.body_y_rot_deg);
+        let Some(rider) = self.entity_store.living.get_mut(&id) else {
+            if let Some((rider, seat)) = self.model_entities.entities.get_mut(&id).zip(seat) {
+                rider.position = seat.into();
+            }
             return;
         };
         if let Some(seat) = seat {
-            mount.position = seat.into();
+            let size = f64::from(rider.age_scale()) * f64::from(entity_scale(rider));
+            let height = vehicle_attachment(rider.entity_type) * size;
+            rider.position = (seat - DVec3::Y * height).into();
         }
-        if let Some((y_rot, turned)) = boat {
-            // `AbstractBoat.positionRider`: it turns with the boat.
-            let look = boat::rider_look(y_rot, mount.look_dir.y_rot_deg() + turned);
-            mount.look_dir = LookDirection::new(look, mount.look_dir.x_rot_deg());
-            mount.head_y_rot_deg = look;
-            mount.body_y_rot_deg = y_rot;
+        rider.mount.land();
+        rider.body_y_rot_deg = body.unwrap_or(rider.body_y_rot_deg);
+        if let Some(boat) = self.model_entities.entities.get(&vehicle) {
+            turn_with_boat(rider, id, boat, driven, session_protocol());
         }
     }
 
-    fn vehicle_pose(&self, id: i32) -> Option<Pose> {
-        if let Some(mount) = self.entity_store.living.get(&id) {
-            return Some(Pose {
-                position: *mount.position,
-                y_rot: mount.look_dir.y_rot_deg(),
-                x_rot: mount.look_dir.x_rot_deg(),
+    /// `PistonMovingBlockEntity.tick` for the living and the vehicles: the
+    /// block moving at `pos` pushes them along until it has come as far as
+    /// `progress`, whoever moves them otherwise.
+    pub fn push_entities(&mut self, pos: BlockPos, piston: &MovingPiston, progress: f32) {
+        let tick = self.tick_count;
+        let block = Aabb::block(pos.x, pos.y, pos.z);
+        let reach = Aabb::new(block.min - 2.0, block.max + 2.0);
+        let close = |at: Position| at.distance_squared(block.min) < 24.0 * 24.0;
+        let living = (self.entity_store.living.iter())
+            .filter(|(_, mob)| close(mob.position) && !mob.is_armor_stand_marker())
+            .map(|(id, mob)| {
+                let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
+                (*id, aabb)
             });
+        let vehicles = (self.model_entities.entities.iter())
+            .filter(|(_, other)| close(other.position) && model_entity::is_vehicle(other.kind))
+            .filter_map(|(id, other)| Some((*id, other.pick_box()?.0)));
+        let pushed: Vec<i32> = living
+            .chain(vehicles)
+            .filter(|(_, aabb)| aabb.intersects(&reach))
+            .map(|(id, _)| id)
+            .collect();
+        for id in pushed {
+            let driven = self.drives_vehicle(id);
+            let steered = self.steersman(id).is_some();
+            let obstacles = self.obstacles(id);
+            let boat = (self.rides().vehicle_of(id)).and_then(|vehicle| self.hull(vehicle));
+            let place = Place {
+                world: world_of(
+                    &self.chunk_store,
+                    self.block_registry.block_state_table(),
+                    &self.block_entity_anim,
+                    &self.world_border,
+                    &obstacles,
+                ),
+                fast_lava: self.player.fast_lava,
+            };
+            // `Entity.canSimulateMovement`: from 26.3 on slime only throws
+            // what this client moves.
+            let keeps_speed = !driven && session_protocol() >= PROTOCOL_26_3;
+            let push = |body: &mut Body| {
+                let speed = body.velocity;
+                push_by_moving_piston(body, place, pos, piston, progress, tick);
+                if keeps_speed {
+                    body.velocity = speed;
+                }
+            };
+            if let Some(mob) = self.entity_store.living.get_mut(&id) {
+                let from = *mob.position;
+                ridden::moved_by(mob, steered, boat, push);
+                let (at, dims) = (*mob.position, living_entity_dimensions(mob));
+                mob.glide.moved(at - from, at.y, dims, place.world);
+            } else if let Some(vehicle) = self.model_entities.entities.get_mut(&id) {
+                let (from, speed) = (*vehicle.position, vehicle.velocity);
+                let dims = EntityDimensions::of(vehicle.kind);
+                let (at, speed) = vehicle.drive.moved_by(dims, from, speed, push);
+                (vehicle.position, vehicle.velocity) = (at.into(), speed);
+                vehicle.glide.moved(at - from, at.y, dims, place.world);
+            }
         }
-        let vehicle = self.model_entities.entities.get(&id)?;
-        Some(Pose {
-            position: *vehicle.position,
-            y_rot: vehicle.y_rot,
-            x_rot: vehicle.x_rot,
-        })
     }
 
-    /// What the parity recorder writes of the vehicle the player sits on.
+    /// `ClientboundSetPassengersPacket`: `riders` sit on `vehicle` now, of
+    /// those that are here, and nobody else does.
+    pub fn board(&mut self, vehicle: i32, riders: &[i32]) {
+        self.entity_store.set_passengers(vehicle, riders);
+        self.model_entities.set_passengers(vehicle, riders);
+        if vehicle == self.player.entity_id {
+            self.riding.carried = riders.to_vec();
+        } else {
+            self.riding.carried.retain(|rider| !riders.contains(rider));
+        }
+    }
+
+    /// `handleRemoveEntities`: the entities `ids` are gone, and whoever sat on
+    /// one is off it, the player and what they ride too.
+    pub fn lose_vehicles(&mut self, ids: &[i32]) {
+        for &id in ids {
+            let mut rider = self.player.entity_id;
+            let carried = self.rides().vehicles().any(|vehicle| {
+                let here = vehicle == id;
+                if !here {
+                    rider = vehicle;
+                }
+                here
+            });
+            if carried {
+                self.riding.lost = Some(id);
+                self.dismount(rider);
+            }
+        }
+        let lost = |id: &i32| ids.contains(id);
+        for mob in self.entity_store.living.values_mut() {
+            mob.vehicle = mob.vehicle.filter(|vehicle| !lost(vehicle));
+            mob.passengers.retain(|rider| !lost(rider));
+        }
+        for entity in self.model_entities.entities.values_mut() {
+            entity.vehicle = entity.vehicle.filter(|vehicle| !lost(vehicle));
+            entity.passengers.retain(|rider| !lost(rider));
+        }
+        self.riding.carried.retain(|rider| !lost(rider));
+        self.entity_ticks.remove(ids);
+    }
+
+    /// `Entity.stopRiding`.
+    fn dismount(&mut self, rider: i32) {
+        let vehicle = self.vehicle_slot(rider).and_then(Option::take);
+        if rider == self.player.entity_id {
+            self.interaction.hands_busy = false;
+        }
+        let Some(vehicle) = vehicle else { return };
+        if let Some(mount) = self.entity_store.living.get_mut(&vehicle) {
+            mount.passengers.retain(|&id| id != rider);
+        } else if let Some(entity) = self.model_entities.entities.get_mut(&vehicle) {
+            entity.passengers.retain(|&id| id != rider);
+        }
+    }
+
+    /// The end of `LivingEntity.tickDeath`: the player is off what they ride,
+    /// whoever they carried is off them, and they no longer tick.
+    pub fn remove_player(&mut self) {
+        self.dismount(self.player.entity_id);
+        for rider in std::mem::take(&mut self.riding.carried) {
+            if let Some(vehicle) = self.vehicle_slot(rider) {
+                *vehicle = None;
+            }
+        }
+        self.entity_ticks.remove(&[self.player.entity_id]);
+    }
+
+    /// What keeps whoever sits on vehicle `id` dry, if that is a boat.
+    pub(super) fn hull(&self, id: i32) -> Option<Hull> {
+        let boat = self.boat(id)?;
+        Some(boat.drive.hull(*boat.position))
+    }
+
+    /// What the parity recorder writes of vehicle `id`.
     #[cfg(feature = "test-harness")]
-    pub fn vehicle_state(&self) -> String {
-        let Some(id) = self.riding_vehicle_id else {
-            return String::new();
-        };
-        let Some(pose) = self.vehicle_pose(id) else {
+    pub fn vehicle_state(&self, id: i32) -> String {
+        let Some(pose) = self.guided(id).map(|vehicle| vehicle.at()) else {
             return String::new();
         };
         let v = match self.entity_store.living.get(&id) {
@@ -441,29 +775,33 @@ impl GameState {
             None => self.model_entities.entities[&id].velocity,
         };
         let p = pose.position;
+        let is = if self.riding_vehicle_id == Some(id) {
+            "mount"
+        } else {
+            "was"
+        };
         format!(
-            " mount {:?} {:?} {:?} v {:?} {:?} {:?} yaw {:?}",
+            " {is} {:?} {:?} {:?} v {:?} {:?} {:?} yaw {:?}",
             p.x, p.y, p.z, v.x, v.y, v.z, pose.y_rot,
         )
     }
 
     /// `ServerboundMoveVehiclePacket.fromEntity` of the vehicle under all
-    /// others, if this client moves it: where it is, or is gliding to.
+    /// others, if this client moves it.
     pub fn vehicle_packet(&self) -> Option<Vec<u8>> {
-        let root = self.driven_root()?;
-        let (goal, on_ground) = match self.entity_store.living.get(&root) {
-            Some(mount) => (mount.mount.glide.goal(), mount.on_ground),
-            None => {
-                let drive = &self.model_entities.entities.get(&root)?.drive;
-                (drive.glide.goal(), drive.on_ground)
-            }
-        };
-        let pose = goal.or_else(|| self.vehicle_pose(root))?;
+        self.place_of(self.driven_root()?)
+    }
+
+    /// `ServerboundMoveVehiclePacket.fromEntity`: where vehicle `id` is, or
+    /// is gliding to.
+    fn place_of(&self, id: i32) -> Option<Vec<u8>> {
+        let vehicle = self.guided(id)?;
+        let at = vehicle.goal();
         Some(encode_move_vehicle(
-            pose.position,
-            pose.y_rot,
-            pose.x_rot,
-            on_ground,
+            at.position,
+            at.y_rot,
+            at.x_rot,
+            vehicle.on_ground(),
         ))
     }
 
@@ -471,110 +809,91 @@ impl GameState {
     /// client has it. The answer to that.
     pub fn correct_vehicle(&mut self, to: Pose) -> Option<Vec<u8>> {
         let root = self.driven_root()?;
-        let goal = match self.entity_store.living.get(&root) {
-            Some(mount) => mount.mount.glide.goal(),
-            None => self.boat(root)?.drive.glide.goal(),
-        };
-        let at = goal.or_else(|| self.vehicle_pose(root))?;
-        if at.position.distance(to.position) > f64::from(1.0e-5_f32) {
-            self.put_vehicle(root, to);
+        let vehicle = self.guided_mut(root)?;
+        if vehicle.goal().position.distance(to.position) > f64::from(1.0e-5_f32) {
+            // `Entity.absSnapTo`.
+            let within = |at: f64| at.clamp(-3.0e7, 3.0e7);
+            let at = to.position;
+            vehicle.glide_mut().cancel();
+            vehicle.put(Pose {
+                position: DVec3::new(within(at.x), at.y, within(at.z)),
+                y_rot: to.y_rot % 360.0,
+                x_rot: to.x_rot.clamp(-90.0, 90.0),
+            });
         }
         self.vehicle_packet()
     }
 
-    /// `Entity.absSnapTo`.
-    fn put_vehicle(&mut self, id: i32, to: Pose) {
-        if let Some(mount) = self.entity_store.living.get_mut(&id) {
-            mount.position = to.position.into();
-            mount.prev_position = mount.position;
-            mount.look_dir = LookDirection::new(to.y_rot, to.x_rot);
-            mount.prev_look_dir = mount.look_dir;
-            mount.mount.glide.cancel();
-        } else if let Some(vehicle) = self.model_entities.entities.get_mut(&id) {
-            vehicle.put(to);
+    /// `handleMoveEntity`: the server moved entity `id` `by` so much, on the
+    /// way it took (`path`), and turned it. Where the server has it then, if
+    /// it glides at all.
+    pub fn move_entity(
+        &mut self,
+        id: i32,
+        by: Option<DVec3>,
+        rotation: Option<(f32, f32)>,
+        path: &[PathStep],
+        on_ground: bool,
+    ) -> Option<DVec3> {
+        let driven = self.drives_vehicle(id);
+        let entity = self.guided_mut(id)?;
+        entity.moved(by, rotation, path, on_ground, driven);
+        Some(entity.glide().base())
+    }
+
+    /// `handleEntityPositionSync`: the server says where entity `id` is.
+    pub fn sync_entity(&mut self, id: i32, to: Pose, path: &[PathStep], on_ground: bool) {
+        let (driven, ticks) = (self.drives_vehicle(id), self.is_ticking(id));
+        if let Some(entity) = self.guided_mut(id)
+            && entity.synced(to, path, on_ground, driven, ticks)
+        {
+            self.reseat_player(id);
         }
     }
 
-    /// `PositionMoveRotation.calculateAbsolute` for a vehicle or mob that is
-    /// here: what a teleport `relative` to where it is comes to.
-    pub fn absolute_move(&self, id: i32, change: Moved, relative: Relative) -> Moved {
-        if relative == Relative::default() {
-            return change;
-        }
-        let Some(from) = self.vehicle_pose(id) else {
-            return change;
+    /// `handleTeleportEntity`: the server puts entity `id` somewhere, or
+    /// that far from where it is, whoever moves it. Where that is, and what
+    /// the server hears of it if this client moves it and it is there at
+    /// once.
+    pub fn teleport_entity(
+        &mut self,
+        id: i32,
+        change: Moved,
+        relative: Relative,
+    ) -> Option<(DVec3, Option<Vec<u8>>)> {
+        let driven = self.drives_vehicle(id);
+        let may_glide = self.is_ticking(id) || !driven || relative.x || relative.y || relative.z;
+        // `Entity.getKnownMovement`: as fast as the player who steers it.
+        let steersman = self.steersman(id);
+        let speed = match steersman.and_then(|id| self.entity_store.living.get(&id)) {
+            Some(player) => Some(player.velocity),
+            None => steersman.map(|_| *self.player.velocity),
         };
-        let mut velocity = match self.entity_store.living.get(&id) {
-            Some(mount) => mount.velocity,
-            None => self.model_entities.entities[&id].velocity,
-        };
-        let add = |on: bool, from: f64| if on { from } else { 0.0 };
-        let turn = |on: bool, from: f32| if on { from } else { 0.0 };
-        let y_rot = change.pose.y_rot + turn(relative.y_rot, from.y_rot);
-        let x_rot = (change.pose.x_rot + turn(relative.x_rot, from.x_rot)).clamp(-90.0, 90.0);
-        if relative.rotate_delta {
-            velocity = crate::physics::vehicle::turn_about(
-                velocity,
-                from.x_rot - x_rot,
-                from.y_rot - y_rot,
-            );
+        let entity = self.guided_mut(id)?;
+        let speed = speed.unwrap_or(*entity.velocity());
+        let to = change.after(entity.goal(), speed, relative);
+        let old = change.after(entity.was_at(), DVec3::ZERO, relative);
+        let at_once = entity.teleported(to.pose, to.velocity, old.pose, may_glide);
+        entity.set_on_ground(to.on_ground);
+        let mut answer = None;
+        if at_once && self.rides_on(id) {
+            self.reseat_player(id);
+            answer = self.place_of(id).filter(|_| driven);
         }
-        Moved {
-            pose: Pose {
-                position: change.pose.position
-                    + DVec3::new(
-                        add(relative.x, from.position.x),
-                        add(relative.y, from.position.y),
-                        add(relative.z, from.position.z),
-                    ),
-                y_rot,
-                x_rot,
-            },
-            velocity: change.velocity
-                + DVec3::new(
-                    add(relative.delta_x, velocity.x),
-                    add(relative.delta_y, velocity.y),
-                    add(relative.delta_z, velocity.z),
-                ),
-            on_ground: change.on_ground,
-        }
+        Some((to.pose.position, answer))
     }
 
-    /// `handleTeleportEntity` for a vehicle this client moves: it glides
-    /// there, or is there at once if that is far, which the server hears.
-    pub fn teleport_vehicle(&mut self, id: i32, to: Moved) -> Option<Vec<u8>> {
-        let from = self.vehicle_pose(id)?;
-        let far = from.position.distance_squared(to.pose.position) > GLIDE_RANGE * GLIDE_RANGE;
-        if far {
-            self.put_vehicle(id, to.pose);
+    /// Whoever moved vehicle `id` out of turn takes the player on it along
+    /// (`positionRider` and `setOldPosAndRot`).
+    fn reseat_player(&mut self, id: i32) {
+        if !self.rides_on(id) {
+            return;
         }
-        if let Some(mount) = self.entity_store.living.get_mut(&id) {
-            mount.velocity = to.velocity;
-            mount.on_ground = to.on_ground;
-            if !far {
-                mount.mount.glide.begin(from, to.pose, GLIDE_STEPS);
-            }
-        } else if let Some(vehicle) = self.model_entities.entities.get_mut(&id) {
-            vehicle.velocity = to.velocity;
-            vehicle.drive.on_ground = to.on_ground;
-            if !far {
-                vehicle.drive.glide.begin(from, to.pose, GLIDE_STEPS);
-            }
+        if self.riding_vehicle_id == Some(id) {
+            self.settle_rider();
         }
-        if !far {
-            return None;
-        }
-        if let Some(seat) = self.riding_seat() {
-            self.player.position = seat.into();
-            self.player.prev_position = self.player.position;
-        }
-        let pose = self.vehicle_pose(id)?;
-        Some(encode_move_vehicle(
-            pose.position,
-            pose.y_rot,
-            pose.x_rot,
-            to.on_ground,
-        ))
+        self.player.prev_position = self.player.position;
+        self.player.prev_look_dir = self.player.look_dir;
     }
 
     /// The end of `LocalPlayer.rideTick`: the keys a rower holds go to the
@@ -593,7 +912,7 @@ impl GameState {
         }
     }
 
-    /// `positionRider` for the local player once everything has moved: their
+    /// `positionRider` for the local player at the end of their turn: their
     /// seat, and in a boat their look, which turns with it and stays within
     /// 105 degrees of its bow. The view makes the turn over the frames to the
     /// next tick, and before 26.3 the server hears of it then.
@@ -607,22 +926,199 @@ impl GameState {
         let from = self.player.look_dir.y_rot_deg();
         self.rider_turn = self.boat(vehicle).map(|boat| {
             let turned = from + boat.drive.delta_rotation;
-            let end = boat::rider_look(boat.y_rot, turned);
-            RiderTurn::new(from, boat.drive.delta_rotation + (end - turned), end)
+            RiderTurn::new(from, boat::rider_look(boat.y_rot, turned))
         });
     }
 
-    /// `AbstractBoat.onPassengerTurned`: how far a rider facing `facing` may
-    /// look.
-    pub fn clamp_rider_look(&self, facing: f32) -> f32 {
+    /// `AbstractBoat.onPassengerTurned`: where the player ends up facing when
+    /// the mouse turns them to `facing`.
+    pub fn turn_rider(&mut self, facing: f32) -> f32 {
         let boat = self.riding_vehicle_id.and_then(|id| self.boat(id));
-        boat.map_or(facing, |boat| {
-            let off = crate::entity::wrap_degrees(facing - boat.y_rot);
-            if off.abs() > 105.0 {
-                boat::rider_look(boat.y_rot, facing)
-            } else {
-                facing
-            }
-        })
+        let end = boat.map_or(facing, |boat| boat::rider_look(boat.y_rot, facing));
+        if let Some(turn) = &mut self.rider_turn {
+            turn.end = end;
+        }
+        end
+    }
+
+    /// 26.3's `AbstractBoat.handleEntityEvent`: the bubble column under boat
+    /// `id` throws it up or pulls it down, if this client moves it.
+    pub fn bubble_column_event(&mut self, id: i32, launch: bool) {
+        if self.drives_vehicle(id)
+            && let Some(vehicle) = self.model_entities.entities.get_mut(&id)
+            && model_entity::boat(vehicle.kind).is_some()
+        {
+            boat::column_event(&mut vehicle.velocity, launch);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(x: f64, y_rot: f32) -> Pose {
+        Pose {
+            position: DVec3::new(x, 64.0, 0.0),
+            y_rot,
+            x_rot: 10.0,
+        }
+    }
+
+    fn mob(kind: EntityKind, vehicle: Option<i32>, passengers: &[i32]) -> LivingEntity {
+        let (at, look) = (Position::default(), LookDirection::default());
+        let mut mob = LivingEntity::new(kind, at, look, uuid::Uuid::nil());
+        mob.vehicle = vehicle;
+        mob.passengers = passengers.to_vec();
+        mob
+    }
+
+    /// This client moves the mount that obeys the player, the boat that is in
+    /// and what else follows from there, but not what only carries them.
+    #[test]
+    fn whoever_steers_moves_all_that_is_under_them() {
+        let saddled = |vehicle: Option<i32>, passengers: &[i32]| {
+            let mut horse = mob(EntityKind::Horse, vehicle, passengers);
+            let saddle = azalea_inventory::ItemStack::new(ItemKind::Saddle, 1);
+            horse.set_equipment(EquipmentSlot::Saddle, saddle);
+            horse
+        };
+        let mut models = ModelEntityStore::default();
+        let at = Position::default();
+        models.spawn(3, EntityKind::OakBoat, at, DVec3::ZERO, 0.0, 0.0);
+        models.set_passengers(3, &[2]);
+        let driven = |living: &HashMap<i32, LivingEntity>, player: i32| {
+            let rides = Rides {
+                player,
+                vehicle: Some(2),
+                carried: &[],
+                hands: [None; 2],
+                living,
+                models: &models,
+            };
+            rides.driven().collect::<Vec<_>>()
+        };
+        // The player, 1, on a horse, 2, in a boat, 3.
+        let on_horse = HashMap::from([(2, saddled(Some(3), &[1, 4]))]);
+        assert_eq!(driven(&on_horse, 1), [2, 3]);
+        // Behind somebody else they move nothing.
+        assert!(driven(&on_horse, 4).is_empty());
+        // A horse on a pig leads it, but not one on an armor stand, or a slime.
+        let under = |kind, rider| {
+            let mut led = saddled(Some(5), &[1]);
+            led.entity_type = rider;
+            HashMap::from([(2, led), (5, mob(kind, None, &[2]))])
+        };
+        assert_eq!(
+            driven(&under(EntityKind::Pig, EntityKind::Horse), 1),
+            [2, 5]
+        );
+        assert_eq!(
+            driven(&under(EntityKind::ArmorStand, EntityKind::Horse), 1),
+            [2]
+        );
+        assert!(driven(&under(EntityKind::Pig, EntityKind::Slime), 1).is_empty());
+    }
+
+    /// What a teleport leaves relative counts from where the entity is, the
+    /// rest doesn't.
+    #[test]
+    fn a_teleport_may_start_from_where_the_entity_is() {
+        let change = Moved {
+            pose: pose(5.0, 90.0),
+            velocity: DVec3::Z,
+            on_ground: true,
+        };
+        let (from, speed) = (pose(100.0, 30.0), DVec3::new(1.0, 0.0, 0.0));
+        let to = change.after(from, speed, Relative::default());
+        assert_eq!((to.pose, to.velocity), (change.pose, change.velocity));
+        let along = Relative {
+            x: true,
+            y_rot: true,
+            delta_x: true,
+            ..Relative::default()
+        };
+        let to = change.after(from, speed, along);
+        assert_eq!(to.pose, pose(105.0, 120.0));
+        assert_eq!(to.velocity, DVec3::new(1.0, 0.0, 1.0));
+        // It looks no further up than straight.
+        let up = Relative {
+            x_rot: true,
+            ..Relative::default()
+        };
+        let steep = Pose {
+            x_rot: 85.0,
+            ..from
+        };
+        assert_eq!(change.after(steep, speed, up).pose.x_rot, 90.0);
+    }
+
+    /// A pig and a player in a boat that faces 40 degrees and turns by 5:
+    /// where each looks, and its body and head point.
+    fn in_boat(kind: EntityKind, id: i32, others: usize, driven: bool, protocol: i32) -> [f32; 3] {
+        let mut boats = ModelEntityStore::default();
+        let at = Position::default();
+        boats.spawn(1, EntityKind::OakBoat, at, DVec3::ZERO, 40.0, 0.0);
+        let boat = boats.entities.get_mut(&1).unwrap();
+        boat.drive.delta_rotation = 5.0;
+        boat.passengers = vec![id; 1 + others];
+        let look = LookDirection::new(200.0, 0.0);
+        let mut rider = LivingEntity::new(kind, at, look, uuid::Uuid::nil());
+        turn_with_boat(&mut rider, id, boat, driven, protocol);
+        [
+            rider.look_dir.y_rot_deg(),
+            rider.body_y_rot_deg,
+            rider.head_y_rot_deg,
+        ]
+    }
+
+    /// Up to 26.2 whoever sits in a boat turns with it, as far as 105 degrees
+    /// from its bow, and an animal in a full one sits across it.
+    #[test]
+    fn a_boat_turns_its_riders_with_it() {
+        let animal = |id, others| in_boat(EntityKind::Pig, id, others, false, 776);
+        assert_eq!(animal(4, 0), [145.0, 40.0, 145.0]);
+        assert_eq!(animal(4, 1), [145.0, 130.0, 235.0]);
+        assert_eq!(animal(5, 1), [145.0, 310.0, 415.0]);
+        let breeze = in_boat(EntityKind::Breeze, 4, 0, false, 776);
+        assert_eq!(breeze[0], 200.0);
+    }
+
+    /// From 26.3 on a mob faces where the boat does, its head within 75
+    /// degrees of that; a player still looks around.
+    #[test]
+    fn a_boat_has_mobs_face_ahead() {
+        let animal = |others, driven| in_boat(EntityKind::Pig, 4, others, driven, PROTOCOL_26_3);
+        assert_eq!(animal(0, false), [40.0, 40.0, 115.0]);
+        assert_eq!(animal(1, false), [130.0, 130.0, 200.0]);
+        assert_eq!(animal(1, true), [130.0, 130.0, 205.0]);
+        let player = in_boat(EntityKind::Player, 4, 1, false, PROTOCOL_26_3);
+        assert_eq!(player, [145.0, 40.0, 200.0]);
+    }
+
+    /// The vehicle taken from under the player is remembered until they get
+    /// on another, or its id means something else.
+    #[test]
+    fn a_lost_vehicle_is_remembered_until_the_next() {
+        let lost = || Riding {
+            lost: Some(5),
+            ..Riding::default()
+        };
+        let mut riding = lost();
+        riding.entity_added(6);
+        assert!(riding.lost(5) && !riding.lost(6));
+        riding.entity_added(5);
+        assert!(!riding.lost(5));
+        riding = lost();
+        riding.boarded();
+        assert!(!riding.lost(5));
+    }
+
+    /// Up to 26.2 the client says where such a vehicle's teleport put the
+    /// player; from 26.3 on it doesn't.
+    #[test]
+    fn only_an_old_client_answers_a_lost_vehicles_teleport() {
+        assert!([774, 775, 776].into_iter().all(echoes_lost_teleport));
+        assert!(!echoes_lost_teleport(PROTOCOL_26_3));
     }
 }

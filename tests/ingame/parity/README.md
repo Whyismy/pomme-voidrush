@@ -26,7 +26,9 @@ POMME_PARITY_DIR=<dir> just ingame-test --version 1.21.11 parity/packets
 ```
 
 `<dir>/scenarios/*.txt` holds the scripts, and the recordings go to
-`<dir>/out/pomme`. `packets.toml` lists the scenarios to play.
+`<dir>/out/pomme`. `packets.toml` lists the scenarios to play, `mounts.toml`
+those on something to ride, in the order the recorder plays them (by name):
+each starts from the world the one before it left.
 
 Vanilla's recorder runs its server in step with the client. The one pomme joins
 runs freely, so what a command does (a teleport, an effect, a block change)
@@ -36,10 +38,38 @@ nothing wrong. `POMME_PARITY_LEAD` makes up for it:
 - `hold` stops the client at a command until the server has answered it, which
   is right for teleports, effects and attributes;
 - `1` sends commands a tick early and unset sends them as they come, which is
-  right for what the server goes on doing by itself, like a mob's death.
+  right for what the server goes on doing by itself, like a mob's death;
+- `step` stops the client at every key as well and lets it catch up with the
+  server afterwards, which is right for what the server's own clock decides:
+  a horse that rears, a camel that sits down.
 
 A scenario passes if it matches in any of them. Run it on a machine with cores
 to spare.
+
+## Playing vanilla's session back
+
+Two servers never answer alike, so the recordings above still differ where the
+server had a say. The recorder can write down its whole session as well: every
+packet the client handled, every tick and every key, in the order they came.
+`replay.py` is a server that says all of it again to pomme, whatever pomme
+answers, and pomme handles the same packets between the same two ticks:
+
+```sh
+python tests/ingame/parity/replay.py <session.log> 26.3 <out>
+```
+
+Nothing is left to timing or to the server's dice then, so any difference is a
+bug. `<out>` has the recording of each scenario, and in `world.log` where every
+mob and vehicle was after each tick, which the session has too. A line of the
+session is one of
+
+- `L`, `C` and `G` with a packet the client got during login, configuration or
+  play, in hex;
+- `T`, a tick of the client's, `A` and what the script did in it, `B` and `E`
+  with a scenario's name before and after it, `J` once the loading screen is
+  gone and `Z` at the end;
+- `S` and `e`, where the player and everybody else were after that tick, and
+  `#`, a command of the server's: for whoever compares.
 
 ## The one deliberate difference
 

@@ -8,6 +8,7 @@ pub mod end_crystal;
 pub mod experience_orb;
 pub mod falling_block;
 pub mod fishing_hook;
+pub mod glide;
 pub mod glowing;
 pub mod heads;
 pub mod interaction;
@@ -33,11 +34,13 @@ use glam::DVec3;
 
 use crate::attribute::AttributeMap;
 use crate::entity::components::{LookDirection, Position};
+use crate::entity::glide::{Gait, Glide, Guided, Pose, wrap_degrees_f64};
 use crate::entity::villager::{VillagerKind, VillagerProfession};
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
-use crate::physics::collision::resolve_collision;
+use crate::physics::collision::{CollisionWorld, resolve_collision};
 use crate::physics::ridden::MountData;
+use crate::physics::vehicle::PROTOCOL_26_3;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::pipelines::entity_renderer::{
     ARMOR_SLOTS, ArmorRenderInfo, armor_render_info,
@@ -941,7 +944,9 @@ fn normalize_player_index_at(kind: EntityKind, index: u8, protocol: i32) -> u8 {
     }
 }
 
-const INTERPOLATION_STEPS: i32 = 3;
+/// How many ticks a head takes to where the server turned it
+/// (`ClientPacketListener.handleRotateMob`).
+const HEAD_STEPS: i32 = 3;
 /// Vanilla `LivingEntity.hurtDuration`, never assigned anything but 10.
 pub const HURT_DURATION: u8 = 10;
 /// Vanilla default arm-swing duration in ticks
@@ -1199,11 +1204,10 @@ pub struct LivingEntity {
     tentacle_movement: f32,
     tentacle_speed: f32,
     rotate_speed: f32,
-    interp_target: Position,
-    interp_look_dir: LookDirection,
-    pub(crate) interp_steps: i32,
-    interp_head_y_rot_deg: f32,
-    interp_head_y_rot_steps: i32,
+    /// Its way to where the server put it.
+    pub glide: Glide,
+    head_goal_deg: f32,
+    head_steps: i32,
 }
 
 /// A baby's (width, height) from the adult's: vanilla `BABY_DIMENSIONS`,
@@ -1221,13 +1225,6 @@ pub(crate) fn baby_dimensions(kind: EntityKind, width: f32, height: f32) -> (f32
     (width * scale, height * scale)
 }
 
-/// Vanilla `Entity.getPassengerRidingPosition`'s height: the type's passenger
-/// attachment (`EntityType.Builder.passengerAttachments`, else the top of
-/// its box) at the entity's size, its age and `scale` attribute. Server
-/// rigs ride displays on scaled mobs and offset their models by exactly
-/// this, so a wrong height sinks or floats the whole rig.
-// TODO: the other `passengerAttachments` overrides and the horizontal and
-// multi-seat ones (camels, boats, minecarts).
 /// Vanilla `Player.POSES`' heights: gliding, swimming and spin attacks are
 /// 0.6 tall, sneaking 1.5, sleeping and dying 0.2.
 pub fn player_pose_height(pose: u32, crouching: bool) -> f32 {
@@ -1250,11 +1247,11 @@ pub fn creeper_swelling(entity: &LivingEntity, partial_tick: f32) -> f32 {
 }
 
 /// Vanilla `EntityType`'s vehicle attachment: how far above a rider's feet
-/// its seat is (`ridingOffset`, negated; a player's
+/// its seat is (`ridingOffset`, a float and negated; a player's
 /// `DEFAULT_VEHICLE_ATTACHMENT`).
 pub fn vehicle_attachment(kind: EntityKind) -> f64 {
-    match kind {
-        EntityKind::Player | EntityKind::Mannequin => 0.6,
+    let height: f32 = match kind {
+        EntityKind::Player | EntityKind::Mannequin => return 0.6,
         EntityKind::Allay | EntityKind::Vex => -0.04,
         EntityKind::Ghast | EntityKind::HappyGhast => -0.5,
         EntityKind::Phantom => 0.125,
@@ -1276,32 +1273,79 @@ pub fn vehicle_attachment(kind: EntityKind) -> f64 {
         | EntityKind::ZombieVillager
         | EntityKind::ZombifiedPiglin => 0.7,
         _ => 0.0,
-    }
+    };
+    f64::from(height)
 }
 
-pub fn passenger_attachment_height(entity: &LivingEntity) -> f64 {
-    let dims = living_entity_dimensions(entity);
-    let scale = entity_scale(entity);
-    let unscaled = EntityDimensions::of(entity.entity_type).height * scale;
-    let age = if unscaled > 0.0 {
-        dims.height / unscaled
-    } else {
-        1.0
+/// Vanilla `EntityType.Builder.passengerAttachments`: how far above its feet
+/// and before its middle a mob carries its rider, if not on top of its box.
+fn passenger_attachment_of(kind: EntityKind) -> Option<(f64, f64)> {
+    // Those that are just a height are floats.
+    let height: f32 = match kind {
+        EntityKind::Chicken => return Some((0.7, -0.1)),
+        EntityKind::Fox => return Some((0.6375, -0.25)),
+        EntityKind::Frog => return Some((0.375, -0.25)),
+        EntityKind::Llama | EntityKind::TraderLlama => return Some((1.37, -0.3)),
+        EntityKind::Ravager => return Some((2.2625, -0.0625)),
+        EntityKind::Turtle => return Some((0.55625, -0.25)),
+        EntityKind::Wolf => return Some((0.81875, -0.0625)),
+        EntityKind::Cat => 0.5125,
+        EntityKind::Cow | EntityKind::Mooshroom => 1.36875,
+        EntityKind::Donkey | EntityKind::Goat => 1.1125,
+        EntityKind::Drowned | EntityKind::Piglin | EntityKind::PiglinBrute | EntityKind::Zombie => {
+            2.0125
+        }
+        EntityKind::ElderGuardian => 2.350625,
+        EntityKind::EnderDragon => 3.0,
+        EntityKind::Enderman => 2.80625,
+        EntityKind::Endermite | EntityKind::Silverfish => 0.2375,
+        EntityKind::Evoker
+        | EntityKind::Illusioner
+        | EntityKind::Pillager
+        | EntityKind::Vindicator
+        | EntityKind::ZombifiedPiglin => 2.0,
+        EntityKind::Ghast => 4.0625,
+        EntityKind::Guardian => 0.975,
+        EntityKind::Hoglin | EntityKind::Zoglin => 1.49375,
+        EntityKind::Horse => 1.44375,
+        EntityKind::Husk => 2.075,
+        EntityKind::Mule => 1.2125,
+        EntityKind::Nautilus | EntityKind::ZombieNautilus => 1.1375,
+        EntityKind::Ocelot => 0.6375,
+        EntityKind::Parrot => 0.4625,
+        EntityKind::Phantom => 0.3375,
+        EntityKind::Pig => 0.86875,
+        EntityKind::Sheep => 1.2375,
+        EntityKind::SkeletonHorse | EntityKind::ZombieHorse => 1.31875,
+        EntityKind::Sniffer => 2.09375,
+        EntityKind::Spider => 0.765,
+        EntityKind::Vex => 0.7375,
+        EntityKind::Warden => 3.15,
+        EntityKind::Witch => 2.2625,
+        EntityKind::ZombieVillager => 2.125,
+        _ => return None,
     };
-    let attachment = match entity.entity_type {
-        EntityKind::Ravager => 2.2625 * age * scale,
-        EntityKind::Zombie | EntityKind::PiglinBrute => 2.0125 * age * scale,
-        // `EntityTypes`' `passengerAttachments`: a rider sits in the saddle.
-        EntityKind::Horse => 1.44375 * age * scale,
-        EntityKind::Donkey => 1.1125 * age * scale,
-        EntityKind::Mule => 1.2125 * age * scale,
-        EntityKind::SkeletonHorse | EntityKind::ZombieHorse => 1.31875 * age * scale,
-        EntityKind::Llama | EntityKind::TraderLlama => 1.37 * age * scale,
-        EntityKind::Pig => 0.86875 * age * scale,
-        EntityKind::Nautilus | EntityKind::ZombieNautilus => 1.1375 * age * scale,
-        _ => dims.height,
+    Some((f64::from(height), 0.0))
+}
+
+/// Where a mob carries its rider (`Entity.getPassengerAttachmentPoint`),
+/// facing south: its type's passenger attachment at its size, its age and
+/// `scale` attribute. Server rigs ride displays on scaled mobs and offset
+/// their models by exactly this, so a wrong height sinks or floats the whole
+/// rig. Camels and happy ghasts have several seats (`physics::ridden::seat`).
+pub fn passenger_attachment(entity: &LivingEntity) -> DVec3 {
+    let height = match entity.entity_type {
+        // They carry it on top of whatever pose they are in.
+        EntityKind::Player | EntityKind::Mannequin => {
+            player_pose_height(entity.pose, entity.is_crouching)
+        }
+        kind => EntityDimensions::of(kind).height,
     };
-    f64::from(attachment)
+    let (height, z) =
+        passenger_attachment_of(entity.entity_type).unwrap_or((f64::from(height), 0.0));
+    let at_size =
+        |along: f64| along * f64::from(entity.age_scale()) * f64::from(entity_scale(entity));
+    DVec3::new(0.0, at_size(height), at_size(z))
 }
 
 /// Vanilla `LivingEntity.getScale`: the `scale` attribute, which sizes the
@@ -1322,8 +1366,11 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
     if entity.is_baby {
         (dims.width, dims.height) = baby_dimensions(entity.entity_type, dims.width, dims.height);
     }
-    // `Player.POSES`: a player's box in each pose.
-    if entity.entity_type == EntityKind::Player {
+    // `Avatar.POSES`: a player's box in each pose.
+    if matches!(
+        entity.entity_type,
+        EntityKind::Player | EntityKind::Mannequin
+    ) {
         dims.height = player_pose_height(entity.pose, entity.is_crouching);
     }
     // `Camel.SITTING_DIMENSIONS`.
@@ -1383,39 +1430,98 @@ fn pushes_local_player(entity: &LivingEntity) -> bool {
     // `Parrot.doPush` skips players; `ArmorStand.pushEntities` only pushes
     // rideable minecarts (servers park invisible stands as holograms and
     // pets on blocks people stand on). `EnderDragon.aiStep` never reaches
-    // `pushEntities`, and a vex has no physics while it ticks.
-    !matches!(
-        entity.entity_type,
-        EntityKind::Bat
-            | EntityKind::Parrot
-            | EntityKind::ArmorStand
-            | EntityKind::EnderDragon
-            | EntityKind::Vex
-    )
+    // `pushEntities`, and a vex has no physics while it ticks. Nobody pushes
+    // in their sleep (`LivingEntity.push`).
+    entity.sleeping_pos.is_none()
+        && !matches!(
+            entity.entity_type,
+            EntityKind::Bat
+                | EntityKind::Parrot
+                | EntityKind::ArmorStand
+                | EntityKind::EnderDragon
+                | EntityKind::Vex
+        )
 }
 
-/// The pusher's `isPushable`, which gates only the reciprocal impulse.
-// TODO: AbstractHorse.isPushable is `!isVehicle()`; ridden equines aren't
-// tracked.
+/// Whether the pusher gets the reciprocal impulse: not while it is ridden
+/// (`Entity.push`), else if `isPushable`, which horses are even dead.
 fn accepts_reciprocal_push(entity: &LivingEntity) -> bool {
-    is_equine(&entity.entity_type) || is_llama(entity.entity_type) || entity.health > 0.0
+    entity.passengers.is_empty() && (is_abstract_horse(entity.entity_type) || entity.health > 0.0)
 }
 
 /// `Entity.push(Entity)` impulses as (local player, remote entity).
 pub(crate) fn living_push_impulses(local: Position, remote: Position) -> Option<(DVec3, DVec3)> {
-    let mut x = remote.x - local.x;
-    let mut z = remote.z - local.z;
-    let mut distance = x.abs().max(z.abs()); // Mth.absMax
+    let mut away = DVec3::new(remote.x - local.x, 0.0, remote.z - local.z);
+    let mut distance = away.x.abs().max(away.z.abs()); // Mth.absMax
     if distance < f64::from(0.01_f32) {
         return None;
     }
     distance = distance.sqrt();
-    x /= distance;
-    z /= distance;
-    let scale = (1.0 / distance).min(1.0) * f64::from(0.05_f32);
-    x *= scale;
-    z *= scale;
-    Some((DVec3::new(-x, 0.0, -z), DVec3::new(x, 0.0, z)))
+    away /= distance;
+    // One after the other, as vanilla rounds.
+    away *= (1.0 / distance).min(1.0);
+    away *= f64::from(0.05_f32);
+    Some((-away, away))
+}
+
+/// `LivingEntity.tick`: last tick's angle, turned to within half a turn of
+/// this one's.
+fn near_angle(mut old: f32, now: f32) -> f32 {
+    // One that is so far off would have vanilla turn for ages.
+    if (now - old).abs() > 36000.0 {
+        return now;
+    }
+    while now - old < -180.0 {
+        old -= 360.0;
+    }
+    while now - old >= 180.0 {
+        old += 360.0;
+    }
+    old
+}
+
+impl Guided for LivingEntity {
+    fn at(&self) -> Pose {
+        Pose::new(*self.position, self.look_dir)
+    }
+
+    fn set_at(&mut self, to: Pose) {
+        self.position = to.position.into();
+        self.look_dir = to.look();
+    }
+
+    fn was_at(&self) -> Pose {
+        Pose::new(*self.prev_position, self.prev_look_dir)
+    }
+
+    fn set_was_at(&mut self, to: Pose) {
+        self.prev_position = to.position.into();
+        self.prev_look_dir = to.look();
+    }
+
+    fn velocity(&mut self) -> &mut DVec3 {
+        &mut self.velocity
+    }
+
+    fn on_ground(&self) -> bool {
+        self.on_ground
+    }
+
+    fn set_on_ground(&mut self, on_ground: bool) {
+        self.on_ground = on_ground;
+    }
+
+    fn glide(&self) -> &Glide {
+        &self.glide
+    }
+
+    fn glide_mut(&mut self) -> &mut Glide {
+        &mut self.glide
+    }
+
+    fn gait(&self) -> Gait {
+        Gait::of_living(self.entity_type)
+    }
 }
 
 impl LivingEntity {
@@ -1456,9 +1562,9 @@ impl LivingEntity {
             cape: CapeAnim::default(),
             skin_parts: 0,
             sleeping_pos: None,
-            // Spawn grounded: on_ground is packet-driven and a stationary
-            // entity gets no movement packet for up to 60 ticks.
-            on_ground: true,
+            // Only a movement packet says whether it stands, and one that
+            // keeps still gets none for up to 60 ticks.
+            on_ground: false,
             wool_color: None,
             is_sheared: false,
             // Non-default-only metadata means these may never be synced:
@@ -1585,9 +1691,8 @@ impl LivingEntity {
             swing_duration: SWING_DURATION,
             flapping: 1.0,
             target_squish: 0.0,
-            // Vanilla `AbstractCubeMob.wasOnGround` starts false; with the
-            // grounded spawn above this reproduces vanilla's first-track
-            // landing squash and skips the airborne-spawn stretch.
+            // `AbstractCubeMob.wasOnGround`: the first packet that says it
+            // stands squashes it.
             prev_on_ground: false,
             is_shaking: false,
             jump_ticks: 0,
@@ -1596,11 +1701,9 @@ impl LivingEntity {
             tentacle_movement: 0.0,
             tentacle_speed: 1.0 / (fastrand::f32() + 1.0) * 0.2,
             rotate_speed: 0.0,
-            interp_target: position,
-            interp_look_dir: look_dir,
-            interp_steps: 0,
-            interp_head_y_rot_deg: y_rot_deg,
-            interp_head_y_rot_steps: 0,
+            glide: Glide::at(*position),
+            head_goal_deg: y_rot_deg,
+            head_steps: 0,
         }
     }
 
@@ -1634,40 +1737,55 @@ impl LivingEntity {
         )
     }
 
-    fn interpolate_to_pos(&mut self, pos: Position) {
-        self.interp_target = pos;
-        self.interp_steps = INTERPOLATION_STEPS;
+    /// The type's size at its age (`LivingEntity.getAgeScale`), without its
+    /// `scale` attribute.
+    pub fn age_scale(&self) -> f32 {
+        let unscaled = EntityDimensions::of(self.entity_type).height * entity_scale(self);
+        let posed = matches!(self.entity_type, EntityKind::Player | EntityKind::Mannequin);
+        if unscaled > 0.0 && !posed {
+            living_entity_dimensions(self).height / unscaled
+        } else {
+            1.0
+        }
     }
 
-    /// Where it was gliding to when the local player took it over, and in
-    /// how many ticks.
-    pub fn take_interpolation(&mut self) -> Option<(DVec3, LookDirection, i32)> {
-        let steps = std::mem::take(&mut self.interp_steps);
-        (steps > 0).then(|| (*self.interp_target, self.interp_look_dir, steps))
-    }
-
-    pub fn tick_interpolation(&mut self) {
+    /// A tick begins where the last one ended (`Entity.setOldPosAndRot`,
+    /// `LivingEntity.baseTick`).
+    pub fn begin_tick(&mut self) {
         self.prev_position = self.position;
         self.prev_look_dir = self.look_dir;
+        self.prev_head_y_rot_deg = self.head_y_rot_deg;
+        self.prev_body_y_rot_deg = self.body_y_rot_deg;
+    }
 
-        if self.interp_steps > 0 {
-            let alpha = 1.0 / self.interp_steps as f64;
-            self.position = self.position.lerp(self.interp_target, alpha);
-            let y_rot = lerp_angle(
-                self.look_dir.y_rot_deg(),
-                self.interp_look_dir.y_rot_deg(),
-                1.0 / self.interp_steps as f32,
-            );
-            let x_rot = self.look_dir.x_rot_deg()
-                + (self.interp_look_dir.x_rot_deg() - self.look_dir.x_rot_deg())
-                    / self.interp_steps as f32;
-            self.look_dir = LookDirection::new(y_rot, x_rot);
-            self.interp_steps -= 1;
-        } else {
-            // `LivingEntity.aiStep` for an entity that can't simulate movement.
+    /// `LivingEntity.tick` as far as it moves one that only goes where the
+    /// server puts it: its speed wanes unless it glides.
+    pub fn tick_moved(&mut self, world: CollisionWorld<'_>) {
+        self.begin_tick();
+        if !self.tick_glide(world) {
             self.velocity *= 0.98;
         }
-        // `LivingEntity.aiStep` then zeroes tiny components.
+        self.turn_head();
+        self.drop_small_speed();
+    }
+
+    /// A tick further to where the server put it: whether it glides, which
+    /// from 26.3 on it no longer does in the tick it arrives in.
+    pub fn tick_glide(&mut self, world: CollisionWorld<'_>) -> bool {
+        let glided = self.glide.goal().is_some();
+        let mut glide = std::mem::take(&mut self.glide);
+        let now = glide.step(self.at(), || living_entity_dimensions(self), world);
+        self.glide = glide;
+        self.set_at(now);
+        if crate::version::session_protocol() >= PROTOCOL_26_3 {
+            self.glide.goal().is_some()
+        } else {
+            glided
+        }
+    }
+
+    /// `LivingEntity.aiStep`: speeds too small to move by are none.
+    pub fn drop_small_speed(&mut self) {
         let v = &mut self.velocity;
         if self.entity_type == EntityKind::Player {
             if v.x * v.x + v.z * v.z < 9.0e-6 {
@@ -1685,18 +1803,26 @@ impl LivingEntity {
         if v.y.abs() < 0.003 {
             v.y = 0.0;
         }
+    }
 
-        self.prev_head_y_rot_deg = self.head_y_rot_deg;
-        if self.interp_head_y_rot_steps > 0 {
-            self.head_y_rot_deg = lerp_angle(
-                self.head_y_rot_deg,
-                self.interp_head_y_rot_deg,
-                1.0 / self.interp_head_y_rot_steps as f32,
-            );
-            self.interp_head_y_rot_steps -= 1;
+    /// `LivingEntity.aiStep`: the head a tick further to where the server
+    /// turned it.
+    pub fn turn_head(&mut self) {
+        if self.head_steps > 0 {
+            let from = f64::from(self.head_y_rot_deg);
+            let left = wrap_degrees_f64(f64::from(self.head_goal_deg) - from);
+            self.head_y_rot_deg = (from + 1.0 / f64::from(self.head_steps) * left) as f32;
+            self.head_steps -= 1;
         }
+    }
 
-        self.prev_body_y_rot_deg = self.body_y_rot_deg;
+    /// `LivingEntity.tick` keeps last tick's angles within half a turn of
+    /// this one's.
+    fn turn_old_angles(&mut self) {
+        let y_rot = near_angle(self.prev_look_dir.y_rot_deg(), self.look_dir.y_rot_deg());
+        self.prev_look_dir = LookDirection::new(y_rot, self.prev_look_dir.x_rot_deg());
+        self.prev_body_y_rot_deg = near_angle(self.prev_body_y_rot_deg, self.body_y_rot_deg);
+        self.prev_head_y_rot_deg = near_angle(self.prev_head_y_rot_deg, self.head_y_rot_deg);
     }
 
     /// Arm-swing progress 0..1 for the current frame. `swing_time` counts down,
@@ -1864,30 +1990,26 @@ impl LivingEntity {
                 self.tail_counter = 0;
             }
         }
+        // Vanilla sums up what is added before it adds it, and the rider's
+        // seat shows how that rounds.
+        let eased = |from: f32, opens: bool, share: f32| {
+            let (to, step) = if opens { (1.0, 0.05) } else { (0.0, -0.05) };
+            (from + ((to - from) * share + step)).clamp(0.0, 1.0)
+        };
         self.prev_eat_anim = self.eat_anim;
-        if self.is_eating {
-            self.eat_anim = (self.eat_anim + (1.0 - self.eat_anim) * 0.4 + 0.05).min(1.0);
-        } else {
-            self.eat_anim = (self.eat_anim - self.eat_anim * 0.4 - 0.05).max(0.0);
-        }
+        self.eat_anim = eased(self.eat_anim, self.is_eating, 0.4);
         self.prev_stand_anim = self.stand_anim;
         if self.is_standing {
             self.prev_eat_anim = 0.0;
             self.eat_anim = 0.0;
-            self.stand_anim = (self.stand_anim + (1.0 - self.stand_anim) * 0.4 + 0.05).min(1.0);
+            self.stand_anim = eased(self.stand_anim, true, 0.4);
         } else {
-            self.stand_anim = (self.stand_anim
-                + (0.8 * self.stand_anim * self.stand_anim * self.stand_anim - self.stand_anim)
-                    * 0.6
-                - 0.05)
-                .max(0.0);
+            let stand = self.stand_anim;
+            let falls = (0.8 * stand * stand * stand - stand) * 0.6 - 0.05;
+            self.stand_anim = (stand + falls).max(0.0);
         }
         self.prev_mouth_anim = self.mouth_anim;
-        if self.is_open_mouth {
-            self.mouth_anim = (self.mouth_anim + (1.0 - self.mouth_anim) * 0.7 + 0.05).min(1.0);
-        } else {
-            self.mouth_anim = (self.mouth_anim - self.mouth_anim * 0.7 - 0.05).max(0.0);
-        }
+        self.mouth_anim = eased(self.mouth_anim, self.is_open_mouth, 0.7);
     }
 
     /// Vanilla `Entity.updateFluidInteraction`: true when any water column in
@@ -2481,29 +2603,6 @@ impl EntityStore {
             .insert(id, LivingEntity::new(entity_type, position, look_dir, uuid));
     }
 
-    pub fn move_living_delta(&mut self, id: i32, dx: f64, dy: f64, dz: f64, on_ground: bool) {
-        if let Some(entity) = self.living.get_mut(&id) {
-            let target = entity.interp_target + DVec3::new(dx, dy, dz);
-            entity.interpolate_to_pos(target);
-            entity.on_ground = on_ground;
-        }
-    }
-
-    /// The server moved a mob this client moves itself: that only counts for
-    /// what its later moves start from (`VecDeltaCodec.setBase`).
-    pub fn note_living_position(&mut self, id: i32, from: impl FnOnce(DVec3) -> DVec3) {
-        if let Some(entity) = self.living.get_mut(&id) {
-            entity.interp_target = from(*entity.interp_target).into();
-        }
-    }
-
-    pub fn teleport_living(&mut self, id: i32, position: Position, on_ground: bool) {
-        if let Some(entity) = self.living.get_mut(&id) {
-            entity.interpolate_to_pos(position);
-            entity.on_ground = on_ground;
-        }
-    }
-
     /// Apply LivingEntity SLEEPING_POS; `setPosToBed` is a plain `setPos`, so
     /// the previous position and any interpolation are left alone.
     pub fn set_sleeping_pos(&mut self, id: i32, pos: Option<BlockPos>) {
@@ -2541,6 +2640,7 @@ impl EntityStore {
             (EntityKind::Player | EntityKind::Mannequin, 16, Byte(parts)) => {
                 entity.skin_parts = parts;
             }
+            (_, 5, Bool(b)) => entity.sync_mount(MountData::NoGravity(b)),
             (_, 8, Byte(f)) => {
                 let using_hand = (f & 0x01 != 0).then_some(u8::from(f & 0x02 != 0));
                 // `LivingEntity.onSyncedDataUpdated`: a new use starts its
@@ -2934,21 +3034,10 @@ impl EntityStore {
         }
     }
 
-    /// Rotation half of any movement packet: rotation plus onGround. Extends
-    /// any in-flight position lerp instead of re-targeting it (vanilla
-    /// `moveOrInterpolateTo` rotation overloads).
-    pub fn rotate_living(&mut self, id: i32, y_rot_deg: f32, x_rot_deg: f32, on_ground: bool) {
-        if let Some(entity) = self.living.get_mut(&id) {
-            entity.interp_look_dir = LookDirection::new(y_rot_deg, x_rot_deg);
-            entity.interp_steps = entity.interp_steps.max(INTERPOLATION_STEPS);
-            entity.on_ground = on_ground;
-        }
-    }
-
     pub fn update_head_rotation(&mut self, id: i32, head_y_rot_deg: f32) {
         if let Some(entity) = self.living.get_mut(&id) {
-            entity.interp_head_y_rot_deg = head_y_rot_deg;
-            entity.interp_head_y_rot_steps = INTERPOLATION_STEPS;
+            entity.head_goal_deg = head_y_rot_deg;
+            entity.head_steps = HEAD_STEPS;
         }
     }
 
@@ -2968,75 +3057,38 @@ impl EntityStore {
 
     /// Vanilla `ClientboundSetPassengersPacket`: `passengers` now ride
     /// `vehicle`, and whoever rode it before and isn't listed got off.
+    /// Boarding has them stand up, and off what they rode before
+    /// (`Entity.startRiding`).
     pub fn set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
         for (id, entity) in &mut self.living {
             if *id == vehicle {
                 entity.passengers = passengers.to_vec();
+            } else {
+                entity
+                    .passengers
+                    .retain(|rider| !passengers.contains(rider));
             }
             if passengers.contains(id) {
                 entity.vehicle = Some(vehicle);
+                entity.pose = 0;
             } else if entity.vehicle == Some(vehicle) {
                 entity.vehicle = None;
             }
         }
     }
 
-    /// Vanilla `Entity.positionRider` for every living passenger: at its
-    /// vehicle's riding position (`seat` gives it for a vehicle and a
-    /// rider) less
-    /// its own vehicle attachment. A passenger whose vehicle is gone gets
-    /// off.
-    pub fn position_riders(
-        &mut self,
-        seat: impl Fn(i32, i32, &HashMap<i32, LivingEntity>) -> Option<DVec3>,
-    ) {
-        let seats: Vec<(i32, Option<DVec3>)> = self
-            .living
-            .iter()
-            .filter_map(|(&id, entity)| {
-                let vehicle = entity.vehicle?;
-                Some((id, seat(vehicle, id, &self.living)))
-            })
-            .collect();
-        for (id, seat) in seats {
-            let Some(entity) = self.living.get_mut(&id) else {
-                continue;
-            };
-            match seat {
-                Some(seat) => {
-                    let attachment =
-                        vehicle_attachment(entity.entity_type) * f64::from(entity_scale(entity));
-                    entity.position = (seat - DVec3::new(0.0, attachment, 0.0)).into();
-                    entity.velocity = DVec3::ZERO;
-                    entity.interp_steps = 0;
-                }
-                None => entity.vehicle = None,
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
+    /// The part of a living entity's tick after it moved: its body, its
+    /// animations and its clocks.
     pub fn tick_living(
         &mut self,
+        id: i32,
         chunks: &ChunkStore,
         block_state_table: BlockStateTable,
         player_position: Position,
-        local_push_box: Option<Aabb>,
-        pusher_allowed: impl Fn(i32, &LivingEntity) -> bool,
         simulation_distance: u32,
-        driven: &[i32],
-    ) -> DVec3 {
-        let mut local_push = DVec3::ZERO;
+    ) {
         let thundering = self.thundering;
-        for (&id, entity) in &mut self.living {
-            // The vehicle this client drives moved this tick already
-            // (`physics::ridden`), from where it was.
-            if !driven.contains(&id) {
-                entity.tick_interpolation();
-                entity.mount.glide.cancel();
-                entity.mount.effects.tick();
-                crate::physics::ridden::count_down(entity);
-            }
+        if let Some(entity) = self.living.get_mut(&id) {
             // `Creeper.tick` (the client's half): the fuse runs while the
             // creeper's swelling, the server ignites it.
             if entity.entity_type == EntityKind::Creeper && entity.health > 0.0 {
@@ -3051,6 +3103,7 @@ impl EntityStore {
             if !(entity.entity_type == EntityKind::Armadillo && entity.armadillo.is_scared()) {
                 entity.tick_body_rotation();
             }
+            entity.turn_old_angles();
             // `LivingEntity.tick`: an elytra's wings ease toward their pose.
             let gliding = entity.is_fall_flying.then(|| {
                 let moved = DVec3::new(
@@ -3151,21 +3204,32 @@ impl EntityStore {
             if entity.entity_type == EntityKind::Breeze {
                 entity.breeze.tick(entity.pose, entity.age_in_ticks);
             }
-
-            if let Some(local_box) = local_push_box
-                && pushes_local_player(entity)
-                && pusher_allowed(id, entity)
-                && living_entity_aabb(entity).intersects(&local_box)
-                && let Some((local_impulse, remote_impulse)) =
-                    living_push_impulses(player_position, entity.position)
-            {
-                local_push += local_impulse;
-                if accepts_reciprocal_push(entity) {
-                    entity.velocity += remote_impulse;
-                }
-            }
         }
-        local_push
+    }
+
+    /// `LivingEntity.pushEntities` for the one entity it can move on a client,
+    /// the player at `player` in `player_box`: how it speeds them up, itself
+    /// going the other way. `allowed` has the rules that need more than the
+    /// pusher.
+    pub fn push_player(
+        &mut self,
+        id: i32,
+        player: Position,
+        player_box: &Aabb,
+        allowed: impl FnOnce(&LivingEntity) -> bool,
+    ) -> Option<DVec3> {
+        let entity = self.living.get_mut(&id)?;
+        if !pushes_local_player(entity)
+            || !living_entity_aabb(entity).intersects(player_box)
+            || !allowed(entity)
+        {
+            return None;
+        }
+        let (push, back) = living_push_impulses(player, entity.position)?;
+        if accepts_reciprocal_push(entity) {
+            entity.velocity += back;
+        }
+        Some(push)
     }
 }
 
@@ -3619,14 +3683,13 @@ mod tests {
         store.set_living_motion(1, DVec3::new(0.003, 0.5, -0.004));
         store.set_living_motion(2, DVec3::new(0.002, 0.002, 0.002));
         let velocity = |store: &mut EntityStore, id| {
-            let e = store.living.get_mut(&id).unwrap();
-            e.tick_interpolation();
-            e.velocity
+            tick(store);
+            store.living[&id].velocity
         };
         let v = velocity(&mut store, 1);
         assert_eq!((v.x, v.z), (0.0, -0.004 * 0.98));
         assert!((v.y - 0.49).abs() < 1e-12);
-        assert_eq!(velocity(&mut store, 2), DVec3::ZERO);
+        assert_eq!(store.living[&2].velocity, DVec3::ZERO);
         store.set_living_motion(2, DVec3::new(0.0035, 0.0, 0.0));
         assert_eq!(velocity(&mut store, 2).x, 0.0035 * 0.98);
     }
@@ -3856,15 +3919,65 @@ mod tests {
     }
 
     fn tick(store: &mut EntityStore) {
-        store.tick_living(
-            &ChunkStore::new(2),
-            BlockStateTable::native(),
-            Position::default(),
-            None,
-            |_, _| true,
-            10,
-            &[],
+        let (chunks, table) = (ChunkStore::new(2), BlockStateTable::native());
+        let ids: Vec<i32> = store.living.keys().copied().collect();
+        for id in ids {
+            let entity = store.living.get_mut(&id).unwrap();
+            entity.tick_moved(CollisionWorld::new(&chunks, table));
+            store.tick_living(id, &chunks, table, Position::default(), 10);
+        }
+    }
+
+    /// `EntityType`'s attachments, which Mojang gives as a height, a float, or
+    /// as a point, and which grow with the mob.
+    #[test]
+    fn riders_sit_where_their_mount_carries_them() {
+        let mut store = EntityStore::new();
+        spawn(&mut store, 1, EntityKind::Horse, Position::default());
+        spawn(&mut store, 2, EntityKind::Llama, Position::default());
+        spawn(&mut store, 3, EntityKind::Cow, Position::default());
+        spawn(&mut store, 4, EntityKind::Strider, Position::default());
+        let seat = |store: &EntityStore, id| passenger_attachment(&store.living[&id]);
+        let up = |height: f32| DVec3::new(0.0, f64::from(height), 0.0);
+        assert_eq!(seat(&store, 1), up(1.44375));
+        assert_eq!(seat(&store, 2), DVec3::new(0.0, 1.37, -0.3));
+        assert_eq!(seat(&store, 4), up(1.7));
+        store.living.get_mut(&2).unwrap().is_baby = true;
+        store.living.get_mut(&3).unwrap().is_baby = true;
+        assert_eq!(seat(&store, 2), DVec3::new(0.0, 0.685, -0.15));
+        assert_eq!(seat(&store, 3), up(1.36875) * 0.5);
+    }
+
+    /// Who boards something else gets off, and stands up.
+    #[test]
+    fn a_rider_has_one_vehicle() {
+        let mut store = EntityStore::new();
+        for id in 1..=3 {
+            spawn(&mut store, id, EntityKind::Pig, Position::default());
+        }
+        store.living.get_mut(&3).unwrap().pose = 5;
+        store.set_passengers(1, &[3]);
+        assert_eq!(
+            (store.living[&3].vehicle, store.living[&3].pose),
+            (Some(1), 0)
         );
+        store.set_passengers(2, &[3]);
+        assert_eq!(store.living[&3].vehicle, Some(2));
+        assert!(store.living[&1].passengers.is_empty());
+        assert_eq!(store.living[&2].passengers, [3]);
+        store.set_passengers(2, &[]);
+        assert_eq!(store.living[&3].vehicle, None);
+    }
+
+    /// Turned across the back, the old angle is a full turn off, so that
+    /// halfway between both is where it looks half a tick later.
+    #[test]
+    fn last_ticks_angle_is_near_this_ticks() {
+        assert_eq!(near_angle(170.0, -175.0), -190.0);
+        assert_eq!(near_angle(-170.0, 175.0), 190.0);
+        assert_eq!(near_angle(-100.0, 80.0), 260.0);
+        assert_eq!(near_angle(80.0, -100.0), 80.0);
+        assert_eq!(near_angle(0.0, 1.0e30), 1.0e30);
     }
 
     #[test]
@@ -3932,25 +4045,22 @@ mod tests {
         }
         store.living.get_mut(&4).unwrap().health = 0.0;
 
+        store.living.get_mut(&1).unwrap().passengers = vec![9];
+
         let local = Position::new(0.0, 64.0, 0.0);
         let local_box = Aabb::from_center(local.into(), 0.3, 0.9);
         // Id 5 stands in for a pusher the caller's pushableBy filter rejects.
-        let impulse = store.tick_living(
-            &ChunkStore::new(2),
-            BlockStateTable::native(),
-            local,
-            Some(local_box),
-            |id, _| id != 5,
-            10,
-            &[],
-        );
+        let impulse = (1..=7)
+            .filter_map(|id| store.push_player(id, local, &local_box, |_| id != 5))
+            .fold(DVec3::ZERO, |sum, push| sum + push);
         let expected = f64::from(0.05_f32) * 0.5;
 
         // A normal mob, a remote player, and a dying mob all push the local
         // player. Bat, Parrot and ArmorStand override the vanilla push path
         // and don't.
         assert_eq!(impulse, DVec3::new(-expected * 3.0, 0.0, 0.0));
-        assert_eq!(store.living[&1].velocity, DVec3::new(expected, 0.0, 0.0));
+        // A ridden mob isn't pushed back.
+        assert_eq!(store.living[&1].velocity, DVec3::ZERO);
         assert_eq!(store.living[&2].velocity, DVec3::new(expected, 0.0, 0.0));
         assert_eq!(store.living[&3].velocity, DVec3::ZERO);
         assert_eq!(store.living[&6].velocity, DVec3::ZERO);
@@ -3971,12 +4081,12 @@ mod tests {
             Position::new(0.0, 64.0, 0.0),
         );
         store.set_living_motion(1, DVec3::new(1.0, 0.0, 0.0));
-        store.move_living_delta(1, 1.0, 0.0, 0.0, true);
+        let entity = store.living.get_mut(&1).unwrap();
+        entity.moved(Some(DVec3::X), None, &[], true, false);
         tick(&mut store);
         assert_eq!(store.living[&1].velocity, DVec3::new(1.0, 0.0, 0.0));
 
-        let entity = store.living.get_mut(&1).unwrap();
-        entity.interp_steps = 0;
+        store.living.get_mut(&1).unwrap().glide.cancel();
         tick(&mut store);
         assert_eq!(store.living[&1].velocity, DVec3::new(0.98, 0.0, 0.0));
     }
@@ -4001,7 +4111,8 @@ mod tests {
             EntityKind::Zombie,
             Position::new(0.0, 64.0, 0.0),
         );
-        store.move_living_delta(1, 3.0, 0.0, 0.0, true);
+        let entity = store.living.get_mut(&1).unwrap();
+        entity.moved(Some(DVec3::X * 3.0), None, &[], true, false);
         let before = store.living[&1].position;
 
         tick(&mut store);

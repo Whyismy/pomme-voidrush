@@ -7,6 +7,7 @@ use azalea_registry::builtin::EntityKind;
 use crossbeam_channel::Sender;
 use pomme_protocol::codec::DecodeResult;
 use pomme_protocol::entity::{self, EntityPacket};
+use pomme_protocol::{ClientRegistry, RegistryTable};
 
 use super::NetworkEvent;
 use super::handler::send_ordered;
@@ -66,36 +67,20 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
             id,
             delta,
             rotation,
+            path,
             on_ground,
-        } => match (delta, rotation) {
-            (Some(d), Some((y_rot_deg, x_rot_deg))) => NetworkEvent::EntityMovedRotated {
-                id,
-                dx: d.x,
-                dy: d.y,
-                dz: d.z,
-                y_rot_deg,
-                x_rot_deg,
-                on_ground,
-            },
-            (Some(d), None) => NetworkEvent::EntityMoved {
-                id,
-                dx: d.x,
-                dy: d.y,
-                dz: d.z,
-                on_ground,
-            },
-            (None, Some((y_rot_deg, x_rot_deg))) => NetworkEvent::EntityRotated {
-                id,
-                y_rot_deg,
-                x_rot_deg,
-                on_ground,
-            },
-            (None, None) => return None,
+        } => NetworkEvent::EntityMoved {
+            id,
+            delta,
+            rotation,
+            path,
+            on_ground,
         },
         // Unlike a teleport, a position sync doesn't change velocity.
         EntityPacket::PositionSync {
             id,
             values,
+            path,
             on_ground,
         } => NetworkEvent::EntityTeleported {
             id,
@@ -104,6 +89,7 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
             y_rot_deg: values.y_rot,
             x_rot_deg: values.x_rot,
             relative: Default::default(),
+            path,
             on_ground,
         },
         EntityPacket::Teleport {
@@ -118,6 +104,7 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
             y_rot_deg: change.y_rot,
             x_rot_deg: change.x_rot,
             relative,
+            path: Vec::new(),
             on_ground,
         },
         EntityPacket::Motion { id, velocity } => NetworkEvent::EntityMotion { id, velocity },
@@ -192,6 +179,10 @@ fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
         },
         63 => NetworkEvent::SnifferDigging { id },
         64 => NetworkEvent::ArmadilloPeek { id },
+        71 | 72 => NetworkEvent::BoatOverColumn {
+            id,
+            launch: event == 72,
+        },
         _ => return None,
     })
 }
@@ -199,8 +190,39 @@ fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
 /// The wire entity type in the native registry; translated sessions remap
 /// it from their version's ids.
 fn native_entity_type(id: u32) -> Option<EntityKind> {
-    EntityKind::from_u32(super::translate::native_id(
-        pomme_protocol::ClientRegistry::EntityType,
-        id,
-    )?)
+    let native = super::translate::native_id(ClientRegistry::EntityType, id)
+        .or_else(|| stand_in(crate::version::session_protocol(), id))?;
+    EntityKind::from_u32(native)
+}
+
+/// The native type that stands in for one the native version lacks: a boat of
+/// a wood it doesn't know (26.3's poplar) must be rowed all the same, and
+/// looks like an oak one.
+// TODO: the cushion, 26.3's other seat, which stays unknown.
+fn stand_in(protocol: i32, id: u32) -> Option<u32> {
+    let kind = ClientRegistry::EntityType;
+    let table = RegistryTable::for_protocol(protocol)?;
+    let like = match table.name_of(kind, id)? {
+        "poplar_boat" => "oak_boat",
+        "poplar_chest_boat" => "oak_chest_boat",
+        _ => return None,
+    };
+    RegistryTable::native().id_of(kind, like)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poplar_boat_rows_like_an_oak_one() {
+        let table = RegistryTable::for_protocol(777).unwrap();
+        let known = |name| {
+            let id = table.id_of(ClientRegistry::EntityType, name).unwrap();
+            stand_in(777, id).and_then(EntityKind::from_u32)
+        };
+        assert_eq!(known("poplar_boat"), Some(EntityKind::OakBoat));
+        assert_eq!(known("poplar_chest_boat"), Some(EntityKind::OakChestBoat));
+        assert_eq!(known("cushion"), None);
+    }
 }

@@ -12,12 +12,12 @@ use azalea_registry::builtin::EntityKind;
 use glam::DVec3;
 
 use crate::entity::components::Position;
-use crate::physics::vehicle::Pose;
+use crate::entity::dimensions::EntityDimensions;
+use crate::entity::glide::{Gait, Glide, Guided, Pose};
+use crate::physics::boat::Boat;
+use crate::physics::vehicle::Place;
 use crate::player::entity_use::Thing;
 
-/// `AbstractBoat.lerpSteps` and a minecart's: ticks a vehicle takes to
-/// reach where the server put it.
-const VEHICLE_LERP_STEPS: u8 = 3;
 /// How far a paddle's stroke moves on a tick (`AbstractBoat.tick`).
 const PADDLE_STEP: f32 = std::f32::consts::FRAC_PI_8;
 
@@ -34,8 +34,8 @@ pub struct ModelEntity {
     pub kind: EntityKind,
     pub position: Position,
     pub prev_position: Position,
-    /// Where the server last put it, which its relative moves build on.
-    server_position: Position,
+    /// A vehicle's way to where the server put it.
+    pub glide: Glide,
     pub velocity: DVec3,
     pub y_rot: f32,
     pub x_rot: f32,
@@ -50,19 +50,17 @@ pub struct ModelEntity {
     acceleration_power: f64,
     /// Evoker fangs: ticks of the bite left, once entity event 4 starts it.
     fangs_life: Option<i32>,
-    /// Vehicles: the facing the server last sent, and the ticks left of
-    /// the glide there.
-    server_y_rot: f32,
-    server_x_rot: f32,
-    lerp_steps: u8,
     /// A boat's paddles, left then right: whether each is rowing
     /// (`AbstractBoat.DATA_ID_PADDLE_*`) and how far through its stroke.
     paddling: [bool; 2],
     paddle: [f32; 2],
-    /// What a boat keeps between ticks for being rowed.
+    /// What a boat keeps between ticks for being rowed, `on_ground` a
+    /// minecart's too.
     pub drive: crate::physics::boat::Drive,
+    /// What it rides.
+    pub vehicle: Option<i32>,
     /// Who rides it, the first at the oars.
-    passengers: Vec<i32>,
+    pub passengers: Vec<i32>,
     /// A vehicle just hit (`VehicleEntity`): ticks of its wobble left,
     /// which way it tips, and how hard it has been hit.
     hurt_time: i32,
@@ -185,7 +183,7 @@ pub struct MinecartContents {
     pub offset: i32,
 }
 
-fn is_vehicle(kind: EntityKind) -> bool {
+pub fn is_vehicle(kind: EntityKind) -> bool {
     boat(kind).is_some() || minecart(kind).is_some()
 }
 
@@ -212,18 +210,63 @@ pub fn is_model_entity(kind: EntityKind) -> bool {
     ) || is_vehicle(kind)
 }
 
-impl ModelEntity {
-    /// The server moved it: a vehicle glides there, anything else is there.
-    /// A boat this client rows stays where its rower put it.
-    fn moved_by_server(&mut self, driven: bool) {
-        if driven {
-        } else if is_vehicle(self.kind) {
-            self.lerp_steps = VEHICLE_LERP_STEPS;
-        } else {
-            self.position = self.server_position;
+impl Guided for ModelEntity {
+    fn at(&self) -> Pose {
+        Pose {
+            position: *self.position,
+            y_rot: self.y_rot,
+            x_rot: self.x_rot,
         }
     }
 
+    fn set_at(&mut self, to: Pose) {
+        self.position = settled(self.kind, to.position.into());
+        (self.y_rot, self.x_rot) = (to.y_rot, to.x_rot);
+    }
+
+    fn was_at(&self) -> Pose {
+        Pose {
+            position: *self.prev_position,
+            y_rot: self.prev_y_rot,
+            x_rot: self.prev_x_rot,
+        }
+    }
+
+    fn set_was_at(&mut self, to: Pose) {
+        self.prev_position = to.position.into();
+        (self.prev_y_rot, self.prev_x_rot) = (to.y_rot, to.x_rot);
+    }
+
+    fn velocity(&mut self) -> &mut DVec3 {
+        &mut self.velocity
+    }
+
+    fn on_ground(&self) -> bool {
+        self.drive.on_ground
+    }
+
+    fn set_on_ground(&mut self, on_ground: bool) {
+        self.drive.on_ground = on_ground;
+    }
+
+    fn glide(&self) -> &Glide {
+        &self.glide
+    }
+
+    fn glide_mut(&mut self) -> &mut Glide {
+        &mut self.glide
+    }
+
+    fn gait(&self) -> Gait {
+        if is_vehicle(self.kind) {
+            Gait::Even
+        } else {
+            Gait::Jump
+        }
+    }
+}
+
+impl ModelEntity {
     /// The box of a boat or raft, which entities bump into and stand on.
     pub fn boat_box(&self) -> Option<crate::physics::aabb::Aabb> {
         use crate::physics::boat::{HEIGHT, WIDTH};
@@ -237,8 +280,13 @@ impl ModelEntity {
 
     /// What a boat's own tick pushes the local player by, who is at
     /// `player` with the box `local` (`AbstractBoat.tick` and `push`): one
-    /// that isn't above the boat's floor and comes near it.
-    pub fn push(&self, player: Position, local: &crate::physics::aabb::Aabb) -> Option<DVec3> {
+    /// that isn't above the boat's floor and comes near it. A boat nobody
+    /// rides is pushed the other way.
+    pub fn push_player(
+        &mut self,
+        player: Position,
+        local: &crate::physics::aabb::Aabb,
+    ) -> Option<DVec3> {
         let boat = self.boat_box()?;
         let mut near = boat;
         let reach = DVec3::new(f64::from(0.2_f32), f64::from(-0.01_f32), f64::from(0.2_f32));
@@ -247,7 +295,11 @@ impl ModelEntity {
         if !near.intersects(local) || local.min.y > boat.min.y {
             return None;
         }
-        super::living_push_impulses(player, self.position).map(|(push, _)| push)
+        let (push, back) = super::living_push_impulses(player, self.position)?;
+        if self.passengers.is_empty() {
+            self.velocity += back;
+        }
+        Some(push)
     }
 
     /// The box the crosshair picks a vehicle by (its `EntityType`'s size),
@@ -286,31 +338,46 @@ impl ModelEntity {
         Some((Aabb::from_center(*self.position, 0.49, 0.35), thing))
     }
 
-    /// The local player rowed this boat a tick on (`AbstractBoat.tick` with
-    /// the client in charge): where it now is and which paddles row.
-    pub fn rowed(&mut self, boat: crate::physics::boat::Boat, paddling: [bool; 2]) {
-        self.prev_position = self.position;
-        self.prev_y_rot = self.y_rot;
-        self.prev_x_rot = self.x_rot;
+    /// `AbstractBoat.tick` and `AbstractMinecart.tick`: the paddles that row,
+    /// left then right, if this is a boat and `rowed` by this client.
+    // TODO: up to 26.2 a minecart takes the speed the server last gave it
+    // when it starts to glide, and currents push one.
+    pub fn tick_vehicle(&mut self, place: Place<'_>, rowed: bool) -> Option<[bool; 2]> {
+        self.set_was_at(self.at());
+        self.age = self.age.saturating_add(1);
+        // `VehicleEntity`'s wobble and damage wear off.
+        self.hurt_time = (self.hurt_time - 1).max(0);
+        self.damage = (self.damage - 1.0).max(0.0);
+        if boat(self.kind).is_none() {
+            let dims = || EntityDimensions::of(self.kind);
+            let at = self.glide.step(self.at(), dims, place.world);
+            self.set_at(at);
+            return None;
+        }
+        let mut boat = Boat {
+            position: *self.position,
+            velocity: self.velocity,
+            y_rot: self.y_rot,
+            x_rot: self.x_rot,
+        };
+        let (drive, glide) = (&mut self.drive, &mut self.glide);
+        let paddling = crate::physics::boat::tick(&mut boat, drive, glide, place, rowed);
         self.position = boat.position.into();
         self.velocity = boat.velocity;
-        self.y_rot = boat.y_rot;
-        self.x_rot = boat.x_rot;
-        self.paddling = paddling;
-        self.lerp_steps = 0;
-    }
-
-    /// The server put the boat this client rows somewhere else
-    /// (`Entity.absSnapTo`): it is there, no slower than it was.
-    pub fn put(&mut self, to: Pose) {
-        self.position = to.position.into();
-        self.prev_position = self.position;
-        self.y_rot = to.y_rot;
-        self.prev_y_rot = to.y_rot;
-        self.x_rot = to.x_rot;
-        self.prev_x_rot = to.x_rot;
-        self.lerp_steps = 0;
-        self.drive.glide.cancel();
+        (self.y_rot, self.x_rot) = (boat.y_rot, boat.x_rot);
+        // `AbstractBoat.tickBubbleColumn`: over a column the rocking builds,
+        // and off it dies away faster.
+        let build = if self.bubble_time > 0 { 0.05 } else { -0.1 };
+        self.bubble_multiplier = (self.bubble_multiplier + build).clamp(0.0, 1.0);
+        self.bubble_angle = [
+            self.bubble_angle[1],
+            10.0 * (0.5 * self.age as f32).sin() * self.bubble_multiplier,
+        ];
+        self.paddling = paddling.unwrap_or(self.paddling);
+        for (stroke, rows) in self.paddle.iter_mut().zip(self.paddling) {
+            *stroke = if rows { *stroke + PADDLE_STEP } else { 0.0 };
+        }
+        paddling
     }
 }
 
@@ -435,10 +502,6 @@ pub enum Trail {
 #[derive(Default)]
 pub struct ModelEntityStore {
     pub entities: HashMap<i32, ModelEntity>,
-    /// The boat the local player rows, which this client moves: the
-    /// server's moves for it are noted and no more (vanilla
-    /// `isLocalInstanceAuthoritative`).
-    pub driven: Option<i32>,
 }
 
 impl ModelEntityStore {
@@ -451,6 +514,7 @@ impl ModelEntityStore {
         y_rot: f32,
         x_rot: f32,
     ) {
+        let glide = Glide::at(*position);
         let position = settled(kind, position);
         self.entities.insert(
             id,
@@ -458,7 +522,7 @@ impl ModelEntityStore {
                 kind,
                 position,
                 prev_position: position,
-                server_position: position,
+                glide,
                 velocity,
                 y_rot,
                 x_rot,
@@ -468,11 +532,9 @@ impl ModelEntityStore {
                 dangerous: false,
                 acceleration_power: SKULL_ACCELERATION,
                 fangs_life: None,
-                server_y_rot: y_rot,
-                server_x_rot: x_rot,
-                lerp_steps: 0,
                 paddling: [false; 2],
                 drive: Default::default(),
+                vehicle: None,
                 passengers: Vec::new(),
                 hurt_time: 0,
                 hurt_dir: 1,
@@ -486,37 +548,6 @@ impl ModelEntityStore {
                 paddle: [0.0; 2],
             },
         );
-    }
-
-    pub fn move_delta(&mut self, id: i32, delta: DVec3) {
-        let driven = self.driven == Some(id);
-        if let Some(entity) = self.entities.get_mut(&id) {
-            entity.server_position = (*entity.server_position + delta).into();
-            entity.moved_by_server(driven);
-        }
-    }
-
-    pub fn teleport(&mut self, id: i32, position: Position) {
-        let driven = self.driven == Some(id);
-        if let Some(entity) = self.entities.get_mut(&id) {
-            entity.server_position = settled(entity.kind, position);
-            entity.moved_by_server(driven);
-        }
-    }
-
-    pub fn rotate(&mut self, id: i32, y_rot: f32, x_rot: f32) {
-        let driven = self.driven == Some(id);
-        if let Some(entity) = self.entities.get_mut(&id) {
-            entity.server_y_rot = y_rot;
-            entity.server_x_rot = x_rot;
-            if driven {
-            } else if is_vehicle(entity.kind) {
-                entity.lerp_steps = VEHICLE_LERP_STEPS;
-            } else {
-                entity.y_rot = y_rot;
-                entity.x_rot = x_rot;
-            }
-        }
     }
 
     /// The block a minecart shows in place of its own, if any.
@@ -535,10 +566,22 @@ impl ModelEntityStore {
             .map_or(&[], |entity| &entity.passengers)
     }
 
-    /// Who rides vehicle `vehicle`, in the server's order.
+    /// Who rides vehicle `vehicle`, in the server's order, and nothing else
+    /// any more.
     pub fn set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
-        if let Some(entity) = self.entities.get_mut(&vehicle) {
-            entity.passengers = passengers.to_vec();
+        for (id, entity) in &mut self.entities {
+            if *id == vehicle {
+                entity.passengers = passengers.to_vec();
+            } else {
+                entity
+                    .passengers
+                    .retain(|rider| !passengers.contains(rider));
+            }
+            if passengers.contains(id) {
+                entity.vehicle = Some(vehicle);
+            } else if entity.vehicle == Some(vehicle) {
+                entity.vehicle = None;
+            }
         }
     }
 
@@ -568,29 +611,6 @@ impl ModelEntityStore {
         Some(*vehicle.position + crate::physics::vehicle::turned(seat, vehicle.y_rot))
     }
 
-    /// The local player rows boat `id` from now on: it still gets to where
-    /// the server was moving it.
-    pub fn take_over(&mut self, id: i32) {
-        let Some(vehicle) = self.entities.get_mut(&id) else {
-            return;
-        };
-        self.driven = Some(id);
-        let steps = std::mem::take(&mut vehicle.lerp_steps);
-        if steps > 0 {
-            let from = Pose {
-                position: *vehicle.position,
-                y_rot: vehicle.y_rot,
-                x_rot: vehicle.x_rot,
-            };
-            let to = Pose {
-                position: *vehicle.server_position,
-                y_rot: vehicle.server_y_rot,
-                x_rot: vehicle.server_x_rot,
-            };
-            vehicle.drive.glide.begin(from, to, i32::from(steps));
-        }
-    }
-
     pub fn set_motion(&mut self, id: i32, velocity: DVec3) {
         if let Some(entity) = self.entities.get_mut(&id) {
             entity.velocity = velocity;
@@ -615,6 +635,7 @@ impl ModelEntityStore {
         // minecart's display offset.
         if is_vehicle(entity.kind) {
             match (index, value) {
+                (5, super::MetaValue::Bool(floats)) => entity.drive.no_gravity = floats,
                 (8, super::MetaValue::Int(time)) => entity.hurt_time = time,
                 (9, super::MetaValue::Int(dir)) => entity.hurt_dir = dir,
                 (10, super::MetaValue::Float(damage)) => entity.damage = damage,
@@ -655,10 +676,6 @@ impl ModelEntityStore {
         let super::MetaValue::Bool(flag) = value else {
             return;
         };
-        // The paddles of the boat this client rows are its own to set.
-        if self.driven == Some(id) {
-            return;
-        }
         if entity.kind == EntityKind::WitherSkull && index == 8 {
             entity.dangerous = flag;
         }
@@ -686,17 +703,15 @@ impl ModelEntityStore {
         Some(fangs.position)
     }
 
-    /// Each kind's client `tick`; the particles they leave this tick.
+    /// The client `tick` of each that isn't a vehicle; the particles they
+    /// leave this tick.
     pub fn tick(&mut self) -> Vec<Trail> {
         let mut trails = Vec::new();
-        let driven = self.driven;
-        for (&id, entity) in &mut self.entities {
-            // A rowed boat's last place is its rower's tick's to keep.
-            if driven != Some(id) {
-                entity.prev_position = entity.position;
-                entity.prev_y_rot = entity.y_rot;
-                entity.prev_x_rot = entity.x_rot;
+        for entity in self.entities.values_mut() {
+            if is_vehicle(entity.kind) {
+                continue;
             }
+            entity.set_was_at(entity.at());
             entity.age = entity.age.saturating_add(1);
             match entity.kind {
                 // `ShulkerBullet.tick`: straight on, sparkling behind.
@@ -758,50 +773,6 @@ impl ModelEntityStore {
                         }
                     }
                 }
-                // `AbstractBoat.tick` and a minecart's: a few ticks' glide to
-                // where the server put it, a rowing paddle's stroke moving on.
-                kind if is_vehicle(kind) => {
-                    // `VehicleEntity`'s wobble and damage wear off.
-                    entity.hurt_time = (entity.hurt_time - 1).max(0);
-                    entity.damage = (entity.damage - 1.0).max(0.0);
-                    if entity.lerp_steps > 0 {
-                        let steps = f32::from(entity.lerp_steps);
-                        entity.position = (*entity.position
-                            + (*entity.server_position - *entity.position) / f64::from(steps))
-                        .into();
-                        entity.y_rot +=
-                            super::wrap_degrees(entity.server_y_rot - entity.y_rot) / steps;
-                        entity.x_rot += (entity.server_x_rot - entity.x_rot) / steps;
-                        entity.lerp_steps -= 1;
-                    }
-                    // A boat nobody rows here is at rest whatever speed the
-                    // server gives it, and at rest when it is boarded.
-                    if boat(kind).is_some() && driven != Some(id) {
-                        entity.velocity = DVec3::ZERO;
-                    }
-                    // `AbstractBoat.tickBubbleColumn`: over a column the
-                    // rocking builds, and off it dies away faster.
-                    if boat(kind).is_some() {
-                        if driven != Some(id) {
-                            entity.velocity = DVec3::ZERO;
-                            entity.drive.glide.cancel();
-                        }
-                        let build = if entity.bubble_time > 0 { 0.05 } else { -0.1 };
-                        entity.bubble_multiplier =
-                            (entity.bubble_multiplier + build).clamp(0.0, 1.0);
-                        entity.bubble_angle = [
-                            entity.bubble_angle[1],
-                            10.0 * (0.5 * entity.age as f32).sin() * entity.bubble_multiplier,
-                        ];
-                    }
-                    for side in 0..2 {
-                        entity.paddle[side] = if entity.paddling[side] {
-                            entity.paddle[side] + PADDLE_STEP
-                        } else {
-                            0.0
-                        };
-                    }
-                }
                 _ => {}
             }
         }
@@ -816,7 +787,6 @@ impl ModelEntityStore {
 
     pub fn clear(&mut self) {
         self.entities.clear();
-        self.driven = None;
     }
 }
 
@@ -844,17 +814,17 @@ mod tests {
     #[test]
     fn vehicles_glide_and_boats_row() {
         let mut store = store_with(EntityKind::OakBoat, DVec3::ZERO);
-        store.move_delta(1, DVec3::new(3.0, 0.0, 0.0));
-        store.rotate(1, 270.0, 0.0);
+        let boat = store.entities.get_mut(&1).unwrap();
+        boat.moved(Some(DVec3::X * 3.0), Some((270.0, 0.0)), &[], false, false);
         store.apply_entity_data(1, 11, crate::entity::MetaValue::Bool(true));
-        store.tick();
+        tick_boat(&mut store);
         let boat = &store.entities[&1];
         assert_eq!(boat.position.x, 1.0);
         assert_eq!(boat.y_rot, -30.0);
         assert_eq!(boat.rowing_time(1.0), [PADDLE_STEP, 0.0]);
         assert_eq!(boat.rowing_time(0.0), [0.0, 0.0]);
-        store.tick();
-        store.tick();
+        tick_boat(&mut store);
+        tick_boat(&mut store);
         let boat = &store.entities[&1];
         assert!((boat.position.x - 3.0).abs() < 1e-9 && (boat.y_rot + 90.0).abs() < 1e-4);
         assert_eq!(
@@ -869,19 +839,19 @@ mod tests {
         let tip = store.entities[&1].hurt_wobble_deg(0.0);
         assert!((tip + 10.0_f32.sin() * 10.0 * 20.0 / 10.0).abs() < 1.0e-4);
         for _ in 0..10 {
-            store.tick();
+            tick_boat(&mut store);
         }
         assert_eq!(store.entities[&1].hurt_wobble_deg(0.0), 0.0);
         // Over a bubble column it rocks, more with each tick, and settles
         // once it is off it.
         store.apply_entity_data(1, 13, crate::entity::MetaValue::Int(60));
         for _ in 0..3 {
-            store.tick();
+            tick_boat(&mut store);
         }
         assert!(store.entities[&1].bubble_angle(1.0).abs() > 0.1);
         store.apply_entity_data(1, 13, crate::entity::MetaValue::Int(0));
         for _ in 0..3 {
-            store.tick();
+            tick_boat(&mut store);
         }
         assert_eq!(store.entities[&1].bubble_angle(1.0), 0.0);
         // Two aboard: the rower forward of the middle, the other aft (the
@@ -901,7 +871,7 @@ mod tests {
         assert!(((other - *boat.position).dot(bow) + 0.4).abs() < 1.0e-6);
         store.set_passengers(1, &[7]);
         store.apply_entity_data(1, 11, crate::entity::MetaValue::Bool(false));
-        store.tick();
+        tick_boat(&mut store);
         assert_eq!(store.entities[&1].rowing_time(0.5), [0.0, 0.0]);
 
         assert_eq!(
@@ -956,6 +926,35 @@ mod tests {
         let mut store = ModelEntityStore::default();
         store.spawn(1, kind, Position::new(0.0, 64.0, 0.0), velocity, 0.0, 0.0);
         store
+    }
+
+    /// A tick of vehicle 1, which the server moves, in an empty world.
+    fn tick_boat(store: &mut ModelEntityStore) {
+        let chunks = crate::world::chunk::ChunkStore::new(2);
+        let table = crate::world::block::BlockStateTable::native();
+        let place = Place {
+            world: crate::physics::collision::CollisionWorld::new(&chunks, table),
+            fast_lava: false,
+        };
+        let vehicle = store.entities.get_mut(&1).unwrap();
+        assert_eq!(vehicle.tick_vehicle(place, false), None);
+    }
+
+    /// A boat the server moves is at rest whatever speed it has, and stands
+    /// where the server says it does; a projectile is there at once.
+    #[test]
+    fn the_server_moves_what_nobody_rows() {
+        let mut store = store_with(EntityKind::OakBoat, DVec3::X);
+        let boat = store.entities.get_mut(&1).unwrap();
+        boat.moved(None, None, &[], true, false);
+        tick_boat(&mut store);
+        let boat = &store.entities[&1];
+        assert_eq!((boat.velocity, boat.drive.on_ground), (DVec3::ZERO, true));
+
+        let mut store = store_with(EntityKind::ShulkerBullet, DVec3::X);
+        let bullet = store.entities.get_mut(&1).unwrap();
+        bullet.moved(Some(DVec3::X), Some((90.0, 0.0)), &[], false, false);
+        assert_eq!((bullet.position.x, bullet.y_rot), (1.0, 90.0));
     }
 
     #[test]

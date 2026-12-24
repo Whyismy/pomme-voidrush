@@ -521,26 +521,14 @@ pub enum NetworkEvent {
         /// The spawn packet's per-type data: a falling block's state id.
         data: i32,
     },
+    /// `ClientboundMoveEntityPacket`: moved, turned or both.
     EntityMoved {
         id: i32,
-        dx: f64,
-        dy: f64,
-        dz: f64,
-        on_ground: bool,
-    },
-    EntityMovedRotated {
-        id: i32,
-        dx: f64,
-        dy: f64,
-        dz: f64,
-        y_rot_deg: f32,
-        x_rot_deg: f32,
-        on_ground: bool,
-    },
-    EntityRotated {
-        id: i32,
-        y_rot_deg: f32,
-        x_rot_deg: f32,
+        delta: Option<DVec3>,
+        /// Its yaw and pitch, in degrees.
+        rotation: Option<(f32, f32)>,
+        /// The way there (26.3), each step from the one before.
+        path: Vec<pomme_protocol::entity::PathStep>,
         on_ground: bool,
     },
     EntityMotion {
@@ -581,6 +569,8 @@ pub enum NetworkEvent {
         x_rot_deg: f32,
         /// What of it is relative to where the entity is.
         relative: pomme_protocol::entity::Relative,
+        /// The way to a synced position (26.3).
+        path: Vec<pomme_protocol::entity::PathStep>,
         on_ground: bool,
     },
     LevelEvent {
@@ -734,6 +724,12 @@ pub enum NetworkEvent {
     /// Entity event 63: a sniffer starts digging.
     SnifferDigging {
         id: i32,
+    },
+    /// Entity events 71 and 72 of 26.3 (`AbstractBoat.handleEntityEvent`): the
+    /// bubble column under a boat pulls it down, or throws it up.
+    BoatOverColumn {
+        id: i32,
+        launch: bool,
     },
     /// Entity event 45: a fox eats the food in its mouth.
     FoxEat {

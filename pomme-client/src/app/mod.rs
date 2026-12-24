@@ -1,6 +1,7 @@
 mod copper_golem;
 pub mod core;
 mod entity_status;
+pub mod entity_ticks;
 pub mod input;
 mod install;
 pub mod level_load;
@@ -473,15 +474,21 @@ impl App {
     /// The effective framerate cap, or `None` for uncapped, matching vanilla
     /// `FramerateLimitTracker`: occluded/iconified → 10, the title/menu (no
     /// world) → 60, otherwise the Max Framerate setting (uncapped at its top).
+    /// A background client stays under a cap of its own.
     fn effective_framerate_limit(&self) -> Option<u32> {
-        if self.occluded {
+        let limit = if self.occluded {
             Some(10)
         } else if !matches!(self.phase.get(), AppPhase::InGame { .. }) {
             Some(60)
         } else {
             let max = self.core.menu.max_framerate;
             (max < crate::ui::menu::MAX_FRAMERATE_UNLIMITED).then_some(max)
+        };
+        if crate::background::on() && std::env::var_os("POMME_BENCH_UNCAPPED").is_none() {
+            let max = crate::background::MAX_FPS;
+            return Some(limit.map_or(max, |limit| limit.min(max)));
         }
+        limit
     }
 }
 
@@ -527,6 +534,21 @@ fn create_window(
         }
     }
     event_loop.create_window(window_attrs).map(Arc::new)
+}
+
+/// Keys, clicks, the pointer and the wheel. Windows may hand a background
+/// window the focus when another closes, and with it what someone at the
+/// machine means for their own programs.
+fn is_from_person(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::Touch(_)
+    )
 }
 
 impl ApplicationHandler for App {
@@ -680,6 +702,9 @@ impl ApplicationHandler for App {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 _ => {}
             }
+            return;
+        }
+        if crate::background::on() && is_from_person(&event) {
             return;
         }
         let binding_capture = self.core.menu.binding_capture_active()
@@ -1341,6 +1366,7 @@ impl ApplicationHandler for App {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta } = event
+            && !crate::background::on()
             && self.core.input.is_cursor_captured()
             && self.world_has_pointer()
         {

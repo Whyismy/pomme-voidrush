@@ -32,6 +32,12 @@ trace = "boat_look"
 trace = "boat_mob"
 
 [[step]]
+trace = "boat_piston"
+
+[[step]]
+trace = "boat_piston_slime"
+
+[[step]]
 trace = "boat_second"
 
 [[step]]
@@ -111,6 +117,15 @@ trace = "horse_lava"
 
 [[step]]
 trace = "horse_levitate"
+
+[[step]]
+trace = "horse_piston"
+
+[[step]]
+trace = "horse_piston_honey"
+
+[[step]]
+trace = "horse_piston_slime"
 
 [[step]]
 trace = "horse_rear"

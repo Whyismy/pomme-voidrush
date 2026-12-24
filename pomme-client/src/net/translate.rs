@@ -19,11 +19,13 @@
 //!   no native equivalent and drop through the id map
 //! - `move_entity_pos`/`move_entity_pos_rot` pack onGround and a step count
 //!   into a `properties` varint and carry a `VecDelta` (one short triple, or
-//!   per-step `ticks` + triple), collapsed to the summed displacement;
-//!   `move_entity_rot` moved onGround ahead of the rotation bytes
+//!   per-step `ticks` + triple), collapsed to the summed displacement with the
+//!   steps behind the packet; `move_entity_rot` moved onGround ahead of the
+//!   rotation bytes
 //! - `entity_position_sync` replaced the position and delta doubles with a
 //!   `PositionPath` (a `Vec3`, or a counted list of `Vec3` + tick-offset steps
-//!   ending at the last); a zero delta is synthesized
+//!   ending at the last), whose steps go behind the packet too; a zero delta is
+//!   synthesized
 //! - `level_particles` leads with the particle, splits `maxSpeed` per axis,
 //!   sends `count` as a varint and appends a randomization type; particle
 //!   payloads are sized per option codec (byte-identical to 26.2's), so
@@ -37,7 +39,8 @@
 //!   `DisplayInfo` to a float pair after the entry
 //! - `explode` appended a `playSound` bool
 //! - `EntityDataSerializers` appended `dye_color` (43), used only by the
-//!   cushion, whose entity type (like the poplar boats) has no native id
+//!   cushion, whose entity type has no native id; the poplar boats have none
+//!   either and come as oak ones (`entity_wire`)
 //! - item ids diverge from 72 and `data_component_type` from 40
 //!   (`swing_animation` and `map_color` removed, thirteen components added),
 //!   and `pot_decorations`, inline trim materials and instruments, and
@@ -5111,10 +5114,8 @@ fn advance(cur: &mut Cursor<&[u8]>, n: usize) -> Option<()> {
 /// ya, za` per step — and collapses it to the end displacement 26.2 carries.
 /// Each step's shorts are relative to the previous step's position
 /// (`VecDelta.Stepped.decode` advances the codec base per step), so the sum
-/// is exact; a sum past the short range saturates until the next
-/// `entity_position_sync`. The tick offsets shape only the intermediate
-/// positions, which 26.2's readers never had.
-/// TODO: keep the per-step path once entities interpolate along one.
+/// is exact; one past the short range saturates, but then the steps
+/// themselves follow the packet.
 fn collapse_vec_delta(cur: &mut Cursor<&[u8]>, step_count: u32) -> Option<[i16; 3]> {
     let mut sum = [0i32; 3];
     for _ in 0..step_count.max(1) {
@@ -5131,12 +5132,15 @@ fn collapse_vec_delta(cur: &mut Cursor<&[u8]>, step_count: u32) -> Option<[i16; 
 /// Rewrites `move_entity_pos` / `move_entity_pos_rot`: 26.3 packs onGround
 /// (bit 0) and the step count (the rest) into a `properties` varint after
 /// the entity id, followed by a `VecDelta`; 26.2 reads three shorts, the
-/// rotation bytes if any, and a trailing onGround bool.
+/// rotation bytes if any, and a trailing onGround bool. The steps go behind
+/// that, for `pomme_protocol::entity` to read.
 fn translate_move_entity_777(id: u32, payload: &[u8], rotation: bool) -> Option<Vec<u8>> {
     let mut cur = Cursor::new(payload);
     let entity = varint_span(&mut cur)?;
     let properties = var_u32(&mut cur)?;
-    let delta = collapse_vec_delta(&mut cur, properties >> 1)?;
+    let steps = properties >> 1;
+    let steps_at = cur.position() as usize;
+    let delta = collapse_vec_delta(&mut cur, steps)?;
     let rot_at = cur.position() as usize;
     if rotation {
         advance(&mut cur, 2)?;
@@ -5150,6 +5154,10 @@ fn translate_move_entity_777(id: u32, payload: &[u8], rotation: bool) -> Option<
     }
     out.extend_from_slice(&payload[rot_at..cur.position() as usize]);
     out.push((properties & 1) as u8);
+    if steps > 0 {
+        wire::write_varint(&mut out, steps);
+        out.extend_from_slice(&payload[steps_at..rot_at]);
+    }
     Some(out)
 }
 
@@ -5180,34 +5188,42 @@ fn translate_move_entity_rot_777(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
 
 /// Advances past a 26.3 `PositionPath` (varint tag: 0 = one `Vec3`, 1 = a
 /// counted list of `Vec3` + tick-offset varint steps), returning the 24
-/// position bytes it ends at.
-fn read_position_path_end<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
-    let stepped = match var_u32(cur)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let steps = if stepped { var_u32(cur)? } else { 1 };
-    let mut end = None;
-    for _ in 0..steps {
-        let at = cur.position() as usize;
-        advance(cur, 24)?;
-        end = Some(at);
-        if stepped {
-            varint_span(cur)?; // tick offset
-        }
-    }
+/// position bytes it ends at and the steps, each its ticks and then its
+/// position.
+fn read_position_path<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<(&'a [u8], Vec<u8>)> {
     let data: &'a [u8] = cur.get_ref();
-    end.map(|at| &data[at..at + 24])
+    let mut steps = Vec::new();
+    match var_u32(cur)? {
+        0 => {
+            let at = cur.position() as usize;
+            advance(cur, 24)?;
+            Some((&data[at..at + 24], steps))
+        }
+        1 => {
+            let count = var_u32(cur)?;
+            wire::write_varint(&mut steps, count);
+            let mut end = None;
+            for _ in 0..count {
+                let at = cur.position() as usize;
+                advance(cur, 24)?;
+                let ticks = varint_span(cur)?;
+                steps.extend_from_slice(&data[ticks]);
+                steps.extend_from_slice(&data[at..at + 24]);
+                end = Some(&data[at..at + 24]);
+            }
+            Some((end?, steps))
+        }
+        _ => None,
+    }
 }
 
 /// Rewrites `entity_position_sync`: 26.3 replaced the position and delta
 /// doubles with a `PositionPath`. The delta is synthesized as zero; the
-/// handler leaves velocity alone for this packet.
+/// handler leaves velocity alone for this packet. The path's steps go behind.
 fn translate_entity_position_sync_777(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
     let mut cur = Cursor::new(payload);
     let entity = varint_span(&mut cur)?;
-    let end = read_position_path_end(&mut cur)?;
+    let (end, steps) = read_position_path(&mut cur)?;
     let tail_at = cur.position() as usize;
     advance(&mut cur, 9)?; // yRot, xRot, onGround
 
@@ -5217,6 +5233,7 @@ fn translate_entity_position_sync_777(id: u32, payload: &[u8]) -> Option<Vec<u8>
     out.extend_from_slice(end);
     out.extend_from_slice(&[0; 24]); // zero delta movement
     out.extend_from_slice(&payload[tail_at..]);
+    out.extend_from_slice(&steps);
     Some(out)
 }
 

@@ -449,6 +449,7 @@ pub struct GameState {
     pub thrown_items: crate::entity::thrown_item::ThrownItemStore,
     pub arrows: crate::entity::arrow::ArrowStore,
     pub model_entities: crate::entity::model_entity::ModelEntityStore,
+    pub entity_ticks: crate::app::entity_ticks::EntityTicks,
     pub paintings: crate::entity::painting::PaintingStore,
     pub effect_clouds: crate::entity::effect_cloud::EffectCloudStore,
     pub leashes: crate::entity::leash::LeashStore,
@@ -677,6 +678,7 @@ impl GameState {
             thrown_items: Default::default(),
             arrows: Default::default(),
             model_entities: Default::default(),
+            entity_ticks: Default::default(),
             paintings: Default::default(),
             effect_clouds: Default::default(),
             leashes: Default::default(),
@@ -2808,6 +2810,10 @@ pub fn update_game(
     // align with `raw_dt`, which measures the previous frame's full duration.
     let frame_start = std::time::Instant::now();
     let prev_phases = game.last_update_phases;
+    // Only the view takes a tick's time to turn with a boat.
+    if let Some(turn) = &game.rider_turn {
+        gfx.renderer.turn_camera_to(turn.end);
+    }
 
     // Position the audio listener at the player's head and push current
     // volumes before draining sound packets this frame.
@@ -2879,19 +2885,6 @@ pub fn update_game(
     // A server ticking slower than twenty a second slows the client's ticks
     // with it (`Minecraft.getTickTargetMillis`).
     let tick_len = game.tick_rate.seconds_per_tick();
-    // Sky time ticks unconditionally so it keeps flowing in menus.
-    core.time_tick_accumulator = (core.time_tick_accumulator + dt).min(1.0);
-    while core.time_tick_accumulator >= tick_len {
-        // `ClientLevel.tick`: time stands still in a frozen game.
-        if game.tick_rate.runs_normally() {
-            game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
-            game.clocks.tick(game.sky_state.game_time);
-            game.sync_day_time();
-        }
-        game.sample_biomes(gfx.renderer.camera_render_position());
-        game.environment_probe.tick(game.resolve_environment());
-        core.time_tick_accumulator -= tick_len;
-    }
 
     if game.input_live() && game.chunk_load_bench.is_none() {
         let scoping = game.interaction.is_scoping() && gfx.renderer.is_first_person();
@@ -2903,8 +2896,11 @@ pub fn update_game(
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
         );
-        let facing = gfx.renderer.camera_look_dir().y_rot_deg();
-        gfx.renderer.turn_camera_to(game.clamp_rider_look(facing));
+        // `MouseHandler.turnPlayer` turns the player every frame, moved or not.
+        if core.input.is_cursor_captured() {
+            let facing = gfx.renderer.camera_look_dir().y_rot_deg();
+            gfx.renderer.turn_camera_to(game.turn_rider(facing));
+        }
     }
 
     // Menus never pause the simulation; tick_physics substitutes neutral input.
@@ -2913,9 +2909,13 @@ pub fn update_game(
     #[cfg(feature = "test-harness")]
     let raw_dt = raw_dt - crate::harness::trace::take_stall();
     let ticks = advance_ticks(&mut core.tick_accumulator, raw_dt, tick_len);
+    // A session played back waits for no clock.
     #[cfg(feature = "test-harness")]
-    let ticks =
-        crate::harness::trace::ticks_in_frame(ticks, &mut core.tick_accumulator, tick_len);
+    let ticks = if crate::harness::replay::on() {
+        MAX_TICKS_PER_FRAME
+    } else {
+        ticks
+    };
     // Vanilla `Minecraft.runTick` ticks textures once per frame that runs any
     // ticks, before them, unless the game is frozen
     // (`isLevelRunningNormally`).
@@ -2931,7 +2931,21 @@ pub fn update_game(
     }
     for _ in 0..ticks {
         #[cfg(feature = "test-harness")]
-        crate::harness::trace::before_tick(core, gfx, connection, game);
+        if crate::harness::trace::plays() {
+            // However few frames are drawn, a scenario hears the server
+            // before every tick, as vanilla's recorder does.
+            loop {
+                let (renderer, window) = (&mut gfx.renderer, &gfx.window);
+                if let Some(reason) =
+                    core.drain_network_events(connection, None, renderer, window, game)
+                {
+                    return GameUpdateResult::Disconnected { reason };
+                }
+                if crate::harness::trace::before_tick(core, gfx, connection, game) {
+                    break;
+                }
+            }
+        }
         game.sync_container_close(connection);
         game.tick_rate.tick();
         game.tick_count = game.tick_count.wrapping_add(1);
@@ -3104,7 +3118,6 @@ pub fn update_game(
             );
         }
         tick_model_entities(game, gfx.renderer.camera_render_position());
-        game.settle_rider();
         update_beacon_beams(game);
         tick_gateways(game);
         tick_conduits(game, gfx.renderer.camera_render_position());
@@ -3148,6 +3161,15 @@ pub fn update_game(
         game.block_entity_anim.tick();
         crate::app::core::tick_moving_pistons(game);
         core.send_pending_changes(connection, game);
+        // `ClientLevel.tick`, once its entities have: time stands still in a
+        // frozen game.
+        if game.tick_rate.runs_normally() {
+            game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
+            game.clocks.tick(game.sky_state.game_time);
+            game.sync_day_time();
+        }
+        game.sample_biomes(gfx.renderer.camera_render_position());
+        game.environment_probe.tick(game.resolve_environment());
         game.title.tick();
         tick_tool_highlight(core, game);
         // LocalPlayer.handlePortalTransitionEffect belongs to aiStep, which is
@@ -3371,10 +3393,8 @@ pub fn update_game(
     // Vanilla `Camera.setup` follows the camera entity: a spectated mob's
     // eye and view rotation, else the local player's.
     // A boat's turn of its rider, as far as this frame is into it.
-    if let Some(turn) = &mut game.rider_turn {
-        let look = gfx.renderer.camera_look_dir();
-        gfx.renderer
-            .turn_camera_to(turn.show(look.y_rot_deg(), partial_tick));
+    if let Some(turn) = &game.rider_turn {
+        gfx.renderer.turn_camera_to(turn.view(partial_tick));
     }
     let spectated = game.spectated();
     let camera_pivot = match spectated {
@@ -10971,7 +10991,7 @@ pub(crate) fn display_seat(
         return Some(*player_position + glam::dvec3(0.0, f64::from(height), 0.0));
     }
     if let Some(entity) = living.get(&vehicle) {
-        let height = crate::entity::passenger_attachment_height(entity);
+        let height = crate::entity::passenger_attachment(entity).y;
         return Some(*entity.position + glam::dvec3(0.0, height, 0.0));
     }
     positions.get(&vehicle).map(|position| **position)
@@ -12203,7 +12223,7 @@ fn advance_ticks(accumulator: &mut f32, frame_secs: f32, tick_len: f32) -> u32 {
 
 /// How far the clock is between its last tick and the next.
 fn sky_partial_tick(core: &AppCore, tick_len: f32) -> f32 {
-    (core.time_tick_accumulator / tick_len).clamp(0.0, 1.0)
+    (core.tick_accumulator / tick_len).clamp(0.0, 1.0)
 }
 
 /// Vanilla `LightmapRenderStateExtractor.extract`, which samples the

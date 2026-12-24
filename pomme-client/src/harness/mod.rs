@@ -4,6 +4,7 @@
 
 mod exec;
 mod protocol;
+pub mod replay;
 mod script;
 mod socket;
 pub mod trace;
