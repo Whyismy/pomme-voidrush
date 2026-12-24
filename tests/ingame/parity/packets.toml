@@ -300,3 +300,6 @@ trace = "mine_face"
 
 [[step]]
 trace = "step_entity"
+
+[[step]]
+trace = "boat_flow"

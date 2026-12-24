@@ -13,7 +13,7 @@ use crate::entity::components::LookDirection;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
 use crate::physics::collision::{CollisionWorld, resolve_collision};
-use crate::physics::movement::vanilla_yaw_sin_cos;
+use crate::physics::movement::{collided_axes, move_counts, vanilla_yaw_sin_cos};
 
 /// Vanilla `AbstractHorse`'s step height (`createBaseHorseAttributes`).
 const HORSE_STEP_HEIGHT: f64 = 1.0;
@@ -122,16 +122,19 @@ pub fn tick(
         &ctx,
     );
     // `Entity.move`: a blocked axis stops.
-    if (delta.x - horse.velocity.x).abs() > 1.0e-7 {
+    if move_counts(horse.velocity, delta) {
+        horse.position = (*horse.position + delta).into();
+    }
+    let [x, y, z] = collided_axes(horse.velocity, delta);
+    if x {
         horse.velocity.x = 0.0;
     }
-    if (delta.z - horse.velocity.z).abs() > 1.0e-7 {
-        horse.velocity.z = 0.0;
-    }
-    if (delta.y - horse.velocity.y).abs() > 1.0e-7 {
+    if y {
         horse.velocity.y = 0.0;
     }
-    horse.position = (*horse.position + delta).into();
+    if z {
+        horse.velocity.z = 0.0;
+    }
     horse.on_ground = on_ground;
 
     horse.velocity.y -= GRAVITY;

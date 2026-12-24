@@ -395,6 +395,8 @@ fn act(
         ["look", y, x] => {
             let parse = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
             let look = LookDirection::new(parse(y)?, parse(x)?);
+            // It says where to look outright, a boat's turn included.
+            game.rider_turn = None;
             game.player.look_dir = look;
             gfx.renderer.reset_camera(game.player.eye_pos(), look);
             Ok(())

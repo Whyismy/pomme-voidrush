@@ -1040,8 +1040,7 @@ fn apply_collision(
     let collided = collided_axes(delta, resolved);
     let horizontal_collision = collided[0] || collided[2];
 
-    let moved = resolved.length_squared();
-    if moved > 1.0e-7 || delta.length_squared() - moved < 1.0e-7 {
+    if move_counts(delta, resolved) {
         player.position += resolved;
     }
     player.horizontal_collision = horizontal_collision;
@@ -1055,8 +1054,15 @@ fn apply_collision(
     player.velocity.z *= speed_factor;
 }
 
+/// Whether `Entity.move` goes anywhere at all: what is left of a stopped move
+/// must be more than a hair.
+pub(super) fn move_counts(delta: DVec3, resolved: DVec3) -> bool {
+    let moved = resolved.length_squared();
+    moved > 1.0e-7 || delta.length_squared() - moved < 1.0e-7
+}
+
 /// Which axes `Entity.move`'s collision shortened `delta` on.
-fn collided_axes(delta: DVec3, resolved: DVec3) -> [bool; 3] {
+pub(super) fn collided_axes(delta: DVec3, resolved: DVec3) -> [bool; 3] {
     // Vanilla horizontal collision flags use Mth.equal(double, double), whose
     // epsilon is the widened float constant 1.0E-5f. Vertical collision is an
     // exact double comparison.
@@ -2134,8 +2140,7 @@ fn move_by_itself(
         &ctx,
     );
     let collided = collided_axes(delta, resolved);
-    let moved = resolved.length_squared();
-    if moved > 1.0e-7 || delta.length_squared() - moved < 1.0e-7 {
+    if move_counts(delta, resolved) {
         player.position += resolved;
     }
     player.horizontal_collision = collided[0] || collided[2];

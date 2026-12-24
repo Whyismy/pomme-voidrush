@@ -12,7 +12,7 @@ use crate::physics::block_shape::CollisionContext;
 use crate::physics::collision::{
     CollisionWorld, collect_block_aabbs, collide_along_axes, no_collision, state_boxes,
 };
-use crate::physics::movement::{DEG_TO_RAD, mth_cos, mth_sin};
+use crate::physics::movement::{DEG_TO_RAD, collided_axes, move_counts, mth_cos, mth_sin};
 use crate::position::BlockPos;
 use crate::world::block::FluidKind;
 
@@ -209,10 +209,15 @@ fn ground_friction(world: CollisionWorld<'_>, aabb: &Aabb) -> f32 {
     }
 }
 
-/// `Entity.updateFluidHeightAndDoFluidPushing` for the water a boat sits
-/// in: what its current adds to the boat's speed this tick.
+/// `Entity.updateFluidHeightAndDoFluidPushing` (from 26.1 on
+/// `EntityFluidInteraction`) for the water a boat sits in: what its current
+/// adds to the boat's speed this tick.
 fn current_push(world: CollisionWorld<'_>, aabb: &Aabb, velocity: DVec3) -> DVec3 {
+    let before_26 = crate::version::session_protocol() < 775;
+    let bottom = aabb.min.y;
     let aabb = aabb.deflate(0.001);
+    // From 26.1 on the depth counts from the box itself.
+    let depth_from = if before_26 { aabb.min.y } else { bottom };
     let mut depth = 0.0_f64;
     let mut flow = DVec3::ZERO;
     let mut count = 0_u32;
@@ -222,11 +227,15 @@ fn current_push(world: CollisionWorld<'_>, aabb: &Aabb, velocity: DVec3) -> DVec
                 let Some((height, _)) = water_height(world, x, y, z) else {
                     continue;
                 };
-                let surface = f64::from(y as f32 + height);
+                let surface = if before_26 {
+                    f64::from(y as f32 + height)
+                } else {
+                    f64::from(y) + f64::from(height)
+                };
                 if surface < aabb.min.y {
                     continue;
                 }
-                depth = depth.max(surface - aabb.min.y);
+                depth = depth.max(surface - depth_from);
                 let fluid = world
                     .block_state_table
                     .block_state_data(world.chunks.get_block_state(x, y, z))
@@ -260,7 +269,13 @@ fn current_push(world: CollisionWorld<'_>, aabb: &Aabb, velocity: DVec3) -> DVec
     if count == 0 || flow.length() <= 0.0 {
         return DVec3::ZERO;
     }
-    let mut push = unit(flow / f64::from(count)) * 0.014;
+    let mut push = if before_26 {
+        unit(flow * (1.0 / f64::from(count))) * 0.014
+    } else if flow.length_squared() < f64::from(1.0e-5_f32) {
+        return DVec3::ZERO;
+    } else {
+        unit(flow) * 0.014
+    };
     // A boat at rest is always nudged at least this much.
     const LEAST: f64 = 0.004_500_000_000_000_000_5;
     if velocity.x.abs() < 0.003 && velocity.z.abs() < 0.003 && push.length() < LEAST {
@@ -426,16 +441,19 @@ pub fn tick(
     let (delta, _) = collide_along_axes(&colliders, aabb, boat.velocity.into());
     let on_ground = boat.velocity.y < 0.0 && delta.y != boat.velocity.y;
     drive.last_yd = boat.velocity.y;
-    if (delta.x - boat.velocity.x).abs() > 1.0e-7 {
+    if move_counts(boat.velocity, delta) {
+        boat.position += delta;
+    }
+    let [x, y, z] = collided_axes(boat.velocity, delta);
+    if x {
         boat.velocity.x = 0.0;
     }
-    if (delta.z - boat.velocity.z).abs() > 1.0e-7 {
-        boat.velocity.z = 0.0;
-    }
-    if (delta.y - boat.velocity.y).abs() > 1.0e-7 {
+    if y {
         boat.velocity.y = 0.0;
     }
-    boat.position += delta;
+    if z {
+        boat.velocity.z = 0.0;
+    }
     drive.on_ground = on_ground;
     paddles
 }

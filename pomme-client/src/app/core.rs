@@ -3794,7 +3794,18 @@ impl AppCore {
                     game.entity_store.set_custom_name(id, name);
                     game.name_store.set_name(id, spans);
                 }
-                NetworkEvent::EntitySwing { id } => {
+                // `LocalPlayer.swing` tells the server of any swing, its own
+                // included; before 26.3 that's how it hears each twice.
+                NetworkEvent::EntitySwing { id, off_hand } if id == game.player.entity_id => {
+                    use azalea_protocol::packets::game::s_interact::InteractionHand;
+                    let hand = if off_hand {
+                        InteractionHand::OffHand
+                    } else {
+                        InteractionHand::MainHand
+                    };
+                    game.interaction.swing_use(&connection.packet_tx, hand);
+                }
+                NetworkEvent::EntitySwing { id, .. } => {
                     game.entity_store.start_swing(id);
                 }
                 NetworkEvent::EntityDamaged { id } => hurt_entity(game, id, None),

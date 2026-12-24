@@ -129,7 +129,10 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
         // uses the aggressive flag instead); WAKE_UP is vanilla
         // `handleAnimate`'s `stopSleepInBed(false, false)`.
         EntityPacket::Animate { id, action } => match action {
-            SWING_MAIN_HAND | SWING_OFF_HAND => NetworkEvent::EntitySwing { id },
+            SWING_MAIN_HAND | SWING_OFF_HAND => NetworkEvent::EntitySwing {
+                id,
+                off_hand: action == SWING_OFF_HAND,
+            },
             WAKE_UP => NetworkEvent::EntityWakeUp { id },
             _ => return None,
         },

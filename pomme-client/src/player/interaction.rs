@@ -587,8 +587,9 @@ impl InteractionState {
         send_swing(sender, InteractionHand::MainHand);
     }
 
-    /// A swing from using an item or entity; see [`send_use_swing`].
-    fn swing_use(&mut self, sender: &PacketSender, hand: InteractionHand) {
+    /// A swing from using an item or entity, or one the server started; see
+    /// [`send_use_swing`].
+    pub(crate) fn swing_use(&mut self, sender: &PacketSender, hand: InteractionHand) {
         self.start_swing(hand);
         send_use_swing(sender, hand);
     }

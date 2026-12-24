@@ -835,9 +835,13 @@ impl LocalPlayer {
                     let block_height = if fluid_at(bx, by + 1, bz).kind == kind {
                         1.0
                     } else {
-                        f64::from(f.amount as f32 / 9.0)
+                        f.amount as f32 / 9.0
                     };
-                    let fluid_top = f64::from(by) + block_height;
+                    let fluid_top = if before_26 {
+                        f64::from(by as f32 + block_height)
+                    } else {
+                        f64::from(by) + f64::from(block_height)
+                    };
                     if fluid_top < feet_y + MARGIN {
                         continue;
                     }

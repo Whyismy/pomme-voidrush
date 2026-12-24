@@ -772,6 +772,7 @@ pub enum NetworkEvent {
     },
     EntitySwing {
         id: i32,
+        off_hand: bool,
     },
     EntityDamaged {
         id: i32,
