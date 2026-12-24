@@ -3,22 +3,37 @@
 //! stops moving it and waits for the client's `move_vehicle`.
 //! `AbstractBoat.tick`'s `getStatus`, `floatBoat` and `controlBoat`, then
 //! `Entity.move`.
-// TODO: a bubble column's pull on the boat is the server's to give.
+// A bubble column's pull on the boat is the server's to give.
 
 use glam::DVec3;
 
+use crate::entity::dimensions::EntityDimensions;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
-use crate::physics::collision::{
-    CollisionWorld, collect_block_aabbs, collide_along_axes, no_collision, state_boxes,
-};
+use crate::physics::collision::{CollisionWorld, no_collision, state_boxes};
 use crate::physics::movement::{DEG_TO_RAD, mth_cos, mth_sin};
+use crate::physics::vehicle::{
+    Body, Contact, Falls, Glide, Place, Pose, Traits, cells, fluid_height,
+};
 use crate::position::BlockPos;
 use crate::world::block::FluidKind;
 
 /// Every boat's and raft's box (`EntityType.*_BOAT`'s `sized`).
 pub const WIDTH: f64 = 1.375;
 pub const HEIGHT: f64 = 0.5625;
+const DIMENSIONS: EntityDimensions = EntityDimensions {
+    width: WIDTH as f32,
+    height: HEIGHT as f32,
+};
+/// A boat doesn't step up, and soul sand slows it like anything else.
+const TRAITS: Traits = Traits {
+    falls: Falls::Boat,
+    step: 0.0,
+    drifts: true,
+    efficiency: 0.0,
+    weaving: false,
+    stands_on_lava: false,
+};
 /// `AbstractBoat.getDefaultGravity`.
 const GRAVITY: f64 = 0.04;
 
@@ -47,13 +62,12 @@ pub struct Boat {
     pub position: DVec3,
     pub velocity: DVec3,
     pub y_rot: f32,
+    pub x_rot: f32,
 }
 
 /// The state a boat keeps between ticks while this client rows it.
 #[derive(Default)]
 pub struct Drive {
-    /// The boat this is the state of.
-    pub vehicle: Option<i32>,
     status: Option<Status>,
     water_level: f64,
     land_friction: f32,
@@ -61,48 +75,20 @@ pub struct Drive {
     last_yd: f64,
     /// Degrees the boat turns a tick (`deltaRotation`).
     pub delta_rotation: f32,
-    /// The keys the boat answers this tick.
-    keys: Keys,
+    /// The keys the boat answers: those its rower had after their last tick.
+    pub keys: Keys,
     pub on_ground: bool,
-}
-
-impl Drive {
-    pub fn of(vehicle: i32) -> Self {
-        Self {
-            vehicle: Some(vehicle),
-            ..Self::default()
-        }
-    }
+    contact: Contact,
+    /// The way to where the server put it while it is rowed.
+    pub glide: Glide,
 }
 
 fn bounding_box(position: DVec3) -> Aabb {
     Aabb::from_center(position, WIDTH * 0.5, HEIGHT * 0.5)
 }
 
-/// `FluidState.getHeight` of the water at a block: a full block under more
-/// water, else its own level. `None` where there is no water.
 fn water_height(world: CollisionWorld<'_>, x: i32, y: i32, z: i32) -> Option<(f32, bool)> {
-    let fluid_at = |y| {
-        world
-            .block_state_table
-            .block_state_data(world.chunks.get_block_state(x, y, z))
-            .fluid()
-    };
-    let fluid = fluid_at(y);
-    if fluid.kind != FluidKind::Water {
-        return None;
-    }
-    let height = if fluid_at(y + 1).kind == FluidKind::Water {
-        1.0
-    } else {
-        fluid.height()
-    };
-    Some((height, fluid.amount == 8 && !fluid.falling))
-}
-
-/// The cells a box spans along one axis, as vanilla's `floor(min)..ceil(max)`.
-fn cells(min: f64, max: f64) -> std::ops::Range<i32> {
-    min.floor() as i32..max.ceil() as i32
+    fluid_height(world, FluidKind::Water, [x, y, z])
 }
 
 /// `AbstractBoat.isUnderwater`: water over the top of the boat.
@@ -209,67 +195,15 @@ fn ground_friction(world: CollisionWorld<'_>, aabb: &Aabb) -> f32 {
     }
 }
 
-/// `Entity.updateFluidHeightAndDoFluidPushing` for the water a boat sits
-/// in: what its current adds to the boat's speed this tick.
-fn current_push(world: CollisionWorld<'_>, aabb: &Aabb, velocity: DVec3) -> DVec3 {
-    let aabb = aabb.deflate(0.001);
-    let mut depth = 0.0_f64;
-    let mut flow = DVec3::ZERO;
-    let mut count = 0_u32;
-    for x in cells(aabb.min.x, aabb.max.x) {
-        for y in cells(aabb.min.y, aabb.max.y) {
-            for z in cells(aabb.min.z, aabb.max.z) {
-                let Some((height, _)) = water_height(world, x, y, z) else {
-                    continue;
-                };
-                let surface = f64::from(y as f32 + height);
-                if surface < aabb.min.y {
-                    continue;
-                }
-                depth = depth.max(surface - aabb.min.y);
-                let fluid = world
-                    .block_state_table
-                    .block_state_data(world.chunks.get_block_state(x, y, z))
-                    .fluid();
-                let mut here = crate::player::fluid_flow_at(
-                    |x, y, z| world.chunks.get_block_state(x, y, z),
-                    world.block_state_table,
-                    x,
-                    y,
-                    z,
-                    fluid,
-                );
-                // Shallow water pushes by its depth so far.
-                if depth < 0.4 {
-                    here *= depth;
-                }
-                flow += here;
-                count += 1;
-            }
-        }
-    }
-    // `Vec3.normalize`, which gives up on anything too short.
-    let unit = |v: DVec3| {
-        let length = v.length();
-        if length < f64::from(1.0e-5_f32) {
-            DVec3::ZERO
-        } else {
-            v / length
-        }
-    };
-    if count == 0 || flow.length() <= 0.0 {
-        return DVec3::ZERO;
-    }
-    let mut push = unit(flow / f64::from(count)) * 0.014;
-    // A boat at rest is always nudged at least this much.
-    const LEAST: f64 = 0.004_500_000_000_000_000_5;
-    if velocity.x.abs() < 0.003 && velocity.z.abs() < 0.003 && push.length() < LEAST {
-        push = unit(push) * LEAST;
-    }
-    push
-}
-
 impl Drive {
+    /// `AbstractBoat.isUnderWater`.
+    pub fn is_under_water(&self) -> bool {
+        matches!(
+            self.status,
+            Some(Status::UnderWater | Status::UnderFlowingWater)
+        )
+    }
+
     /// `AbstractBoat.getStatus`.
     fn status(&mut self, world: CollisionWorld<'_>, aabb: &Aabb) -> Status {
         if let Some(status) = under_water(world, aabb) {
@@ -395,56 +329,54 @@ impl Drive {
     }
 }
 
-/// One tick of the boat under its rower: it floats, answers `keys`, which
-/// its rower had after its last tick, and moves, stopped by blocks and by
-/// `obstacles`, the boxes of what a boat can't pass through
-/// (`AbstractBoat.canVehicleCollide`: other boats and whatever can be
-/// pushed, its own riders aside). The paddles rowing, left then right.
-pub fn tick(
-    boat: &mut Boat,
-    drive: &mut Drive,
-    keys: Keys,
-    world: CollisionWorld<'_>,
-    obstacles: &[Aabb],
-) -> [bool; 2] {
-    drive.keys = keys;
+/// One tick of the boat this client moves: it floats, answers its rower's
+/// keys and moves, stopped by blocks and by
+/// what a boat can't pass through (`AbstractBoat.canVehicleCollide`: other
+/// boats and whatever can be pushed, its own riders aside). The paddles
+/// rowing, left then right.
+pub fn tick(boat: &mut Boat, drive: &mut Drive, place: Place<'_>) -> [bool; 2] {
+    let world = place.world;
     let old = drive.status;
     let status = drive.status(world, &bounding_box(boat.position));
     drive.status = Some(status);
+    let mut body = Body::new(
+        boat.position,
+        boat.velocity,
+        drive.on_ground,
+        DIMENSIONS,
+        TRAITS,
+        std::mem::take(&mut drive.contact),
+    );
     // `Entity.baseTick`: the current it floats in carries it.
-    boat.velocity += current_push(world, &bounding_box(boat.position), boat.velocity);
+    body.touch_fluids(place, false);
+    boat.velocity = body.velocity;
+    let at = Pose {
+        position: boat.position,
+        y_rot: boat.y_rot,
+        x_rot: boat.x_rot,
+    };
+    let now = drive.glide.step(at, DIMENSIONS, world);
+    (boat.position, boat.y_rot, boat.x_rot) = (now.position, now.y_rot, now.x_rot);
     drive.float(boat, old, status, world);
     let paddles = drive.control(boat);
-
-    // `Entity.move`: what the blocks let through; a blocked axis stops.
-    let ctx = CollisionContext::entity(boat.position.y, false, false);
-    let aabb = bounding_box(boat.position);
-    let reach = aabb.expand(boat.velocity);
-    let mut colliders = collect_block_aabbs(world, &reach, &ctx);
-    colliders.extend(obstacles.iter().filter(|o| o.intersects(&reach)));
-    // A boat doesn't step up, so `Entity.collide` is the one pass.
-    let (delta, _) = collide_along_axes(&colliders, aabb, boat.velocity.into());
-    let on_ground = boat.velocity.y < 0.0 && delta.y != boat.velocity.y;
-    drive.last_yd = boat.velocity.y;
-    if (delta.x - boat.velocity.x).abs() > 1.0e-7 {
-        boat.velocity.x = 0.0;
-    }
-    if (delta.z - boat.velocity.z).abs() > 1.0e-7 {
-        boat.velocity.z = 0.0;
-    }
-    if (delta.y - boat.velocity.y).abs() > 1.0e-7 {
-        boat.velocity.y = 0.0;
-    }
-    boat.position += delta;
-    drive.on_ground = on_ground;
+    (body.position, body.velocity) = (boat.position, boat.velocity);
+    body.last_yd = drive.last_yd;
+    body.move_by_speed(place);
+    // Once in `AbstractBoat.tick`'s own move and once at its end.
+    body.apply_block_effects(world);
+    body.apply_block_effects(world);
+    (boat.position, boat.velocity) = (body.position, body.velocity);
+    drive.last_yd = body.last_yd;
+    drive.on_ground = body.on_ground;
+    drive.contact = body.contact;
     paddles
 }
 
-/// `AbstractBoat.clampRotation`: how far a rider facing `rider_y_rot` must
-/// turn to stay within 105 degrees of the boat's bow.
-pub fn rider_turn(boat_y_rot: f32, rider_y_rot: f32) -> f32 {
+/// `AbstractBoat.clampRotation`: where a rider facing `rider_y_rot` looks,
+/// at most 105 degrees off the boat's bow.
+pub fn rider_look(boat_y_rot: f32, rider_y_rot: f32) -> f32 {
     let off = crate::entity::wrap_degrees(rider_y_rot - boat_y_rot);
-    off.clamp(-105.0, 105.0) - off
+    rider_y_rot + off.clamp(-105.0, 105.0) - off
 }
 
 #[cfg(test)]
@@ -461,11 +393,12 @@ mod tests {
     /// forward; backing rows neither.
     #[test]
     fn the_oars_push_and_turn() {
-        let mut drive = Drive::of(1);
+        let mut drive = Drive::default();
         let mut boat = Boat {
             position: DVec3::ZERO,
             velocity: DVec3::ZERO,
             y_rot: 0.0,
+            x_rot: 0.0,
         };
         let forward = Keys {
             up: true,
@@ -488,7 +421,10 @@ mod tests {
             down: true,
             ..Keys::default()
         };
-        assert_eq!(rowed(&mut Drive::of(1), &mut boat, back), [false, false]);
+        assert_eq!(
+            rowed(&mut Drive::default(), &mut boat, back),
+            [false, false]
+        );
     }
 
     /// A boat low in the water is lifted, one on land or in the air only
@@ -506,9 +442,10 @@ mod tests {
             position: DVec3::new(0.0, 63.5, 0.0),
             velocity: DVec3::new(1.0, 0.0, 0.0),
             y_rot: 0.0,
+            x_rot: 0.0,
         };
 
-        let mut drive = Drive::of(1);
+        let mut drive = Drive::default();
         drive.water_level = 64.0;
         drive.delta_rotation = 10.0;
         let mut boat = moving;
@@ -518,7 +455,7 @@ mod tests {
         assert!((boat.velocity.x - f64::from(0.9_f32)).abs() < 1.0e-9);
         assert_eq!(drive.delta_rotation, 9.0);
 
-        let mut drive = Drive::of(1);
+        let mut drive = Drive::default();
         drive.land_friction = 0.6;
         let mut boat = moving;
         world_free(Status::OnLand, &mut drive, &mut boat);
@@ -526,7 +463,7 @@ mod tests {
         assert!((boat.velocity.x - f64::from(0.6_f32)).abs() < 1.0e-9);
 
         let mut boat = moving;
-        world_free(Status::UnderWater, &mut Drive::of(1), &mut boat);
+        world_free(Status::UnderWater, &mut Drive::default(), &mut boat);
         assert!((boat.velocity.x - f64::from(0.45_f32)).abs() < 1.0e-9);
         assert!(boat.velocity.y > -GRAVITY);
     }
@@ -536,48 +473,48 @@ mod tests {
     #[test]
     fn another_boat_is_in_the_way() {
         let chunks = crate::world::chunk::ChunkStore::new(2);
-        let world = || CollisionWorld::new(&chunks, crate::world::block::BlockStateTable::native());
+        fn place<'a>(
+            chunks: &'a crate::world::chunk::ChunkStore,
+            obstacles: &'a [Aabb],
+        ) -> Place<'a> {
+            Place {
+                world: CollisionWorld {
+                    entities: obstacles,
+                    ..CollisionWorld::new(chunks, crate::world::block::BlockStateTable::native())
+                },
+                fast_lava: false,
+            }
+        }
         let rowing = Boat {
             position: DVec3::new(0.0, 100.0, 0.0),
             velocity: DVec3::new(0.0, 0.0, 0.5),
             y_rot: 0.0,
+            x_rot: 0.0,
         };
         // In the air, so only its own drag and fall change its speed.
         let free = {
             let mut boat = rowing;
-            tick(&mut boat, &mut Drive::of(1), Keys::default(), world(), &[]);
+            tick(&mut boat, &mut Drive::default(), place(&chunks, &[]));
             boat
         };
         assert!(free.position.z > 0.4);
 
         let ahead = bounding_box(DVec3::new(0.0, 100.0, WIDTH + 0.1));
         let mut boat = rowing;
-        tick(
-            &mut boat,
-            &mut Drive::of(1),
-            Keys::default(),
-            world(),
-            &[ahead],
-        );
+        tick(&mut boat, &mut Drive::default(), place(&chunks, &[ahead]));
         assert!((boat.position.z - 0.1).abs() < 1.0e-6 && boat.velocity.z == 0.0);
 
         let around = bounding_box(DVec3::new(0.0, 100.0, 0.2));
         let mut boat = rowing;
-        tick(
-            &mut boat,
-            &mut Drive::of(1),
-            Keys::default(),
-            world(),
-            &[around],
-        );
+        tick(&mut boat, &mut Drive::default(), place(&chunks, &[around]));
         assert_eq!(boat.position.z, free.position.z);
     }
 
     /// A rider may look 105 degrees either side of the bow and no further.
     #[test]
     fn the_rider_turns_with_the_boat() {
-        assert_eq!(rider_turn(0.0, 90.0), 0.0);
-        assert_eq!(rider_turn(0.0, 120.0), -15.0);
-        assert_eq!(rider_turn(350.0, -130.0), 15.0);
+        assert_eq!(rider_look(0.0, 90.0), 90.0);
+        assert_eq!(rider_look(0.0, 120.0), 105.0);
+        assert_eq!(rider_look(350.0, -130.0), -115.0);
     }
 }

@@ -495,7 +495,6 @@ impl GameState {
         // Login/respawn recreate vanilla's LocalPlayer, resetting
         // the XP display sentinel; waypoints persist.
         self.xp_display_start_tick = i64::MIN;
-        self.controlled_vehicle_id = None;
         self.riding_vehicle_id = None;
         self.player.jump_riding_ticks = 0;
         self.player.jump_riding_scale = 0.0;
@@ -813,13 +812,45 @@ impl DisplayMode {
 
 #[derive(Default, PartialEq)]
 pub struct PlayerInputState {
-    forward: bool,
-    backward: bool,
-    left: bool,
-    right: bool,
-    jump: bool,
+    pub(super) forward: bool,
+    pub(super) backward: bool,
+    pub(super) left: bool,
+    pub(super) right: bool,
+    pub(super) jump: bool,
     shift: bool,
     sprint: bool,
+}
+
+/// The boxes of the entities the player bumps into (`Entity.canCollideWith`):
+/// boats, shulkers, and a happy ghast it stands on or that holds still, but
+/// for the one it rides.
+fn solid_entities(game: &GameState) -> Vec<crate::physics::aabb::Aabb> {
+    use azalea_registry::builtin::EntityKind;
+    let riding = game.riding_vehicle_id;
+    let boats = game
+        .model_entities
+        .entities
+        .iter()
+        .filter(|(id, _)| Some(**id) != riding)
+        .filter_map(|(_, vehicle)| vehicle.boat_box());
+    let living = game
+        .entity_store
+        .living
+        .iter()
+        .filter(|&(&id, e)| Some(id) != riding && e.health > 0.0)
+        .filter_map(|(_, e)| {
+            let aabb = || crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
+            match e.entity_type {
+                // TODO: the lid of a peeking shulker.
+                EntityKind::Shulker => Some(aabb()),
+                EntityKind::HappyGhast if !e.is_baby => Some(aabb()).filter(|aabb| {
+                    game.player.position.y >= aabb.max.y
+                        || crate::physics::ridden::blocks_way(e, None)
+                }),
+                _ => None,
+            }
+        });
+    boats.chain(living).collect()
 }
 
 fn player_input_state(
@@ -2152,6 +2183,7 @@ impl AppCore {
                     vehicle,
                     passengers,
                 } => {
+                    let aboard = game.rides_on(vehicle);
                     game.display_store.set_passengers(vehicle, &passengers);
                     game.entity_store.set_passengers(vehicle, &passengers);
                     game.interactions.set_passengers(vehicle, &passengers);
@@ -2160,7 +2192,7 @@ impl AppCore {
                     if passengers.contains(&me) {
                         // Getting into a boat turns the player to face as it
                         // does (`handleSetEntityPassengersPacket`).
-                        if game.riding_vehicle_id != Some(vehicle)
+                        if !aboard
                             && let Some(boat) = game.model_entities.entities.get(&vehicle)
                             && crate::entity::model_entity::boat(boat.kind).is_some()
                         {
@@ -2171,9 +2203,9 @@ impl AppCore {
                             renderer.reset_camera(game.player.eye_pos(), look);
                         }
                         // `AbstractHorse.addPassenger`: a mount of that family
-                        // turns its rider to look where it does.
-                        if game.riding_vehicle_id != Some(vehicle)
-                            && let Some(horse) = game.entity_store.living.get(&vehicle)
+                        // turns its rider to look where it does, and whoever
+                        // is on it already when another gets on.
+                        if let Some(horse) = game.entity_store.living.get(&vehicle)
                             && crate::entity::is_abstract_horse(horse.entity_type)
                         {
                             let look = LookDirection::new(
@@ -2185,19 +2217,11 @@ impl AppCore {
                             renderer.reset_camera(game.player.eye_pos(), look);
                         }
                         game.riding_vehicle_id = Some(vehicle);
-                        // Only the first passenger controls (vanilla
-                        // getControlledVehicle -> null otherwise).
-                        game.controlled_vehicle_id =
-                            (passengers.first() == Some(&me)).then_some(vehicle);
-                    } else {
+                    } else if game.riding_vehicle_id == Some(vehicle) {
                         // Removed from this vehicle.
-                        if game.riding_vehicle_id == Some(vehicle) {
-                            game.riding_vehicle_id = None;
-                        }
-                        if game.controlled_vehicle_id == Some(vehicle) {
-                            game.controlled_vehicle_id = None;
-                        }
+                        game.riding_vehicle_id = None;
                     }
+                    game.take_over_vehicles();
                 }
                 NetworkEvent::EntityEquipment { entity_id, slots } => {
                     if let Some(e) = game.entity_store.living.get_mut(&entity_id) {
@@ -2265,6 +2289,9 @@ impl AppCore {
                 NetworkEvent::UpdateMobEffect { entity_id, effect } => {
                     if entity_id == game.player.entity_id {
                         game.player.effects.update(effect);
+                    } else if let Some(mount) = game.entity_store.living.get_mut(&entity_id) {
+                        // The server tells a mob's riders of its effects.
+                        mount.mount.effects.update(effect);
                     }
                 }
                 NetworkEvent::RemoveMobEffect {
@@ -2273,6 +2300,8 @@ impl AppCore {
                 } => {
                     if entity_id == game.player.entity_id {
                         game.player.effects.remove(effect_id);
+                    } else if let Some(mount) = game.entity_store.living.get_mut(&entity_id) {
+                        mount.mount.effects.remove(effect_id);
                     }
                 }
                 NetworkEvent::ClearMobEffects => {
@@ -3174,7 +3203,10 @@ impl AppCore {
                     dz,
                     on_ground,
                 } => {
-                    if !game.drives_vehicle(id) {
+                    if game.drives_vehicle(id) {
+                        game.entity_store
+                            .note_living_position(id, |from| from + dvec3(dx, dy, dz));
+                    } else {
                         game.entity_store
                             .move_living_delta(id, dx, dy, dz, on_ground);
                     }
@@ -3204,11 +3236,12 @@ impl AppCore {
                     x_rot_deg,
                     on_ground,
                 } => {
-                    if !game.drives_vehicle(id) {
+                    if game.drives_vehicle(id) {
+                        game.entity_store
+                            .note_living_position(id, |from| from + dvec3(dx, dy, dz));
+                    } else {
                         game.entity_store
                             .move_living_delta(id, dx, dy, dz, on_ground);
-                    }
-                    if !game.drives_vehicle(id) {
                         game.entity_store
                             .rotate_living(id, y_rot_deg, x_rot_deg, on_ground);
                     }
@@ -3323,12 +3356,35 @@ impl AppCore {
                     velocity,
                     y_rot_deg,
                     x_rot_deg,
+                    relative,
                     on_ground,
                 } => {
-                    if !game.drives_vehicle(id) {
+                    let moved = game.absolute_move(
+                        id,
+                        super::riding::Moved {
+                            pose: crate::physics::vehicle::Pose {
+                                position: *position,
+                                y_rot: y_rot_deg,
+                                x_rot: x_rot_deg,
+                            },
+                            velocity: velocity.unwrap_or_default(),
+                            on_ground,
+                        },
+                        relative,
+                    );
+                    let position = Position::from(moved.pose.position);
+                    let (y_rot_deg, x_rot_deg) = (moved.pose.y_rot, moved.pose.x_rot);
+                    let velocity = velocity.map(|_| moved.velocity);
+                    if game.drives_vehicle(id) {
+                        game.entity_store.note_living_position(id, |_| *position);
+                        // A position sync is only noted.
+                        if velocity.is_some()
+                            && let Some(answer) = game.teleport_vehicle(id, moved)
+                        {
+                            connection.packet_tx.send_raw(answer);
+                        }
+                    } else {
                         game.entity_store.teleport_living(id, position, on_ground);
-                    }
-                    if !game.drives_vehicle(id) {
                         game.entity_store
                             .rotate_living(id, y_rot_deg, x_rot_deg, on_ground);
                     }
@@ -3448,9 +3504,6 @@ impl AppCore {
                     game.fishing_hooks.remove(&ids);
                     game.display_store.remove(&ids);
                     game.name_store.remove(&ids);
-                    if game.controlled_vehicle_id.is_some_and(|v| ids.contains(&v)) {
-                        game.controlled_vehicle_id = None;
-                    }
                     if game.riding_vehicle_id.is_some_and(|v| ids.contains(&v)) {
                         game.riding_vehicle_id = None;
                     }
@@ -3564,20 +3617,13 @@ impl AppCore {
                     y_rot,
                     x_rot,
                 } => {
-                    if let Some(id) = game.controlled_vehicle_id
-                        && game.drives_vehicle(id)
-                        && let Some(horse) = game.entity_store.living.get_mut(&id)
-                    {
-                        horse.position = position.into();
-                        horse.prev_position = horse.position;
-                        horse.look_dir =
-                            crate::entity::components::LookDirection::new(y_rot, x_rot);
-                        horse.velocity = glam::DVec3::ZERO;
-                    }
-                    if let Some(id) = game.rowed_boat()
-                        && let Some(boat) = game.model_entities.entities.get_mut(&id)
-                    {
-                        boat.put(position.into(), y_rot, x_rot);
+                    let to = crate::physics::vehicle::Pose {
+                        position,
+                        y_rot,
+                        x_rot,
+                    };
+                    if let Some(answer) = game.correct_vehicle(to) {
+                        connection.packet_tx.send_raw(answer);
                     }
                 }
                 NetworkEvent::SetCamera { id } => {
@@ -4289,9 +4335,7 @@ impl AppCore {
         // Vanilla `Level.isThundering`.
         game.entity_store.thundering =
             game.environment.has_weather && f64::from(game.sky_state.thunder()) > 0.9;
-        let driven = game
-            .controlled_vehicle_id
-            .filter(|&id| game.drives_vehicle(id));
+        let driven = game.driven_vehicles();
         *game.player.velocity += game.entity_store.tick_living(
             &game.chunk_store,
             game.block_registry.block_state_table(),
@@ -4299,27 +4343,31 @@ impl AppCore {
             push_box,
             pusher_allowed,
             game.server_simulation_distance,
-            driven,
+            &driven,
         );
-        let player = (
-            game.player.entity_id,
-            game.player.position,
-            game.player.eye_height,
-        );
-        let (displays, positions) = (&game.display_store.displays, &game.entity_positions);
-        let vehicles = &game.model_entities;
+        if let Some(local) = push_box {
+            // TODO: a boat put on a team by its UUID.
+            let boats = game.model_entities.entities.iter();
+            let push: glam::DVec3 = boats
+                .filter(|&(&id, _)| Some(id) != vehicle && scoreboard.pushable_by("", local_name))
+                .filter_map(|(_, boat)| boat.push(game.player.position, &local))
+                .sum();
+            *game.player.velocity += push;
+        }
+        let game_time = game.entity_time();
+        let carriers = super::riding::Carriers {
+            models: &game.model_entities,
+            displays: &game.display_store.displays,
+            positions: &game.entity_positions,
+            player: (
+                game.player.entity_id,
+                game.player.position,
+                game.player.eye_height,
+            ),
+            game_time,
+        };
         game.entity_store
-            .position_riders(|vehicle, rider, living| match displays.get(&vehicle) {
-                Some(display) => Some(display.position),
-                None => {
-                    let animal = living
-                        .get(&rider)
-                        .is_some_and(|e| crate::entity::is_animal(e.entity_type));
-                    vehicles.seat(vehicle, rider, animal).or_else(|| {
-                        super::phases::in_game::display_seat(vehicle, living, positions, player)
-                    })
-                }
-            });
+            .position_riders(|vehicle, rider, living| carriers.seat(vehicle, rider, living));
     }
 
     fn tick_local_player(
@@ -4399,6 +4447,9 @@ impl AppCore {
                 },
             );
 
+            game.riding.slot = self.input.selected_slot();
+            game.tick_vehicles(&connection.packet_tx);
+
             // LocalPlayer.tickDeath marks the player removed at exactly tick 20.
             // LivingEntity.tick then skips aiStep for that removal tick, while
             // LocalPlayer.tick still executes its post-super player state and
@@ -4431,8 +4482,7 @@ impl AppCore {
             self.send_fall_flying_command(connection, game);
             Self::send_input_packet(&neutral, connection, game);
             if game.riding_vehicle_id.is_some() {
-                Self::send_passenger_packets(connection, game, None);
-                self.send_sprint_command(connection, game);
+                self.send_passenger_packets(connection, game);
             } else {
                 self.send_sprint_command(connection, game);
                 self.send_position_packet(connection, game);
@@ -4524,11 +4574,6 @@ impl AppCore {
         // carry slot 0 to the server (and swap the held item's attributes).
         let selected_slot = self.input.selected_slot();
 
-        // What was left of the turn a rowed boat gave its rower last tick.
-        let (turn, turned) = std::mem::take(&mut game.rider_turn);
-        if turn != turned {
-            renderer.turn_camera(turn - turned);
-        }
         let camera_look = renderer.camera_look_dir();
         game.player.look_dir = if game.player.is_sleeping() {
             // `LivingEntity.tick` forces xRot to 0 while sleeping.
@@ -4706,133 +4751,15 @@ impl AppCore {
         if game.chunk_load_bench.is_some() {
             game.player.velocity = crate::entity::components::Velocity::new(0.0, 0.0, 0.0);
         }
-        // Vanilla ticks a vehicle before its passengers, so it answers the
-        // keys its rider had after the last tick, and the rider's own tick
-        // then tells the server where it went (`LocalPlayer.tick`).
-        let mut moved_vehicle = None;
-        // A saddled horse under the local player moves by this client's
-        // physics (vanilla `travelRidden`).
-        if let Some(id) = game.controlled_vehicle_id
-            && game.drives_vehicle(id)
-            && let Some(horse) = game.entity_store.living.get_mut(&id)
-        {
-            crate::physics::ridden::tick(
-                horse,
-                game.player.look_dir,
-                game.player.move_forward,
-                game.player.move_strafe,
-                &mut game.ridden_jump_pending,
-                crate::physics::collision::CollisionWorld::new(
-                    &game.chunk_store,
-                    game.block_registry.block_state_table(),
-                ),
-            );
-            moved_vehicle = Some(pomme_protocol::wire::encode_move_vehicle(
-                *horse.position,
-                horse.look_dir.y_rot_deg(),
-                horse.look_dir.x_rot_deg(),
-                horse.on_ground,
-            ));
-        }
-        // A boat the local player rows moves by this client's physics too
-        // (`AbstractBoat.tick`), and the server hears where and which
-        // paddles are in the water.
-        let rowed = game.rowed_boat();
-        game.model_entities.driven = rowed;
-        // `LocalPlayer.rideTick`: the keys the server last heard of are the
-        // ones the boat was given, but for one just boarded.
-        let keys = if game.boat_drive.vehicle == rowed {
-            let held = &game.last_sent_input;
-            crate::physics::boat::Keys {
-                left: held.left,
-                right: held.right,
-                up: held.forward,
-                down: held.backward,
-            }
-        } else {
-            game.boat_drive = rowed
-                .map(crate::physics::boat::Drive::of)
-                .unwrap_or_default();
-            Default::default()
-        };
-        // What a boat can't pass through (`AbstractBoat.canVehicleCollide`):
-        // other vehicles and whatever can be pushed, its own riders aside.
-        let obstacles: Vec<crate::physics::aabb::Aabb> =
-            match rowed.and_then(|id| Some((id, game.model_entities.entities.get(&id)?))) {
-                Some((id, boat)) => {
-                    let near = |aabb: &crate::physics::aabb::Aabb| {
-                        aabb.min.distance_squared(*boat.position) < 64.0
-                    };
-                    let riders = game.model_entities.passengers(id);
-                    let mobs = game
-                        .entity_store
-                        .living
-                        .iter()
-                        .filter(|(mob, entity)| {
-                            !riders.contains(mob)
-                                && !entity.is_armor_stand_marker()
-                                && entity.entity_type != azalea_registry::builtin::EntityKind::Bat
-                        })
-                        .map(|(_, entity)| {
-                            crate::entity::living_entity_dimensions(entity)
-                                .make_bounding_box(*entity.position)
-                        });
-                    let vehicles = game
-                        .model_entities
-                        .entities
-                        .iter()
-                        .filter(|(other, _)| **other != id)
-                        .filter_map(|(_, vehicle)| Some(vehicle.pick_box()?.0));
-                    mobs.chain(vehicles).filter(near).collect()
-                }
-                None => Vec::new(),
-            };
-        if let Some(id) = rowed
-            && let Some(entity) = game.model_entities.entities.get_mut(&id)
-        {
-            use crate::physics::boat;
-            let mut body = boat::Boat {
-                position: *entity.position,
-                velocity: entity.velocity,
-                y_rot: entity.y_rot,
-            };
-            let paddles = boat::tick(
-                &mut body,
-                &mut game.boat_drive,
-                keys,
-                crate::physics::collision::CollisionWorld::new(
-                    &game.chunk_store,
-                    game.block_registry.block_state_table(),
-                ),
-                &obstacles,
-            );
-            entity.rowed(body, paddles);
-            // `AbstractBoat.positionRider`: the rower turns with the boat,
-            // and looks no further than 105 degrees off its bow. The view
-            // makes the turn over the frames to the next tick, and the
-            // server hears of it then, as vanilla's does after `sendPosition`.
-            let turned = game.player.look_dir.y_rot_deg() + game.boat_drive.delta_rotation;
-            let back = boat::rider_turn(body.y_rot, turned);
-            game.rider_turn = (game.boat_drive.delta_rotation + back, 0.0);
-            connection
-                .packet_tx
-                .send_raw(pomme_protocol::wire::encode_paddle_boat(
-                    paddles[0], paddles[1],
-                ));
-            moved_vehicle = Some(pomme_protocol::wire::encode_move_vehicle(
-                body.position,
-                body.y_rot,
-                entity.x_rot,
-                game.boat_drive.on_ground,
-            ));
-        }
+        // Vanilla ticks a vehicle before its passengers.
+        game.riding.slot = selected_slot;
+        game.tick_vehicles(&connection.packet_tx);
         // Vanilla LocalPlayer.aiStep ride-jump charge. `was_jump_pressed`
         // still holds last tick's key here (movement::tick overwrites it
         // below), matching vanilla's wasJumping sampled before input.tick().
-        // Equine jump cooldown is always 0, so the cooldown gate collapses
-        // into the vehicle check.
         let jump_held = input.performing_action(Action::Jump);
-        if game.riding_jumpable_vehicle() {
+        if game.charges_ride_jump() {
+            let mut jumped = None;
             let p = &mut game.player;
             if p.jump_riding_ticks < 0 {
                 p.jump_riding_ticks += 1;
@@ -4842,11 +4769,8 @@ impl AppCore {
             }
             if p.was_jump_pressed && !jump_held {
                 p.jump_riding_ticks = -10;
-                // `AbstractHorse.onPlayerJump`: the horse jumps from the
-                // client's own physics next time it's on the ground.
-                game.ridden_jump_pending = crate::physics::ridden::jump_pending_scale(
-                    (p.jump_riding_scale * 100.0).floor() as i32,
-                );
+                let amount = (p.jump_riding_scale * 100.0).floor() as i32;
+                jumped = Some(amount);
                 use azalea_protocol::packets::game::s_player_command as cmd;
                 connection
                     .packet_tx
@@ -4854,7 +4778,7 @@ impl AppCore {
                         cmd::ServerboundPlayerCommand {
                             id: azalea_core::entity_id::MinecraftEntityId(p.entity_id),
                             action: cmd::Action::StartRidingJump,
-                            data: (p.jump_riding_scale * 100.0).floor() as u32,
+                            data: amount as u32,
                         },
                     ));
             } else if !p.was_jump_pressed && jump_held {
@@ -4868,6 +4792,9 @@ impl AppCore {
                     0.8 + 2.0 / (p.jump_riding_ticks - 9) as f32 * 0.1
                 };
             }
+            if let Some(amount) = jumped {
+                game.jump_vehicle(amount);
+            }
         } else {
             // Vanilla keeps jumpRidingTicks; only the scale resets.
             game.player.jump_riding_scale = 0.0;
@@ -4880,11 +4807,13 @@ impl AppCore {
         let vehicle = game.riding_vehicle_id.map(|_| movement::Vehicle {
             jumpable: game.riding_jumpable_vehicle(),
         });
+        let solid = solid_entities(game);
         movement::tick(
             &mut game.player,
             input,
             crate::physics::collision::CollisionWorld {
                 border: Some(&game.world_border),
+                entities: &solid,
                 ..crate::physics::collision::CollisionWorld::with_block_entities(
                     &game.chunk_store,
                     game.block_registry.block_state_table(),
@@ -4896,6 +4825,10 @@ impl AppCore {
             game.interaction.slow_due_to_using_item(),
             vehicle,
         );
+        // Of what the jump key works, only a camel lets its rider sprint.
+        if vehicle.is_some() && !game.vehicle_can_sprint() {
+            game.player.set_sprinting(false);
+        }
         movement::tick_spin(&mut game.player, |swept| {
             game.entity_store.living.values().any(|entity| {
                 crate::entity::living_entity_dimensions(entity)
@@ -4910,13 +4843,15 @@ impl AppCore {
         let dx = game.player.position.x - game.player.prev_position.x;
         let dz = game.player.position.z - game.player.prev_position.z;
         game.player_prev_body_y_rot = game.player_body_y_rot;
-        let rowed_y_rot = rowed
+        let boat_y_rot = game
+            .riding_vehicle_id
             .and_then(|id| game.model_entities.entities.get(&id))
+            .filter(|vehicle| crate::entity::model_entity::boat(vehicle.kind).is_some())
             .map(|boat| boat.y_rot);
         game.player_body_y_rot = match game
             .riding_vehicle()
             .map(|v| v.body_y_rot_deg)
-            .or(rowed_y_rot)
+            .or(boat_y_rot)
         {
             // `AbstractHorse.positionRider` (and other living vehicles):
             // the rider's body faces the way its mount does.
@@ -4948,13 +4883,9 @@ impl AppCore {
         Self::send_abilities_packet(connection, game);
         self.send_fall_flying_command(connection, game);
         Self::send_input_packet(input, connection, game);
-        // `LocalPlayer.rideTick`: hands on the oars are busy.
-        let held = &game.last_sent_input;
-        game.interaction.hands_busy =
-            rowed.is_some() && (held.left || held.right || held.forward || held.backward);
+        game.hold_oars();
         if game.riding_vehicle_id.is_some() {
-            Self::send_passenger_packets(connection, game, moved_vehicle);
-            self.send_sprint_command(connection, game);
+            self.send_passenger_packets(connection, game);
         } else {
             self.send_sprint_command(connection, game);
             self.send_position_packet(connection, game);
@@ -5078,12 +5009,9 @@ impl AppCore {
     }
 
     /// `LocalPlayer.tick` for a passenger: where it looks, every tick, and
-    /// where the vehicle it steers went. Its own position goes unsaid.
-    fn send_passenger_packets(
-        connection: &ConnectionHandle,
-        game: &GameState,
-        moved_vehicle: Option<Vec<u8>>,
-    ) {
+    /// where the vehicle under it went and whether it sprints, if it steers
+    /// that. Its own position goes unsaid.
+    fn send_passenger_packets(&self, connection: &ConnectionHandle, game: &mut GameState) {
         use azalea_protocol::common::movements::MoveFlags;
         use azalea_protocol::packets::game::ServerboundMovePlayerRot;
         connection
@@ -5097,8 +5025,9 @@ impl AppCore {
                     },
                 },
             ));
-        if let Some(moved) = moved_vehicle {
+        if let Some(moved) = game.vehicle_packet() {
             connection.packet_tx.send_raw(moved);
+            self.send_sprint_command(connection, game);
         }
     }
 

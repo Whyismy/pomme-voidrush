@@ -577,6 +577,8 @@ pub enum NetworkEvent {
         velocity: Option<DVec3>,
         y_rot_deg: f32,
         x_rot_deg: f32,
+        /// What of it is relative to where the entity is.
+        relative: pomme_protocol::entity::Relative,
         on_ground: bool,
     },
     LevelEvent {

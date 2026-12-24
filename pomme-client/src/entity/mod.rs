@@ -37,6 +37,7 @@ use crate::entity::villager::{VillagerKind, VillagerProfession};
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
 use crate::physics::collision::resolve_collision;
+use crate::physics::ridden::MountData;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::pipelines::entity_renderer::{
     ARMOR_SLOTS, ArmorRenderInfo, armor_render_info,
@@ -1042,6 +1043,10 @@ pub struct LivingEntity {
     /// The entity it rides (`SetPassengers`); the server stops sending a
     /// passenger's position, so the client seats it (`positionRider`).
     pub vehicle: Option<i32>,
+    /// Who rides it, in the server's order.
+    pub passengers: Vec<i32>,
+    /// What it keeps for being ridden, if it can be.
+    pub mount: crate::physics::ridden::Mount,
     /// Vanilla `DATA_LIVING_ENTITY_FLAGS`: the hand whose item is in use
     /// (0 main, 1 off), if any.
     pub using_hand: Option<u8>,
@@ -1293,6 +1298,7 @@ pub fn passenger_attachment_height(entity: &LivingEntity) -> f64 {
         EntityKind::SkeletonHorse | EntityKind::ZombieHorse => 1.31875 * age * scale,
         EntityKind::Llama | EntityKind::TraderLlama => 1.37 * age * scale,
         EntityKind::Pig => 0.86875 * age * scale,
+        EntityKind::Nautilus | EntityKind::ZombieNautilus => 1.1375 * age * scale,
         _ => dims.height,
     };
     f64::from(attachment)
@@ -1319,6 +1325,13 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
     // `Player.POSES`: a player's box in each pose.
     if entity.entity_type == EntityKind::Player {
         dims.height = player_pose_height(entity.pose, entity.is_crouching);
+    }
+    // `Camel.SITTING_DIMENSIONS`.
+    if crate::physics::ridden::is_camel(entity.entity_type)
+        && entity.pose == crate::physics::ridden::POSE_SITTING
+    {
+        dims.height -=
+            crate::physics::ridden::CAMEL_SITTING_DROP * if entity.is_baby { 0.5 } else { 1.0 };
     }
     dims.height *= entity.stand_height_scale();
     // `ArmorStand.getDefaultDimensions`: a marker has no box, a small stand
@@ -1385,7 +1398,7 @@ fn accepts_reciprocal_push(entity: &LivingEntity) -> bool {
 }
 
 /// `Entity.push(Entity)` impulses as (local player, remote entity).
-fn living_push_impulses(local: Position, remote: Position) -> Option<(DVec3, DVec3)> {
+pub(crate) fn living_push_impulses(local: Position, remote: Position) -> Option<(DVec3, DVec3)> {
     let mut x = remote.x - local.x;
     let mut z = remote.z - local.z;
     let mut distance = x.abs().max(z.abs()); // Mth.absMax
@@ -1473,6 +1486,8 @@ impl LivingEntity {
             is_glowing: false,
             is_on_fire: false,
             vehicle: None,
+            passengers: Vec::new(),
+            mount: Default::default(),
             using_hand: None,
             use_ticks: 0,
             kinetic_hit_ticks: None,
@@ -1600,6 +1615,12 @@ impl LivingEntity {
         self.equipment.get(&slot)
     }
 
+    fn sync_mount(&mut self, data: MountData) {
+        // `firstTick`: what comes along with a spawn starts no cooldown.
+        self.mount
+            .sync(self.entity_type, data, self.age_in_ticks == 0);
+    }
+
     /// Vanilla `getViewYRot` / `getViewXRot`: the rotation between ticks.
     pub fn view_look(&self, partial_tick: f32) -> LookDirection {
         let (prev, now) = (self.prev_look_dir, self.look_dir);
@@ -1612,6 +1633,13 @@ impl LivingEntity {
     fn interpolate_to_pos(&mut self, pos: Position) {
         self.interp_target = pos;
         self.interp_steps = INTERPOLATION_STEPS;
+    }
+
+    /// Where it was gliding to when the local player took it over, and in
+    /// how many ticks.
+    pub fn take_interpolation(&mut self) -> Option<(DVec3, LookDirection, i32)> {
+        let steps = std::mem::take(&mut self.interp_steps);
+        (steps > 0).then(|| (*self.interp_target, self.interp_look_dir, steps))
     }
 
     pub fn tick_interpolation(&mut self) {
@@ -2457,6 +2485,14 @@ impl EntityStore {
         }
     }
 
+    /// The server moved a mob this client moves itself: that only counts for
+    /// what its later moves start from (`VecDeltaCodec.setBase`).
+    pub fn note_living_position(&mut self, id: i32, from: impl FnOnce(DVec3) -> DVec3) {
+        if let Some(entity) = self.living.get_mut(&id) {
+            entity.interp_target = from(*entity.interp_target).into();
+        }
+    }
+
     pub fn teleport_living(&mut self, id: i32, position: Position, on_ground: bool) {
         if let Some(entity) = self.living.get_mut(&id) {
             entity.interpolate_to_pos(position);
@@ -2600,6 +2636,19 @@ impl EntityStore {
                 entity.is_open_mouth = f & 0x40 != 0;
             }
             (EntityKind::Donkey | EntityKind::Mule, 19, Bool(b)) => entity.has_chest = b,
+            // What a mount's own data does to how it is ridden.
+            (EntityKind::Camel | EntityKind::CamelHusk, 19, Bool(b))
+            | (EntityKind::Nautilus | EntityKind::ZombieNautilus, 20, Bool(b)) => {
+                entity.sync_mount(MountData::Dash(b))
+            }
+            (EntityKind::Camel | EntityKind::CamelHusk, 20, Long(tick)) => {
+                entity.sync_mount(MountData::PoseChanged(tick))
+            }
+            (EntityKind::Pig | EntityKind::Strider, 18, Int(ticks)) => {
+                entity.sync_mount(MountData::Boost(ticks))
+            }
+            (EntityKind::Strider, 19, Bool(b)) => entity.sync_mount(MountData::Cold(b)),
+            (EntityKind::HappyGhast, 19, Bool(b)) => entity.sync_mount(MountData::StaysStill(b)),
             (k, 19, Bool(b)) if is_llama(k) => entity.has_chest = b,
             // `Llama.Variant` and `MushroomCow.Variant` ids clamp (vanilla
             // `ByIdMap` CLAMP).
@@ -2917,6 +2966,9 @@ impl EntityStore {
     /// `vehicle`, and whoever rode it before and isn't listed got off.
     pub fn set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
         for (id, entity) in &mut self.living {
+            if *id == vehicle {
+                entity.passengers = passengers.to_vec();
+            }
             if passengers.contains(id) {
                 entity.vehicle = Some(vehicle);
             } else if entity.vehicle == Some(vehicle) {
@@ -2968,15 +3020,18 @@ impl EntityStore {
         local_push_box: Option<Aabb>,
         pusher_allowed: impl Fn(i32, &LivingEntity) -> bool,
         simulation_distance: u32,
-        driven: Option<i32>,
+        driven: &[i32],
     ) -> DVec3 {
         let mut local_push = DVec3::ZERO;
         let thundering = self.thundering;
         for (&id, entity) in &mut self.living {
             // The vehicle this client drives moved this tick already
             // (`physics::ridden`), from where it was.
-            if Some(id) != driven {
+            if !driven.contains(&id) {
                 entity.tick_interpolation();
+                entity.mount.glide.cancel();
+                entity.mount.effects.tick();
+                crate::physics::ridden::count_down(entity);
             }
             // `Creeper.tick` (the client's half): the fuse runs while the
             // creeper's swelling, the server ignites it.
@@ -3804,7 +3859,7 @@ mod tests {
             None,
             |_, _| true,
             10,
-            None,
+            &[],
         );
     }
 
@@ -3883,7 +3938,7 @@ mod tests {
             Some(local_box),
             |id, _| id != 5,
             10,
-            None,
+            &[],
         );
         let expected = f64::from(0.05_f32) * 0.5;
 

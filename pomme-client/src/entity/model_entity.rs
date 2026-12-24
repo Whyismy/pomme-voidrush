@@ -12,6 +12,7 @@ use azalea_registry::builtin::EntityKind;
 use glam::DVec3;
 
 use crate::entity::components::Position;
+use crate::physics::vehicle::Pose;
 use crate::player::entity_use::Thing;
 
 /// `AbstractBoat.lerpSteps` and a minecart's: ticks a vehicle takes to
@@ -58,6 +59,8 @@ pub struct ModelEntity {
     /// (`AbstractBoat.DATA_ID_PADDLE_*`) and how far through its stroke.
     paddling: [bool; 2],
     paddle: [f32; 2],
+    /// What a boat keeps between ticks for being rowed.
+    pub drive: crate::physics::boat::Drive,
     /// Who rides it, the first at the oars.
     passengers: Vec<i32>,
     /// A vehicle just hit (`VehicleEntity`): ticks of its wobble left,
@@ -190,8 +193,8 @@ fn is_vehicle(kind: EntityKind) -> bool {
 /// boat's box, eight ninths of a raft's, and a minecart's 0.1875.
 fn passenger_attachment(kind: EntityKind) -> f64 {
     match boat(kind) {
-        Some((.., true)) => 0.5625 * 0.888_888_9,
-        Some(_) => 0.5625 / 3.0,
+        Some((.., true)) => f64::from(0.5625_f32 * 0.888_888_9),
+        Some(_) => 0.1875,
         None => 0.1875,
     }
 }
@@ -219,6 +222,32 @@ impl ModelEntity {
         } else {
             self.position = self.server_position;
         }
+    }
+
+    /// The box of a boat or raft, which entities bump into and stand on.
+    pub fn boat_box(&self) -> Option<crate::physics::aabb::Aabb> {
+        use crate::physics::boat::{HEIGHT, WIDTH};
+        boat(self.kind)?;
+        Some(crate::physics::aabb::Aabb::from_center(
+            *self.position,
+            WIDTH * 0.5,
+            HEIGHT * 0.5,
+        ))
+    }
+
+    /// What a boat's own tick pushes the local player by, who is at
+    /// `player` with the box `local` (`AbstractBoat.tick` and `push`): one
+    /// that isn't above the boat's floor and comes near it.
+    pub fn push(&self, player: Position, local: &crate::physics::aabb::Aabb) -> Option<DVec3> {
+        let boat = self.boat_box()?;
+        let mut near = boat;
+        let reach = DVec3::new(f64::from(0.2_f32), f64::from(-0.01_f32), f64::from(0.2_f32));
+        near.min -= reach;
+        near.max += reach;
+        if !near.intersects(local) || local.min.y > boat.min.y {
+            return None;
+        }
+        super::living_push_impulses(player, self.position).map(|(push, _)| push)
     }
 
     /// The box the crosshair picks a vehicle by (its `EntityType`'s size),
@@ -255,21 +284,22 @@ impl ModelEntity {
         self.position = boat.position.into();
         self.velocity = boat.velocity;
         self.y_rot = boat.y_rot;
+        self.x_rot = boat.x_rot;
         self.paddling = paddling;
         self.lerp_steps = 0;
     }
 
     /// The server put the boat this client rows somewhere else
-    /// (`ClientboundMoveVehiclePacket`): it is there, at rest.
-    pub fn put(&mut self, position: Position, y_rot: f32, x_rot: f32) {
-        self.position = position;
-        self.prev_position = position;
-        self.y_rot = y_rot;
-        self.prev_y_rot = y_rot;
-        self.x_rot = x_rot;
-        self.prev_x_rot = x_rot;
-        self.velocity = DVec3::ZERO;
+    /// (`Entity.absSnapTo`): it is there, no slower than it was.
+    pub fn put(&mut self, to: Pose) {
+        self.position = to.position.into();
+        self.prev_position = self.position;
+        self.y_rot = to.y_rot;
+        self.prev_y_rot = to.y_rot;
+        self.x_rot = to.x_rot;
+        self.prev_x_rot = to.x_rot;
         self.lerp_steps = 0;
+        self.drive.glide.cancel();
     }
 }
 
@@ -431,6 +461,7 @@ impl ModelEntityStore {
                 server_x_rot: x_rot,
                 lerp_steps: 0,
                 paddling: [false; 2],
+                drive: Default::default(),
                 passengers: Vec::new(),
                 hurt_time: 0,
                 hurt_dir: 1,
@@ -517,20 +548,36 @@ impl ModelEntityStore {
                 } else {
                     -0.6
                 };
-                f64::from(if animal { seat + 0.2_f32 } else { seat })
+                if animal { seat + 0.2 } else { seat }
             }
-            Some((_, true, _)) => 0.15,
+            Some((_, true, _)) => 0.15_f32,
             _ => 0.0,
         };
-        let (sin, cos) = f64::from(vehicle.y_rot).to_radians().sin_cos();
-        Some(
-            *vehicle.position
-                + DVec3::new(
-                    -sin * forward,
-                    passenger_attachment(vehicle.kind),
-                    cos * forward,
-                ),
-        )
+        let seat = DVec3::new(0.0, passenger_attachment(vehicle.kind), f64::from(forward));
+        Some(*vehicle.position + crate::physics::vehicle::turned(seat, vehicle.y_rot))
+    }
+
+    /// The local player rows boat `id` from now on: it still gets to where
+    /// the server was moving it.
+    pub fn take_over(&mut self, id: i32) {
+        let Some(vehicle) = self.entities.get_mut(&id) else {
+            return;
+        };
+        self.driven = Some(id);
+        let steps = std::mem::take(&mut vehicle.lerp_steps);
+        if steps > 0 {
+            let from = Pose {
+                position: *vehicle.position,
+                y_rot: vehicle.y_rot,
+                x_rot: vehicle.x_rot,
+            };
+            let to = Pose {
+                position: *vehicle.server_position,
+                y_rot: vehicle.server_y_rot,
+                x_rot: vehicle.server_x_rot,
+            };
+            vehicle.drive.glide.begin(from, to, i32::from(steps));
+        }
     }
 
     pub fn set_motion(&mut self, id: i32, velocity: DVec3) {
@@ -719,6 +766,10 @@ impl ModelEntityStore {
                     // `AbstractBoat.tickBubbleColumn`: over a column the
                     // rocking builds, and off it dies away faster.
                     if boat(kind).is_some() {
+                        if driven != Some(id) {
+                            entity.velocity = DVec3::ZERO;
+                            entity.drive.glide.cancel();
+                        }
                         let build = if entity.bubble_time > 0 { 0.05 } else { -0.1 };
                         entity.bubble_multiplier =
                             (entity.bubble_multiplier + build).clamp(0.0, 1.0);

@@ -1430,10 +1430,9 @@ impl Renderer {
         self.lightmap.color(block, sky)
     }
 
-    /// Turns the player's view `degrees` round, as a boat turns its rower.
-    pub fn turn_camera(&mut self, degrees: f32) {
-        let look = self.camera.look_dir;
-        self.camera.look_dir = LookDirection::new(look.y_rot_deg() + degrees, look.x_rot_deg());
+    /// Faces the player's view `y_rot_deg`, as a boat does its rider's.
+    pub fn face_camera(&mut self, y_rot_deg: f32) {
+        self.camera.look_dir = LookDirection::new(y_rot_deg, self.camera.look_dir.x_rot_deg());
     }
 
     /// Rotation-only view-projection for the locator bar's waypoint pitch test.

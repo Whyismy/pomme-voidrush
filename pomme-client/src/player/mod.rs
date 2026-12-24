@@ -282,6 +282,8 @@ pub struct LocalPlayer {
     pub was_forward_pressed: bool,
     pub was_shift_pressed: bool,
     pub in_water: bool,
+    /// In a boat that isn't under water, whose riders water doesn't touch.
+    pub afloat: bool,
     /// Vanilla `getFluidHeight(WATER)`: water surface height above the feet.
     pub fluid_height: f64,
     /// Vanilla `isInLava`, and `getFluidHeight(LAVA)`.
@@ -420,6 +422,7 @@ impl LocalPlayer {
             was_forward_pressed: false,
             was_shift_pressed: false,
             in_water: false,
+            afloat: false,
             fluid_height: 0.0,
             in_lava: false,
             lava_height: 0.0,
@@ -838,7 +841,7 @@ impl LocalPlayer {
                     let f = block_state_table
                         .block_state_data(chunks.get_block_state(bx, by, bz))
                         .fluid();
-                    if f.kind != FluidKind::Water {
+                    if f.kind != FluidKind::Water || self.afloat {
                         continue;
                     }
                     let block_height = if is_water_block(

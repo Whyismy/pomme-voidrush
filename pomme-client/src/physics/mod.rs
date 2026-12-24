@@ -4,3 +4,4 @@ pub mod boat;
 pub mod collision;
 pub mod movement;
 pub mod ridden;
+pub mod vehicle;

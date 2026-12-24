@@ -5,6 +5,7 @@ pub mod input;
 mod install;
 pub mod level_load;
 pub mod phases;
+pub mod riding;
 mod sniffer;
 pub mod state_slot;
 

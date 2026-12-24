@@ -351,12 +351,6 @@ pub struct GameState {
     /// `experienceDisplayStartTick`; `i64::MIN` = untouched since (re)spawn,
     /// so the first change after joining never takes priority).
     pub xp_display_start_tick: i64,
-    /// Vehicle we are the controlling (first) passenger of, from
-    /// `SetPassengers` (vanilla `getControlledVehicle`).
-    pub controlled_vehicle_id: Option<i32>,
-    /// A released ride jump waiting for the horse to touch the ground
-    /// (`AbstractHorse.playerJumpPendingScale`).
-    pub ridden_jump_pending: f32,
     /// Vehicle we are any passenger of (vanilla `getVehicle`).
     pub riding_vehicle_id: Option<i32>,
     /// Smoothed vignette darkness (vanilla `Hud.vignetteBrightness`).
@@ -475,12 +469,7 @@ pub struct GameState {
     pub skull_anims: HashMap<BlockPos, u32>,
     /// Each loaded conduit, as `ConduitBlockEntity` keeps it on the client.
     pub conduits: HashMap<BlockPos, Conduit>,
-    /// The boat the local player rows: what it keeps between ticks.
-    pub boat_drive: crate::physics::boat::Drive,
-    /// The degrees a rowed boat turns its rower over this tick
-    /// (`AbstractBoat.positionRider`), and how many of them the view has
-    /// turned so far: the frames between ticks share the turn out.
-    pub rider_turn: (f32, f32),
+    pub riding: crate::app::riding::Riding,
     /// Each loaded end gateway's age and teleport cooldown, in ticks
     /// (`TheEndGatewayBlockEntity`), which its beam shows by.
     pub gateways: HashMap<BlockPos, (i64, i32)>,
@@ -687,12 +676,11 @@ impl GameState {
             beacon_beams: HashMap::new(),
             enchanting_books: HashMap::new(),
             gateways: HashMap::new(),
-            boat_drive: Default::default(),
+            riding: Default::default(),
             conduits: HashMap::new(),
             skull_anims: HashMap::new(),
             pot_wobbles: HashMap::new(),
             firework_twinkles: Vec::new(),
-            rider_turn: (0.0, 0.0),
             spawner_spins: HashMap::new(),
             map_labels: HashMap::new(),
             fishing_hooks: Default::default(),
@@ -792,8 +780,6 @@ impl GameState {
             saving_indicator_value: 0.0,
             last_saving_indicator_value: 0.0,
             xp_display_start_tick: i64::MIN,
-            controlled_vehicle_id: None,
-            ridden_jump_pending: 0.0,
             riding_vehicle_id: None,
             vignette_brightness: 1.0,
             interaction: InteractionState::new(),
@@ -853,28 +839,6 @@ impl GameState {
         }
     }
 
-    /// Whether this client drives entity `id` (vanilla
-    /// `isLocalInstanceAuthoritative` for a vehicle): a saddled equine the
-    /// local player controls. The server's moves for it are ignored.
-    pub fn drives_vehicle(&self, id: i32) -> bool {
-        self.controlled_vehicle_id == Some(id)
-            && (self.riding_jumpable_vehicle() || self.rowed_boat() == Some(id))
-    }
-
-    /// The boat the local player is at the oars of, which this client
-    /// moves.
-    pub fn rowed_boat(&self) -> Option<i32> {
-        self.controlled_vehicle_id.filter(|id| {
-            self.model_entities
-                .entities
-                .get(id)
-                .is_some_and(|e| crate::entity::model_entity::boat(e.kind).is_some())
-        })
-    }
-
-    /// Vanilla `LocalPlayer.jumpableVehicle() != null`: controlling a saddled
-    /// equine. Equine `getJumpCooldown()` is always 0; camels/nautilus (dash
-    /// cooldown) aren't tracked by the entity store yet.
     /// Vanilla `MultiPlayerGameMode.isServerControlledInventory`: riding
     /// something with an inventory screen of its own (a horse and its kin,
     /// a nautilus, a boat with a chest), which the inventory key asks the
@@ -891,47 +855,6 @@ impl GameState {
             .get(&vehicle)
             .and_then(|vehicle| crate::entity::model_entity::boat(vehicle.kind))
             .is_some_and(|(_, chest, _)| chest)
-    }
-
-    pub fn riding_jumpable_vehicle(&self) -> bool {
-        self.controlled_vehicle_id
-            .and_then(|id| self.entity_store.living.get(&id))
-            .is_some_and(|e| {
-                crate::entity::is_equine(&e.entity_type)
-                    && e.equipment(EquipmentSlot::Saddle).is_some()
-            })
-    }
-
-    /// Vanilla `Entity.positionRider` for the local player: the vehicle's
-    /// passenger riding position (a display's own position, its box being
-    /// 0 x 0; otherwise the top of the vehicle's box) less the player's
-    /// vehicle attachment, `Player.DEFAULT_VEHICLE_ATTACHMENT`'s 0.6.
-    // TODO: per-kind passenger attachments (boats, minecarts, horses sit
-    // lower than the top of their box).
-    pub fn riding_seat(&self) -> Option<glam::DVec3> {
-        let vehicle = self.riding_vehicle_id?;
-        let seat = match self.display_store.displays.get(&vehicle) {
-            Some(display) => display.position,
-            None if self
-                .model_entities
-                .seat(vehicle, self.player.entity_id, false)
-                .is_some() =>
-            {
-                self.model_entities
-                    .seat(vehicle, self.player.entity_id, false)?
-            }
-            None => display_seat(
-                vehicle,
-                &self.entity_store.living,
-                &self.entity_positions,
-                (
-                    self.player.entity_id,
-                    self.player.position,
-                    self.player.eye_height,
-                ),
-            )?,
-        };
-        Some(seat - glam::DVec3::new(0.0, 0.6, 0.0))
     }
 
     /// The ridden vehicle when it is living; the living-store lookup is
@@ -2960,6 +2883,9 @@ pub fn update_game(
         core.time_tick_accumulator -= tick_len;
     }
 
+    if let Some(facing) = game.riding.facing() {
+        gfx.renderer.face_camera(facing);
+    }
     if game.input_live() && game.chunk_load_bench.is_none() {
         let scoping = game.interaction.is_scoping() && gfx.renderer.is_first_person();
         gfx.renderer.update_camera(
@@ -2970,12 +2896,17 @@ pub fn update_game(
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
         );
+        let facing = gfx.renderer.camera_look_dir().y_rot_deg();
+        gfx.renderer.face_camera(game.clamp_rider_look(facing));
     }
 
     // Menus never pause the simulation; tick_physics substitutes neutral input.
     // The whole frame counts, not the clamped `dt`, so a slow frame doesn't
     // lose ticks.
     let ticks = advance_ticks(&mut core.tick_accumulator, raw_dt, tick_len);
+    #[cfg(feature = "test-harness")]
+    let ticks =
+        crate::harness::trace::ticks_in_frame(ticks, &mut core.tick_accumulator, tick_len);
     // Vanilla `Minecraft.runTick` ticks textures once per frame that runs any
     // ticks, before them, unless the game is frozen
     // (`isLevelRunningNormally`).
@@ -3169,6 +3100,8 @@ pub fn update_game(
             );
         }
         tick_model_entities(game, gfx.renderer.camera_render_position());
+        let facing = gfx.renderer.camera_look_dir().y_rot_deg();
+        gfx.renderer.face_camera(game.settle_rider(facing));
         update_beacon_beams(game);
         tick_gateways(game);
         tick_conduits(game, gfx.renderer.camera_render_position());
@@ -3253,7 +3186,7 @@ pub fn update_game(
         }
         AppCore::send_client_tick_end(connection);
         #[cfg(feature = "test-harness")]
-        crate::harness::trace::after_tick(game);
+        crate::harness::trace::after_tick(connection, game);
     }
     if ticked {
         gfx.renderer.tick_lightmap(lightmap_info(
@@ -3433,11 +3366,11 @@ pub fn update_game(
     };
     // Vanilla `Camera.setup` follows the camera entity: a spectated mob's
     // eye and view rotation, else the local player's.
-    // A rowed boat's turn of its rower, as far as this frame is into it.
-    let turned = game.rider_turn.0 * partial_tick;
-    if turned != game.rider_turn.1 {
-        gfx.renderer.turn_camera(turned - game.rider_turn.1);
-        game.rider_turn.1 = turned;
+    // A boat's turn of its rider, as far as this frame is into it.
+    let facing = gfx.renderer.camera_look_dir().y_rot_deg();
+    let view = game.riding.view(facing, partial_tick);
+    if view != facing {
+        gfx.renderer.face_camera(view);
     }
     let spectated = game.spectated();
     let camera_pivot = match spectated {

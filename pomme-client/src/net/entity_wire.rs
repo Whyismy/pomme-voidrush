@@ -103,13 +103,13 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
             velocity: None,
             y_rot_deg: values.y_rot,
             x_rot_deg: values.x_rot,
+            relative: Default::default(),
             on_ground,
         },
-        // TODO: apply `relative` (vanilla `PositionMoveRotation.calculateAbsolute`).
         EntityPacket::Teleport {
             id,
             change,
-            relative: _,
+            relative,
             on_ground,
         } => NetworkEvent::EntityTeleported {
             id,
@@ -117,6 +117,7 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
             velocity: Some(change.delta),
             y_rot_deg: change.y_rot,
             x_rot_deg: change.x_rot,
+            relative,
             on_ground,
         },
         EntityPacket::Motion { id, velocity } => NetworkEvent::EntityMotion { id, velocity },

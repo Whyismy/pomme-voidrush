@@ -1,0 +1,194 @@
+[[step]]
+wait_ms = 3000
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+trace = "bamboo_chest_raft_row"
+
+[[step]]
+trace = "bamboo_raft_row"
+
+[[step]]
+trace = "boat_bubbles"
+
+[[step]]
+trace = "boat_drop"
+
+[[step]]
+trace = "boat_floors"
+
+[[step]]
+trace = "boat_ice"
+
+[[step]]
+trace = "boat_land"
+
+[[step]]
+trace = "boat_look"
+
+[[step]]
+trace = "boat_mob"
+
+[[step]]
+trace = "boat_second"
+
+[[step]]
+trace = "boat_shore"
+
+[[step]]
+trace = "boat_stream"
+
+[[step]]
+trace = "boat_teleport"
+
+[[step]]
+trace = "boat_whirlpool"
+
+[[step]]
+trace = "camel_drive"
+
+[[step]]
+trace = "camel_floors"
+
+[[step]]
+trace = "camel_husk_drive"
+
+[[step]]
+trace = "camel_sit"
+
+[[step]]
+trace = "camel_sprint"
+
+[[step]]
+trace = "camel_swim"
+
+[[step]]
+trace = "donkey_drive"
+
+[[step]]
+trace = "ghast_bare"
+
+[[step]]
+trace = "ghast_bump"
+
+[[step]]
+trace = "ghast_fly"
+
+[[step]]
+trace = "horse_bare"
+
+[[step]]
+trace = "horse_boarded"
+
+[[step]]
+trace = "horse_dead"
+
+[[step]]
+trace = "horse_dismount_moving"
+
+[[step]]
+trace = "horse_dismount_wall"
+
+[[step]]
+trace = "horse_drive"
+
+[[step]]
+trace = "horse_effects"
+
+[[step]]
+trace = "horse_fence"
+
+[[step]]
+trace = "horse_floors"
+
+[[step]]
+trace = "horse_jump_floors"
+
+[[step]]
+trace = "horse_lava"
+
+[[step]]
+trace = "horse_levitate"
+
+[[step]]
+trace = "horse_rear"
+
+[[step]]
+trace = "horse_rears"
+
+[[step]]
+trace = "horse_stack"
+
+[[step]]
+trace = "horse_steps"
+
+[[step]]
+trace = "horse_stream"
+
+[[step]]
+trace = "horse_swim"
+
+[[step]]
+trace = "horse_teleport"
+
+[[step]]
+trace = "llama_ride"
+
+[[step]]
+trace = "minecart_ground"
+
+[[step]]
+trace = "minecart_push"
+
+[[step]]
+trace = "minecart_rail"
+
+[[step]]
+trace = "mule_drive"
+
+[[step]]
+trace = "nautilus_land"
+
+[[step]]
+trace = "nautilus_surface"
+
+[[step]]
+trace = "nautilus_swim"
+
+[[step]]
+trace = "oak_boat_row"
+
+[[step]]
+trace = "oak_chest_boat_row"
+
+[[step]]
+trace = "pig_boost"
+
+[[step]]
+trace = "pig_steer"
+
+[[step]]
+trace = "pig_steps"
+
+[[step]]
+trace = "pig_water"
+
+[[step]]
+trace = "skeleton_horse_drive"
+
+[[step]]
+trace = "skeleton_horse_swim"
+
+[[step]]
+trace = "strider_land"
+
+[[step]]
+trace = "strider_lava"
+
+[[step]]
+trace = "zombie_horse_drive"
+
+[[step]]
+trace = "zombie_nautilus_swim"

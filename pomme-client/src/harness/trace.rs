@@ -90,12 +90,29 @@ pub fn before_tick(
     });
 }
 
-pub fn after_tick(game: &GameState) {
+pub fn after_tick(connection: &ConnectionHandle, game: &GameState) {
     CURRENT.with_borrow_mut(|current| {
         if let Some(trace) = current {
-            trace.after_tick(game);
+            trace.after_tick(connection, game);
         }
     });
+}
+
+/// How long a held tick waits for all the server answers to it.
+const HOLD: std::time::Duration = std::time::Duration::from_millis(130);
+
+/// In step with the server (`POMME_PARITY_LEAD=step`), a frame runs one tick
+/// so that what the server said can come between any two; `left` keeps the
+/// others for the next frames.
+pub fn ticks_in_frame(due: u32, left: &mut f32, tick_len: f32) -> u32 {
+    CURRENT.with_borrow(|current| {
+        if due > 1 && current.as_ref().is_some_and(|trace| trace.step) {
+            *left += (due - 1) as f32 * tick_len;
+            1
+        } else {
+            due
+        }
+    })
 }
 
 enum Line {
@@ -117,6 +134,12 @@ pub struct Trace {
     /// which of them.
     ticks: u64,
     held: std::collections::VecDeque<(u64, crate::net::NetworkEvent)>,
+    /// Whether every command and key stops the client until the server has
+    /// answered it: as good as running in step with it, as vanilla's
+    /// recorder does. The client's ticks catch up afterwards.
+    step: bool,
+    /// The tick about to run is one the server is to answer.
+    asks: bool,
     /// Ticks since the recording stopped, for its last frames to be written.
     stopped: Option<u32>,
     result: Option<Result<(), String>>,
@@ -162,9 +185,21 @@ impl Trace {
             states: Vec::new(),
             ticks: 0,
             held: Default::default(),
+            step: std::env::var("POMME_PARITY_LEAD").is_ok_and(|lead| lead == "step"),
+            asks: false,
             stopped: None,
             result: None,
         })
+    }
+
+    /// Waits for what the server has to say to what it was just sent.
+    fn hold(&mut self, connection: &ConnectionHandle) {
+        if self.step {
+            std::thread::sleep(HOLD);
+            while let Ok(event) = connection.event_rx.try_recv() {
+                self.held.push_back((self.ticks, event));
+            }
+        }
     }
 
     /// Runs before each client tick, as vanilla polls its events before one.
@@ -194,7 +229,12 @@ impl Trace {
                 _ => {}
             }
             match self.lines.pop_front().expect("checked above") {
-                Line::Command(command) => connection.packet_tx.send_chat(format!("/{command}")),
+                Line::Command(command) => {
+                    connection.packet_tx.send_chat(format!("/{command}"));
+                    if !matches!(self.lines.front(), Some(Line::Command(_))) {
+                        self.hold(connection);
+                    }
+                }
                 Line::Wait(ticks) => {
                     self.wait = ticks;
                     return Ok(());
@@ -203,10 +243,16 @@ impl Trace {
                     connection.packet_tx.trace(true);
                     self.tick = Some(0);
                 }
-                Line::Act(_, words) if words[0] == "cmd" => connection
-                    .packet_tx
-                    .send_chat(format!("/{}", words[1..].join(" "))),
-                Line::Act(_, words) => act(core, gfx, game, &words)?,
+                Line::Act(_, words) if words[0] == "cmd" => {
+                    connection
+                        .packet_tx
+                        .send_chat(format!("/{}", words[1..].join(" ")));
+                    self.hold(connection);
+                }
+                Line::Act(_, words) => {
+                    act(core, gfx, game, &words)?;
+                    self.asks |= matches!(words[0].as_str(), "key" | "mouse");
+                }
                 Line::End(_) => {
                     connection.packet_tx.trace(false);
                     release_all(core);
@@ -219,8 +265,11 @@ impl Trace {
     }
 
     /// Runs after each client tick has marked its end.
-    fn after_tick(&mut self, game: &GameState) {
+    fn after_tick(&mut self, connection: &ConnectionHandle, game: &GameState) {
         self.ticks += 1;
+        if std::mem::take(&mut self.asks) {
+            self.hold(connection);
+        }
         if let Some(tick) = &mut self.tick
             && self.stopped.is_none()
         {
@@ -232,7 +281,7 @@ impl Trace {
                 p.position.x, p.position.y, p.position.z, v.x, v.y, v.z,
                 p.look_dir.y_rot_deg(), p.look_dir.x_rot_deg(),
                 p.on_ground, p.sprinting, p.crouching, p.swimming, p.fall_flying, p.flying,
-            ));
+            ) + &game.vehicle_state());
         }
     }
 
@@ -338,6 +387,21 @@ fn act(
         ["look", y, x] => {
             let parse = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
             let look = LookDirection::new(parse(y)?, parse(x)?);
+            game.player.look_dir = look;
+            gfx.renderer.reset_camera(game.player.eye_pos(), look);
+            Ok(())
+        }
+        // Moves the mouse that many degrees between frames.
+        ["turn", y, x] => {
+            // With `Entity.turn`'s rounding.
+            let parse = |s: &str| {
+                s.parse::<f64>()
+                    .map(|degrees| (degrees / f64::from(0.15_f32)) as f32 * 0.15)
+                    .map_err(|e| e.to_string())
+            };
+            let look = gfx.renderer.camera_look_dir();
+            let facing = game.clamp_rider_look(look.y_rot_deg() + parse(y)?);
+            let look = LookDirection::new(facing, look.x_rot_deg() + parse(x)?);
             game.player.look_dir = look;
             gfx.renderer.reset_camera(game.player.eye_pos(), look);
             Ok(())
