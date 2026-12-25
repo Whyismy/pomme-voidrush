@@ -90,7 +90,8 @@ impl LivingEntity {
                 self.body_y_rot_deg = y_rot;
                 return;
             }
-            // TODO: nor does a creaking that is watched (`canMove`).
+            // Nor does a creaking that is watched.
+            EntityKind::Creaking if self.holds_on => return,
             EntityKind::Armadillo if self.armadillo.is_scared() => return,
             EntityKind::HappyGhast if !self.passengers.is_empty() => {
                 self.head_y_rot_deg = y_rot;

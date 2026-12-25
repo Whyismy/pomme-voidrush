@@ -246,7 +246,8 @@ fn for_each_block_collision(
                     origin = block_state_data.collision_shape_position(bx, by, bz);
                 }
                 if mover.is_some_and(|mover| boxes.iter().any(|b| b.intersects(mover))) {
-                    cells::add_cells(&mut boxes, origin);
+                    let turned = cells::turned_parts(block_state_data);
+                    cells::add_cells(&mut boxes, origin, turned);
                 }
                 if boxes.iter().any(|b| b.intersects(region)) {
                     visit(pos, &boxes);

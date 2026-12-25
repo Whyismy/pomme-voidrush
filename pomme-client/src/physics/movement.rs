@@ -11,7 +11,7 @@ use super::collision::{
     CollisionWorld, find_supporting_block, no_collision, resolve_collision, state_boxes,
     suffocates_in,
 };
-use super::vehicle::Place;
+use super::vehicle::{PROTOCOL_26_3, Place};
 use crate::app::input::{self, InputState};
 use crate::attribute::AttributeKind;
 use crate::entity::components::Velocity;
@@ -2096,6 +2096,10 @@ pub trait Pushed {
     fn is_spectator(&self) -> bool {
         false
     }
+    /// `Entity.canSimulateMovement`: whether it isn't the server that moves it.
+    fn moves_itself(&self) -> bool {
+        true
+    }
     /// `matchesStickyCritera`: whether it stands on the block at `pos`, or
     /// with its middle over `top`.
     fn stands_on(&self, pos: BlockPos, top: &Aabb) -> bool;
@@ -2295,7 +2299,10 @@ pub fn push_by_moving_piston(
             .aabb()
             .intersects(&movement_area(&aabb, movement, delta_progress).minmax(&aabb))
     {
-        if moved_id == "slime_block" {
+        // From 26.3 on slime only throws what this client moves.
+        if moved_id == "slime_block"
+            && (entity.moves_itself() || crate::version::session_protocol() < PROTOCOL_26_3)
+        {
             entity.velocity()[movement.axis()] = movement.step()[movement.axis()];
         }
         let mut delta = 0.0_f64;

@@ -294,21 +294,7 @@ impl InputState {
                         // On a mount with an inventory of its own, the
                         // server opens that one (`LocalPlayer.sendOpenInventory`).
                         if game.rides_inventory_holder() {
-                            use azalea_protocol::packets::game::ServerboundGamePacket;
-                            use azalea_protocol::packets::game::s_player_command::{
-                                Action as PlayerAction, ServerboundPlayerCommand,
-                            };
-                            connection
-                                .packet_tx
-                                .send(ServerboundGamePacket::PlayerCommand(
-                                    ServerboundPlayerCommand {
-                                        id: azalea_core::entity_id::MinecraftEntityId(
-                                            game.player.entity_id,
-                                        ),
-                                        action: PlayerAction::OpenInventory,
-                                        data: 0,
-                                    },
-                                ));
+                            game.ask_for_ride_inventory(&connection.packet_tx);
                         } else {
                             game.open_inventory();
                             game.key_opened_screen = true;

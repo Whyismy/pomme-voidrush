@@ -123,7 +123,7 @@ pub fn before_tick(
         "T" => return true,
         "A" => {
             let words: Vec<String> = text.split(' ').map(str::to_owned).collect();
-            trace::act(core, gfx, game, &words)
+            trace::act(core, gfx, connection, game, &words)
         }
         "B" => {
             trace::begin(connection, out.join(format!("{text}.txt")));

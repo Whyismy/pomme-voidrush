@@ -657,6 +657,30 @@ mod tests {
         assert_eq!(after, at);
     }
 
+    /// Pushed along, a boat the server moves keeps the ground it was told of;
+    /// one this client moves is on none it doesn't fall onto.
+    #[test]
+    fn a_push_tells_only_a_driven_boat_about_the_ground() {
+        let chunks = crate::world::chunk::ChunkStore::new(2);
+        let table = crate::world::block::BlockStateTable::native();
+        let place = Place {
+            world: CollisionWorld::new(&chunks, table),
+            fast_lava: false,
+        };
+        let (at, by) = (DVec3::new(8.5, 100.0, 8.5), DVec3::X * 0.5);
+        for driven in [false, true] {
+            let mut drive = Drive {
+                on_ground: true,
+                ..Drive::default()
+            };
+            let (after, _) = drive.moved_by(DIMENSIONS, at, DVec3::ZERO, |boat| {
+                boat.driven = driven;
+                boat.push(place, by, 1);
+            });
+            assert_eq!((after, drive.on_ground), (at + by, !driven));
+        }
+    }
+
     /// A boat rowed at another's box stops against it; one it is already
     /// in doesn't hold it.
     #[test]

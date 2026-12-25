@@ -335,7 +335,7 @@ impl Trace {
                     self.hear_answers(connection);
                 }
                 Line::Act(_, words) => {
-                    act(core, gfx, game, &words)?;
+                    act(core, gfx, connection, game, &words)?;
                     self.asks |= matches!(words[0].as_str(), "key" | "mouse");
                 }
                 Line::End(_) => {
@@ -460,6 +460,7 @@ fn release_all(core: &mut AppCore) {
 pub(super) fn act(
     core: &mut AppCore,
     gfx: &mut Gfx,
+    connection: &ConnectionHandle,
     game: &mut GameState,
     words: &[String],
 ) -> Result<(), String> {
@@ -468,8 +469,10 @@ pub(super) fn act(
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {
-                if game.inventory_open {
+                if game.inventory_open || game.open_container.is_some() {
                     game.close_inventory();
+                } else if game.rides_inventory_holder() {
+                    game.ask_for_ride_inventory(&connection.packet_tx);
                 } else {
                     game.open_inventory();
                     game.key_opened_screen = true;

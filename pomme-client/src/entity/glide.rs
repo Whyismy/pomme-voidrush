@@ -339,6 +339,12 @@ impl Glide {
         self.is_on().then_some(self.to)
     }
 
+    /// Whether something moved it from its way since its last tick, for which
+    /// `step` then needs room at the goal.
+    pub fn strayed(&self, at: DVec3) -> bool {
+        self.is_on() && at != self.left.position
+    }
+
     /// `interpolate`: a tick further for a body of `dims` now at `at`.
     pub fn step(
         &mut self,
@@ -620,6 +626,17 @@ mod tests {
         assert_eq!(glide.goal().map(|to| to.position.x), Some(6.5));
         assert!((x_after(&mut glide, three) - 6.5).abs() < 1.0e-9);
         assert_eq!(glide.goal(), None);
+    }
+
+    /// It strays where something else moves it while it is on its way.
+    #[test]
+    fn a_glide_notices_what_else_moves_it() {
+        let mut glide = Glide::default();
+        assert!(!glide.strayed(at(1.0).position));
+        glide.send(at(0.0), to(3.0), Gait::Even);
+        let x = x_after(&mut glide, 0.0);
+        assert!(!glide.strayed(at(x).position));
+        assert!(glide.strayed(at(x + 0.5).position));
     }
 
     /// From 26.3 on a mount passes every place it was sent to on the way, a

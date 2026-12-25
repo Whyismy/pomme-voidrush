@@ -221,7 +221,8 @@ pub struct AttributeSnapshot {
 pub struct AttributeInstance {
     attribute: AttributeKind,
     base_value: f64,
-    modifiers: HashMap<String, AttributeModifier>,
+    /// In the order they came.
+    modifiers: Vec<AttributeModifier>,
 }
 
 impl AttributeInstance {
@@ -229,7 +230,7 @@ impl AttributeInstance {
         Self {
             attribute,
             base_value,
-            modifiers: HashMap::new(),
+            modifiers: Vec::new(),
         }
     }
 
@@ -238,11 +239,14 @@ impl AttributeInstance {
     }
 
     pub fn add_or_update_modifier(&mut self, modifier: AttributeModifier) {
-        self.modifiers.insert(modifier.id.clone(), modifier);
+        match self.modifiers.iter_mut().find(|old| old.id == modifier.id) {
+            Some(old) => *old = modifier,
+            None => self.modifiers.push(modifier),
+        }
     }
 
     pub fn remove_modifier(&mut self, id: &str) {
-        self.modifiers.remove(id);
+        self.modifiers.retain(|modifier| modifier.id != id);
     }
 
     pub fn clear_modifiers(&mut self) {
@@ -258,11 +262,25 @@ impl AttributeInstance {
         }
     }
 
-    fn amounts(&self, operation: AttributeModifierOperation) -> impl Iterator<Item = f64> + '_ {
-        self.modifiers
-            .values()
-            .filter(move |modifier| modifier.operation == operation)
-            .map(|modifier| modifier.amount)
+    /// What the modifiers of one `operation` amount to, in the order vanilla
+    /// takes them, which the last digit of the value depends on: that of a hash
+    /// table (fastutil's `Object2ObjectOpenHashMap`) from its end.
+    fn amounts(&self, operation: AttributeModifierOperation) -> impl Iterator<Item = f64> {
+        let alike = || (self.modifiers.iter()).filter(move |other| other.operation == operation);
+        let slots = match alike().count() {
+            few @ ..2 => few,
+            // It doubles once it is three quarters full.
+            many => (many * 4 / 3).next_power_of_two().max(32),
+        };
+        let mut table = vec![None; slots];
+        for modifier in alike() {
+            let mut slot = table_hash(&modifier.id) as usize % slots;
+            while table[slot].is_some() {
+                slot = (slot + 1) % slots;
+            }
+            table[slot] = Some(modifier.amount);
+        }
+        table.into_iter().rev().flatten()
     }
 
     /// Vanilla 26.2 `AttributeInstance.calculateValue`.
@@ -279,6 +297,18 @@ impl AttributeInstance {
             .fold(result, |acc, amount| acc * (1.0 + amount));
         self.attribute.definition().sanitize(result)
     }
+}
+
+/// `Identifier.hashCode` of `id` under fastutil's `HashCommon.mix`.
+fn table_hash(id: &str) -> u32 {
+    let hash = |text: &str| {
+        text.encode_utf16()
+            .fold(0u32, |hash, c| hash.wrapping_mul(31).wrapping_add(c.into()))
+    };
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let hash = hash(namespace).wrapping_mul(31).wrapping_add(hash(path));
+    let hash = hash.wrapping_mul(0x9E37_79B9);
+    hash ^ (hash >> 16)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -313,7 +343,8 @@ impl AttributeMap {
             .or_insert_with(|| AttributeInstance::new(attribute, base));
     }
 
-    /// Puts `modifier` on `attribute`, or takes the one of its id off.
+    /// Takes the modifier of that id off `attribute`, and puts `modifier` on
+    /// if it's to be `on`, the last one to come.
     pub fn set_modifier(
         &mut self,
         attribute: AttributeKind,
@@ -321,10 +352,9 @@ impl AttributeMap {
         on: bool,
     ) {
         if let Some(instance) = self.instances.get_mut(&attribute) {
+            instance.remove_modifier(&modifier.id);
             if on {
                 instance.add_or_update_modifier(modifier);
-            } else {
-                instance.remove_modifier(&modifier.id);
             }
         }
     }
@@ -486,19 +516,39 @@ mod tests {
         });
 
         assert_eq!(instance.base_value, 3.0);
-        assert!(
-            instance
-                .modifiers
-                .values()
-                .all(|modifier| modifier.id != "minecraft:old")
-        );
-        assert!(
-            instance
-                .modifiers
-                .values()
-                .any(|modifier| modifier.id == "minecraft:new")
-        );
+        let left: Vec<&str> = instance.modifiers.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(left, ["minecraft:new"]);
         assert_eq!(instance.value(), 4.5);
+    }
+
+    /// The order fastutil 8.5.9 gives these ids back in. Two of them share a
+    /// slot, so it matters which came first.
+    #[test]
+    fn modifiers_add_up_in_the_order_of_vanillas_table() {
+        let ids = [
+            "minecraft:sprinting",
+            "minecraft:effect.speed",
+            "minecraft:effect.slowness",
+            "minecraft:powder_snow",
+            "minecraft:suffocating",
+            "minecraft:enchantment.soul_speed",
+            "voidrush:boots",
+            "voidrush:charm",
+            "minecraft:base_attack_speed",
+        ];
+        let order = |ids: &[(usize, &str)]| {
+            let mut instance = AttributeInstance::new(AttributeKind::MovementSpeed, 0.0);
+            for &(i, id) in ids {
+                let operation = AttributeModifierOperation::Value;
+                instance.add_or_update_modifier(modifier(id, i as f64, operation));
+            }
+            let order = instance.amounts(AttributeModifierOperation::Value);
+            order.map(|i| i as usize).collect::<Vec<_>>()
+        };
+        let mut ids: Vec<_> = ids.into_iter().enumerate().collect();
+        assert_eq!(order(&ids), [4, 0, 1, 6, 3, 8, 7, 2, 5]);
+        ids.reverse();
+        assert_eq!(order(&ids), [4, 0, 1, 6, 3, 8, 2, 7, 5]);
     }
 
     #[test]

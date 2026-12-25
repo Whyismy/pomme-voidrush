@@ -7,7 +7,7 @@ use glam::DVec3;
 
 use crate::app::core::local_push_box;
 use crate::app::phases::in_game::GameState;
-use crate::app::riding::{MOST_VEHICLES, Rides, world_of};
+use crate::app::riding::{MOST_VEHICLES, Rides, is_pushable, world_of};
 use crate::entity::{LivingEntity, model_entity};
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
@@ -175,6 +175,9 @@ impl GameState {
             if let Some(push_box) = &push_box {
                 self.push_player(id, push_box, local_name);
             }
+            if let Some(mob) = self.entity_store.living.get_mut(&id) {
+                mob.refresh_dimensions();
+            }
             if let Some(vehicle) = vehicle {
                 self.seat_rider(id, vehicle, driven);
             }
@@ -192,13 +195,17 @@ impl GameState {
         if driven || ridden::is_mount(mob.entity_type) {
             self.tick_mount(id, driven);
         } else {
-            mob.tick_moved(world_of(
+            let obstacles = self.bumps_into(id, false);
+            let world = world_of(
                 &self.chunk_store,
                 self.block_registry.block_state_table(),
                 &self.block_entity_anim,
                 &self.world_border,
-                &[],
-            ));
+                &obstacles,
+            );
+            if let Some(mob) = self.entity_store.living.get_mut(&id) {
+                mob.tick_moved(world);
+            }
         }
         let game_time = self.game_time();
         self.entity_store.tick_living(
@@ -222,11 +229,13 @@ impl GameState {
         let at = self.player.position;
         let (scoreboard, tab_list) = (&self.scoreboard, &self.tab_list);
         let allowed = |mob: &LivingEntity| may_push(mob, scoreboard, tab_list, local_name);
+        let (chunks, blocks) = (&self.chunk_store, &self.block_registry);
+        let yields = |mob: &LivingEntity| is_pushable(mob, chunks, blocks);
         let push = match self.model_entities.entities.get_mut(&id) {
             // TODO: a boat put on a team by its UUID.
             Some(boat) if scoreboard.pushable_by("", local_name) => boat.push_player(at, push_box),
             Some(_) => None,
-            None => self.entity_store.push_player(id, at, push_box, allowed),
+            None => (self.entity_store).push_player(id, at, push_box, allowed, yields),
         };
         // Nor does it move somebody who carries something.
         if let Some(push) = push.filter(|_| self.riding.carried.is_empty()) {

@@ -6,9 +6,39 @@
 use glam::DVec3;
 
 use super::aabb::Aabb;
+use super::block_shape::LocalBox;
+use crate::world::block::BlockStateData;
 
 /// How far from a cut a side may be to lie on it.
 const EPSILON: f64 = 1.0e-7;
+
+/// The plate and the shaft of a piston's head that faces up.
+const RAISED_HEAD: &[LocalBox] = &[
+    [0.0, 0.75, 0.0, 1.0, 1.0, 1.0],
+    [0.375, -0.25, 0.375, 0.625, 0.75, 0.625],
+];
+
+/// An anvil that faces east or west.
+const TURNED_ANVIL: &[LocalBox] = &[
+    [0.125, 0.0, 0.125, 0.875, 0.25, 0.875],
+    [0.1875, 0.25, 0.25, 0.8125, 0.3125, 0.75],
+    [0.25, 0.3125, 0.375, 0.75, 0.625, 0.625],
+    [0.0, 0.625, 0.1875, 1.0, 1.0, 0.8125],
+];
+
+/// The parts of the few shapes whose boxes don't tell how they are cut: those
+/// vanilla turns with their grid (`Shapes.rotateAll`).
+pub fn turned_parts(block: &BlockStateData) -> &'static [LocalBox] {
+    let props = block.properties();
+    let faces = props.get("facing");
+    match block.id() {
+        "piston_head" if faces == Some("up") && props.get("short") == Some("false") => RAISED_HEAD,
+        "anvil" | "chipped_anvil" | "damaged_anvil" if matches!(faces, Some("east" | "west")) => {
+            TURNED_ANVIL
+        }
+        _ => &[],
+    }
+}
 
 /// `Shapes.findBits`: into how many equal parts a block is cut for both `min`
 /// and `max` to lie on cuts, if up to eight will do.
@@ -25,8 +55,7 @@ fn parts(min: f64, max: f64) -> Option<i32> {
 
 /// Where the shape of `boxes` in the block at `origin` is cut along each axis:
 /// at the sides of a box, or if those all lie on eighths or less at every one
-/// of these (`Shapes.create`, `Shapes.or`). That's true of all blocks but an
-/// anvil that faces east or west and the head of a piston that faces up.
+/// of these (`Shapes.create`, `Shapes.or`).
 fn cuts(boxes: &[Aabb], origin: DVec3) -> [Vec<f64>; 3] {
     let mut cuts = [const { Vec::new() }; 3];
     for b in boxes {
@@ -44,9 +73,17 @@ fn cuts(boxes: &[Aabb], origin: DVec3) -> [Vec<f64>; 3] {
 }
 
 /// Adds to the `boxes` of the block at `origin` what stops whoever is inside of
-/// them: every part of them that begins or ends at a cut.
-pub fn add_cells(boxes: &mut Vec<Aabb>, origin: DVec3) {
-    let cuts = cuts(boxes, origin);
+/// them: every part of them that begins or ends at a cut. `turned` are its
+/// [`turned_parts`].
+pub fn add_cells(boxes: &mut Vec<Aabb>, origin: DVec3, turned: &[LocalBox]) {
+    let cuts = if turned.is_empty() {
+        cuts(boxes, origin)
+    } else {
+        let parts: Vec<_> = (turned.iter())
+            .map(|&part| Aabb::from_local(part, origin))
+            .collect();
+        cuts(&parts, origin)
+    };
     for i in 0..boxes.len() {
         let whole = boxes[i];
         for (axis, cuts) in cuts.iter().enumerate() {
@@ -67,11 +104,12 @@ mod tests {
     use glam::dvec3;
 
     use super::*;
+    use crate::world::block::BlockStateTable;
 
     fn block(min: [f64; 3], max: [f64; 3]) -> Vec<Aabb> {
         let at = dvec3(4.0, 64.0, -3.0);
         let mut boxes = vec![Aabb::new(DVec3::from(min) + at, DVec3::from(max) + at)];
-        add_cells(&mut boxes, at);
+        add_cells(&mut boxes, at, &[]);
         boxes
     }
 
@@ -114,9 +152,27 @@ mod tests {
             Aabb::new(DVec3::ZERO, dvec3(1.0, 0.5, 1.0)),
             Aabb::new(dvec3(0.0, 0.5, 0.5), DVec3::ONE),
         ];
-        add_cells(&mut stairs, DVec3::ZERO);
+        add_cells(&mut stairs, DVec3::ZERO, &[]);
         // The lower half in z, the step nowhere.
         assert_eq!(stairs.len(), 4);
         assert!(stairs[2..].iter().all(|b| b.max.y == 0.5));
+    }
+
+    /// The plate of a raised piston's head comes in four boxes, but is only cut
+    /// where its shaft is.
+    #[test]
+    fn a_raised_head_is_cut_at_its_shaft() {
+        let table = BlockStateTable::native();
+        let head = |faces| {
+            let state = table.find_state("piston_head", &[("facing", faces), ("short", "false")]);
+            turned_parts(table.block_state_data(state))
+        };
+        let local = |&part: &LocalBox| Aabb::from_local(part, DVec3::ZERO);
+        let parts: Vec<_> = head("up").iter().map(local).collect();
+        let [x, y, z] = cuts(&parts, DVec3::ZERO);
+        let has = |cuts: &[f64], at: f64| cuts.iter().any(|cut| (cut - at).abs() < EPSILON);
+        assert!(has(&x, 0.375) && has(&z, 0.625) && has(&y, 0.5));
+        assert!(!has(&x, 0.125) && !has(&z, 0.75));
+        assert!(head("north").is_empty());
     }
 }

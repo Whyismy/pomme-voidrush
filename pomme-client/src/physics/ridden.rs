@@ -10,7 +10,7 @@ use glam::DVec3;
 
 use crate::attribute::AttributeKind;
 use crate::entity::components::LookDirection;
-use crate::entity::{LivingEntity, is_equine, is_llama, wrap_degrees};
+use crate::entity::{LivingEntity, is_abstract_horse, is_equine, wrap_degrees};
 use crate::mob_effect::ActiveMobEffects;
 use crate::physics::boat::Hull;
 use crate::physics::movement::{
@@ -20,8 +20,11 @@ use crate::physics::vehicle::{
     Body, Contact, Falls, PROTOCOL_26_1, PROTOCOL_26_2, PROTOCOL_26_3, Place, Traits,
     relative_push, turned,
 };
+use crate::player::entity_use::wears;
+use crate::position::BlockPos;
 use crate::version::session_protocol;
-use crate::world::block::{BlockTags, FluidKind};
+use crate::world::block::{BlockStateTable, BlockTags, FluidKind};
+use crate::world::chunk::ChunkStore;
 
 /// `AbstractHorse.standIfPossible`: how long a horse rears.
 const REAR_TICKS: i32 = 20;
@@ -116,7 +119,7 @@ pub fn is_nautilus(kind: EntityKind) -> bool {
 
 /// The mobs a player can drive.
 pub fn is_mount(kind: EntityKind) -> bool {
-    crate::entity::is_abstract_horse(kind)
+    is_abstract_horse(kind)
         || is_nautilus(kind)
         || matches!(
             kind,
@@ -133,13 +136,13 @@ fn floats_while_ridden(kind: EntityKind) -> bool {
         )
 }
 
-/// Vanilla `AbstractHorse.getPlayerJumpPendingScale`: the jump bar's charge
-/// (0 to 100) as the jump's strength.
-pub fn jump_pending_scale(amount: i32) -> f32 {
+/// `PlayerRideableJumping.getPlayerJumpPendingScale`: the jump bar's charge, up
+/// to 100, as the jump's strength.
+fn jump_pending_scale(amount: i32) -> f32 {
     if amount >= 90 {
         1.0
     } else {
-        0.4 + 0.4 * amount.max(0) as f32 / 90.0
+        0.4 + 0.4 * amount as f32 / 90.0
     }
 }
 
@@ -147,14 +150,12 @@ pub fn jump_pending_scale(amount: i32) -> f32 {
 /// holds `held`: whether the mount goes where they want.
 pub fn obeys(mount: &LivingEntity, held: [Option<ItemKind>; 2]) -> bool {
     use azalea_inventory::components::EquipmentSlot;
-    let saddled = mount.equipment(EquipmentSlot::Saddle).is_some();
+    let saddled = || wears(mount, EquipmentSlot::Saddle);
     match mount.entity_type {
-        EntityKind::Pig => saddled && held.contains(&Some(ItemKind::CarrotOnAStick)),
-        EntityKind::Strider => saddled && held.contains(&Some(ItemKind::WarpedFungusOnAStick)),
-        EntityKind::HappyGhast => {
-            mount.equipment(EquipmentSlot::Body).is_some() && !mount.mount.stays_still
-        }
-        kind => saddled && (is_equine(&kind) || is_camel(kind) || is_nautilus(kind)),
+        EntityKind::Pig => held.contains(&Some(ItemKind::CarrotOnAStick)) && saddled(),
+        EntityKind::Strider => held.contains(&Some(ItemKind::WarpedFungusOnAStick)) && saddled(),
+        EntityKind::HappyGhast => !mount.mount.stays_still && wears(mount, EquipmentSlot::Body),
+        kind => (is_abstract_horse(kind) || is_nautilus(kind)) && saddled(),
     }
 }
 
@@ -272,7 +273,8 @@ pub fn can_jump(mount: &LivingEntity, game_time: i64) -> bool {
 }
 
 /// `onPlayerJump`: the rider let go of the jump key with the bar at
-/// `amount`.
+/// `amount`, which is below zero if they held it since before the mount had
+/// its breath back.
 pub fn on_player_jump(mount: &mut LivingEntity, amount: i32) {
     let kind = mount.entity_type;
     let state = &mut mount.mount;
@@ -288,6 +290,12 @@ pub fn on_player_jump(mount: &mut LivingEntity, amount: i32) {
             state.stand_counter = REAR_TICKS;
         }
     }
+    // Horses and camels take that for nothing, a nautilus for even less.
+    let amount = if is_nautilus(kind) {
+        amount
+    } else {
+        amount.max(0)
+    };
     state.jump_pending = jump_pending_scale(amount);
 }
 
@@ -452,7 +460,7 @@ pub fn tick(mount: &mut LivingEntity, rider: Option<&Rider>, ride: Ride<'_>) {
     count_down(mount);
     if is_camel(kind) && mount.mount.sits() && mount.mount.contact.in_water {
         // `standUpInstantly`.
-        mount.pose = 0;
+        mount.take_pose(0);
         mount.mount.pose_changed = (ride.game_time - CAMEL_STANDS_UP - 1).max(0);
     }
 }
@@ -606,7 +614,7 @@ fn tick_ridden(
         && !mount.mount.changes_pose(game_time)
     {
         // `Camel.standUp`.
-        mount.pose = 0;
+        mount.take_pose(0);
         mount.mount.pose_changed = game_time;
         body.dims = crate::entity::living_entity_dimensions(mount);
     }
@@ -729,20 +737,29 @@ fn travel(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32, ride:
     }
 }
 
-/// `LivingEntity.onClimbable`: horses, camels and ghasts never climb.
-fn on_climbable(mount: &LivingEntity, body: &Body, ride: Ride<'_>) -> bool {
-    let kind = mount.entity_type;
-    if is_equine(&kind) || is_llama(kind) || is_camel(kind) {
+/// `LivingEntity.onClimbable` of a `kind` of mob at `at`: horses, camels,
+/// ghasts and phantoms never climb, spiders only walls.
+pub fn on_climbable(
+    kind: EntityKind,
+    at: BlockPos,
+    chunks: &ChunkStore,
+    table: BlockStateTable,
+    tags: &BlockTags,
+) -> bool {
+    let never = matches!(
+        kind,
+        EntityKind::Ghast
+            | EntityKind::HappyGhast
+            | EntityKind::Phantom
+            | EntityKind::Spider
+            | EntityKind::CaveSpider
+    );
+    if never || is_abstract_horse(kind) {
         return false;
     }
-    let table = ride.place.world.block_state_table;
-    let at = body.block_position();
-    let block = |y| {
-        let state = ride.place.world.chunks.get_block_state(at.x, y, at.z);
-        table.block_state_data(state)
-    };
+    let block = |y| table.block_state_data(chunks.get_block_state(at.x, y, at.z));
     let here = block(at.y);
-    if ride.tags.contains("minecraft:climbable", here.id()) {
+    if tags.contains("minecraft:climbable", here.id()) {
         return true;
     }
     let below = block(at.y - 1);
@@ -750,6 +767,12 @@ fn on_climbable(mount: &LivingEntity, body: &Body, ride: Ride<'_>) -> bool {
         && here.properties().get("open") == Some("true")
         && below.id() == "ladder"
         && here.properties().get("facing") == below.properties().get("facing")
+}
+
+fn climbs(mount: &LivingEntity, body: &Body, ride: Ride<'_>) -> bool {
+    let (world, at) = (ride.place.world, body.block_position());
+    let table = world.block_state_table;
+    on_climbable(mount.entity_type, at, world.chunks, table, ride.tags)
 }
 
 /// `LivingEntity.travelInAir`.
@@ -772,7 +795,7 @@ fn travel_in_air(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32
         speed
     };
     body.velocity += relative_push(input, accel, mount.look_dir.y_rot_deg());
-    if on_climbable(mount, body, ride) {
+    if climbs(mount, body, ride) {
         // `handleOnClimbable`.
         let most = f64::from(0.15_f32);
         body.contact.fall_distance = 0.0;
@@ -782,7 +805,7 @@ fn travel_in_air(mount: &LivingEntity, body: &mut Body, input: DVec3, speed: f32
     }
     body.move_by_speed(place);
     let mut y = body.velocity.y;
-    if body.horizontal_collision && on_climbable(mount, body, ride) {
+    if body.horizontal_collision && climbs(mount, body, ride) {
         y = 0.2;
     }
     y = match mount.mount.effects.amplifier(crate::mob_effect::LEVITATION) {
@@ -858,7 +881,7 @@ fn travel_in_water(
     }
     body.velocity += relative_push(input, accel, y_rot);
     body.move_by_speed(place);
-    if body.horizontal_collision && on_climbable(mount, body, ride) {
+    if body.horizontal_collision && climbs(mount, body, ride) {
         body.velocity.y = 0.2;
     }
     body.velocity *= DVec3::new(f64::from(slow), f64::from(0.8_f32), f64::from(slow));
@@ -961,7 +984,7 @@ pub fn seat(
 /// it sits down and gets up, the front seat before the back one.
 fn camel_seat_height(mount: &LivingEntity, front: bool, size: f32, game_time: i64) -> f64 {
     let state = &mount.mount;
-    let height = crate::entity::living_entity_dimensions(mount).height;
+    let height = crate::entity::posed_dimensions(mount).height;
     // From 26.2 on as far under its back whatever its size.
     let mut seat = if session_protocol() >= PROTOCOL_26_2 {
         f64::from(height) - if mount.is_baby { 0.09375 } else { 0.375 }
@@ -1107,7 +1130,58 @@ mod tests {
         assert_eq!(jump_pending_scale(100), 1.0);
         assert_eq!(jump_pending_scale(90), 1.0);
         assert!((jump_pending_scale(45) - 0.6).abs() < 1.0e-6);
-        assert!((jump_pending_scale(-5) - 0.4).abs() < 1.0e-6);
+    }
+
+    /// Who holds the jump key from before a dash's cooldown is over lets go
+    /// with the bar below zero: a horse jumps as for a tap, a nautilus barely
+    /// moves.
+    #[test]
+    fn a_nautilus_takes_a_jump_below_zero_at_its_word() {
+        let pending = |kind| {
+            let mut mount = mount(kind);
+            on_player_jump(&mut mount, -80);
+            mount.mount.jump_pending
+        };
+        assert_eq!(pending(EntityKind::Horse), 0.4);
+        assert!((pending(EntityKind::Nautilus) - 0.4 / 9.0).abs() < 1.0e-6);
+    }
+
+    /// `isSaddled` goes with the mount's life where `canUseSlot` does: the
+    /// server moves a dead camel, but not a dead horse.
+    #[test]
+    fn a_dead_camel_obeys_nobody() {
+        let obeyed = |kind, health| {
+            let mut mount = mount(kind);
+            mount.health = health;
+            obeys(&mount, [Some(ItemKind::CarrotOnAStick), None])
+        };
+        for (kind, dead) in [
+            (EntityKind::Camel, false),
+            (EntityKind::Pig, false),
+            (EntityKind::Horse, true),
+        ] {
+            assert!(obeyed(kind, 1.0), "{kind:?}");
+            assert_eq!(obeyed(kind, 0.0), dead, "{kind:?}");
+        }
+        // Nor does one nobody tamed, or that has no saddle on.
+        assert!(!obeyed(EntityKind::Donkey, 1.0));
+        let mut bare = mount(EntityKind::Horse);
+        bare.set_equipment(EquipmentSlot::Saddle, ItemStack::Empty);
+        assert!(!obeys(&bare, [None, None]));
+    }
+
+    /// `refreshDirtyAttributes` ends a tick, so a mount has the box it had for
+    /// one tick more.
+    #[test]
+    fn a_new_scale_waits_for_the_end_of_the_tick() {
+        let mut horse = mount(EntityKind::Horse);
+        let width = |horse: &LivingEntity| crate::entity::living_entity_dimensions(horse).width;
+        let before = width(&horse);
+        horse.attributes.start_from(AttributeKind::Scale, 0.5);
+        assert_eq!(width(&horse), before);
+        assert_eq!(crate::entity::posed_dimensions(&horse).width, before * 0.5);
+        horse.refresh_dimensions();
+        assert_eq!(width(&horse), before * 0.5);
     }
 
     #[test]

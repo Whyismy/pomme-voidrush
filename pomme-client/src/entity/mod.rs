@@ -209,6 +209,10 @@ pub enum MetaValue {
     Owner(Option<uuid::Uuid>),
 }
 
+/// `Pose.DYING`'s id.
+const POSE_DYING: u32 = 7;
+const POSE_EMERGING: u32 = 13;
+const POSE_DIGGING: u32 = 14;
 /// `Pose`'s ids for what a breeze does.
 const POSE_LONG_JUMPING: u32 = 6;
 const POSE_SLIDING: u32 = 15;
@@ -1130,6 +1134,9 @@ pub struct LivingEntity {
     /// The tick the current state's animation started at.
     pub sniffer_state: SnifferState,
     pub sniffer_anim_start: Option<u32>,
+    /// What nobody pushes just now: a spider that climbs a wall
+    /// (`isClimbing`), or a creaking somebody looks at (`canMove`).
+    pub holds_on: bool,
     pub bee: BeeSim,
     /// `Parrot.partyParrot` and its `jukebox`, set by the jukebox level
     /// events and cleared in `aiStep`.
@@ -1208,6 +1215,8 @@ pub struct LivingEntity {
     rotate_speed: f32,
     /// Its way to where the server put it.
     pub glide: Glide,
+    /// The `scale` attribute as its box last took it on.
+    box_scale: f32,
     head_goal_deg: f32,
     head_steps: i32,
 }
@@ -1359,7 +1368,18 @@ pub fn entity_scale(entity: &LivingEntity) -> f32 {
         .unwrap_or(1.0) as f32
 }
 
+/// `Entity.dimensions`, the size of its box.
 pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimensions {
+    dimensions_at(entity, entity.box_scale)
+}
+
+/// `LivingEntity.getDimensions` in the pose it is in, whether or not its box
+/// has them yet.
+pub(crate) fn posed_dimensions(entity: &LivingEntity) -> EntityDimensions {
+    dimensions_at(entity, entity_scale(entity))
+}
+
+fn dimensions_at(entity: &LivingEntity, scale: f32) -> EntityDimensions {
     let mut dims = EntityDimensions::of(entity.entity_type);
     // `Sniffer.DIGGING_DIMENSIONS`, then the same age scale.
     if entity.entity_type == EntityKind::Sniffer && entity.sniffer_state == SnifferState::Digging {
@@ -1408,7 +1428,6 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
         dims.height *= size;
     }
     // `LivingEntity.getDimensions`: the whole box at the `scale` attribute.
-    let scale = entity_scale(entity);
     dims.width *= scale;
     dims.height *= scale;
     // TODO: `Goat.getDefaultDimensions` scales by 0.7 in `Pose.LONG_JUMPING`;
@@ -1427,7 +1446,6 @@ fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
 
 /// Per-kind `pushEntities` / `doPush` overrides. Team rules, spectators and
 /// shared vehicles are the caller's `pusher_allowed` filter.
-// TODO: Warden / Creaking gate the reciprocal impulse in isPushable.
 fn pushes_local_player(entity: &LivingEntity) -> bool {
     // `Parrot.doPush` skips players; `ArmorStand.pushEntities` only pushes
     // rideable minecarts (servers park invisible stands as holograms and
@@ -1443,12 +1461,6 @@ fn pushes_local_player(entity: &LivingEntity) -> bool {
                 | EntityKind::EnderDragon
                 | EntityKind::Vex
         )
-}
-
-/// Whether the pusher gets the reciprocal impulse: not while it is ridden
-/// (`Entity.push`), else if `isPushable`, which horses are even dead.
-fn accepts_reciprocal_push(entity: &LivingEntity) -> bool {
-    entity.passengers.is_empty() && (is_abstract_horse(entity.entity_type) || entity.health > 0.0)
 }
 
 /// `Entity.push(Entity)` impulses as (local player, remote entity).
@@ -1650,6 +1662,7 @@ impl LivingEntity {
             bat_anim_start: None,
             sniffer_state: SnifferState::Idling,
             sniffer_anim_start: None,
+            holds_on: false,
             breeze: BreezeClocks::default(),
             bee: BeeSim::default(),
             party_parrot: false,
@@ -1705,6 +1718,7 @@ impl LivingEntity {
             tentacle_speed: 1.0 / (fastrand::f32() + 1.0) * 0.2,
             rotate_speed: 0.0,
             glide: Glide::at(*position),
+            box_scale: 1.0,
             head_goal_deg: y_rot_deg,
             head_steps: 0,
         }
@@ -1743,13 +1757,38 @@ impl LivingEntity {
     /// The type's size at its age (`LivingEntity.getAgeScale`), without its
     /// `scale` attribute.
     pub fn age_scale(&self) -> f32 {
-        let unscaled = EntityDimensions::of(self.entity_type).height * entity_scale(self);
+        let grown = EntityDimensions::of(self.entity_type).height;
         let posed = matches!(self.entity_type, EntityKind::Player | EntityKind::Mannequin);
-        if unscaled > 0.0 && !posed {
-            living_entity_dimensions(self).height / unscaled
+        if grown > 0.0 && !posed {
+            dimensions_at(self, 1.0).height / grown
         } else {
             1.0
         }
+    }
+
+    /// `LivingEntity.refreshDimensions`: the box takes on the `scale`
+    /// attribute, which it does with a new pose or age and at the end of every
+    /// tick (`refreshDirtyAttributes`).
+    pub fn refresh_dimensions(&mut self) {
+        self.box_scale = entity_scale(self);
+    }
+
+    /// `isPushable`: whether boats and minecarts bump into it, and what touches
+    /// it moves it. `climbs` is its `onClimbable`.
+    pub fn is_pushable(&self, climbs: impl FnOnce() -> bool) -> bool {
+        match self.entity_type {
+            EntityKind::ArmorStand | EntityKind::Bat => false,
+            EntityKind::Parrot => true,
+            // Even a dead one.
+            kind if is_abstract_horse(kind) => self.passengers.is_empty(),
+            EntityKind::Warden if matches!(self.pose, POSE_EMERGING | POSE_DIGGING) => false,
+            _ => self.health > 0.0 && !self.holds_on && !climbs(),
+        }
+    }
+
+    pub fn take_pose(&mut self, pose: u32) {
+        self.pose = pose;
+        self.refresh_dimensions();
     }
 
     /// A tick begins where the last one ended (`Entity.setOldPosAndRot`,
@@ -2774,6 +2813,10 @@ impl EntityStore {
                     entity.bat_anim_start = Some(entity.age_in_ticks + 1);
                 }
             }
+            (EntityKind::Spider | EntityKind::CaveSpider, 16, Byte(f)) => {
+                entity.holds_on = f & 0x01 != 0
+            }
+            (EntityKind::Creaking, 16, Bool(moves)) => entity.holds_on = !moves,
             (EntityKind::Armadillo, 18, Int(id)) => entity.armadillo.set_state(id),
             (EntityKind::Goat, 19, Bool(b)) => entity.goat.has_left_horn = b,
             (EntityKind::Goat, 20, Bool(b)) => entity.goat.has_right_horn = b,
@@ -2802,11 +2845,23 @@ impl EntityStore {
             (EntityKind::GlowSquid, 18, Int(t)) => entity.dark_ticks = t,
             _ => {}
         }
+        // What says how big it is (`onSyncedDataUpdated`).
+        let sizes = match (kind, index, value) {
+            (EntityKind::ArmorStand, 15, _) | (EntityKind::Sniffer, 18, _) => true,
+            (EntityKind::Slime | EntityKind::MagmaCube, 16 | 18, Int(_)) => true,
+            (EntityKind::SulfurCube, 18, _) => true,
+            (k, 16, Bool(_)) => is_baby_kind(k),
+            (k, 17, Bool(_)) => k == EntityKind::Piglin,
+            _ => false,
+        };
+        if sizes {
+            entity.refresh_dimensions();
+        }
     }
 
     pub fn set_pose(&mut self, id: i32, pose: u32) {
         if let Some(entity) = self.living.get_mut(&id) {
-            entity.pose = pose;
+            entity.take_pose(pose);
             if entity.entity_type == EntityKind::Breeze {
                 entity.breeze.pose_changed(pose, entity.age_in_ticks);
             }
@@ -2873,6 +2928,7 @@ impl EntityStore {
         {
             entity.health = 0.0;
             entity.is_crouching = false;
+            entity.take_pose(POSE_DYING);
         }
     }
 
@@ -3036,7 +3092,7 @@ impl EntityStore {
             }
             if passengers.contains(id) {
                 entity.vehicle = Some(vehicle);
-                entity.pose = 0;
+                entity.take_pose(0);
             } else if entity.vehicle == Some(vehicle) {
                 entity.vehicle = None;
             }
@@ -3176,14 +3232,15 @@ impl EntityStore {
 
     /// `LivingEntity.pushEntities` for the one entity it can move on a client,
     /// the player at `player` in `player_box`: how it speeds them up, itself
-    /// going the other way. `allowed` has the rules that need more than the
-    /// pusher.
+    /// going the other way if it `yields` and nobody sits on it. `allowed` has
+    /// the rules that need more than the pusher.
     pub fn push_player(
         &mut self,
         id: i32,
         player: Position,
         player_box: &Aabb,
         allowed: impl FnOnce(&LivingEntity) -> bool,
+        yields: impl FnOnce(&LivingEntity) -> bool,
     ) -> Option<DVec3> {
         let entity = self.living.get_mut(&id)?;
         if !pushes_local_player(entity)
@@ -3193,7 +3250,7 @@ impl EntityStore {
             return None;
         }
         let (push, back) = living_push_impulses(player, entity.position)?;
-        if accepts_reciprocal_push(entity) {
+        if entity.passengers.is_empty() && yields(entity) {
             entity.velocity += back;
         }
         Some(push)
@@ -3997,6 +4054,28 @@ mod tests {
     }
 
     #[test]
+    fn who_can_be_pushed() {
+        let look = LookDirection::default();
+        let mob = |kind| LivingEntity::new(kind, Position::default(), look, uuid::Uuid::nil());
+        let pushable = |mob: &LivingEntity| mob.is_pushable(|| false);
+        assert!(pushable(&mob(EntityKind::Cow)));
+        assert!(!mob(EntityKind::Cow).is_pushable(|| true));
+        assert!(!pushable(&mob(EntityKind::Bat)));
+        // A horse even dead, but not with a rider.
+        let mut horse = mob(EntityKind::Horse);
+        horse.health = 0.0;
+        assert!(pushable(&horse));
+        horse.passengers = vec![1];
+        assert!(!pushable(&horse));
+        let mut warden = mob(EntityKind::Warden);
+        warden.take_pose(POSE_DIGGING);
+        assert!(!pushable(&warden));
+        let mut creaking = mob(EntityKind::Creaking);
+        creaking.holds_on = true;
+        assert!(!pushable(&creaking));
+    }
+
+    #[test]
     fn local_player_push_matches_vanilla_pusher_rules() {
         let mut store = EntityStore::new();
         for (id, kind) in [
@@ -4017,8 +4096,9 @@ mod tests {
         let local = Position::new(0.0, 64.0, 0.0);
         let local_box = Aabb::from_center(local.into(), 0.3, 0.9);
         // Id 5 stands in for a pusher the caller's pushableBy filter rejects.
+        let yields = |mob: &LivingEntity| mob.is_pushable(|| false);
         let impulse = (1..=7)
-            .filter_map(|id| store.push_player(id, local, &local_box, |_| id != 5))
+            .filter_map(|id| store.push_player(id, local, &local_box, |_| id != 5, yields))
             .fold(DVec3::ZERO, |sum, push| sum + push);
         let expected = f64::from(0.05_f32) * 0.5;
 

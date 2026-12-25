@@ -100,6 +100,8 @@ pub struct Body {
     pub dims: EntityDimensions,
     pub traits: Traits,
     pub contact: Contact,
+    /// Whether this client moves it (`Entity.canSimulateMovement`).
+    pub driven: bool,
     /// The boat it sits in.
     pub hull: Option<Hull>,
     /// `AbstractBoat.lastYd`.
@@ -125,6 +127,10 @@ impl Pushed for Body {
 
     fn velocity(&mut self) -> &mut DVec3 {
         &mut self.velocity
+    }
+
+    fn moves_itself(&self) -> bool {
+        self.driven
     }
 
     fn stands_on(&self, pos: BlockPos, top: &Aabb) -> bool {
@@ -285,6 +291,7 @@ impl Body {
             dims,
             traits,
             contact,
+            driven: true,
             hull: None,
             last_yd: 0.0,
             old_position: position,
@@ -606,14 +613,15 @@ impl Body {
     /// `Entity.restituteMovementAfterCollisions` from 26.2 on, before that
     /// `Block.updateEntityMovementAfterFallOn`, whose bounces throw a boat
     /// back a fifth slower than an animal. No mount holds a bounce down
-    /// (`isSuppressingBounce`): that takes the sneak key.
+    /// (`isSuppressingBounce`): that takes the sneak key. What the server
+    /// moves only ever stopped at walls, and that before 26.2.
     fn stop(&mut self, world: CollisionWorld<'_>, resolved_y: f64, [x, y, z]: [bool; 3]) {
-        if !(x || y || z) {
+        let protocol = session_protocol();
+        if !(x || y || z) || !self.driven && protocol >= PROTOCOL_26_2 {
             return;
         }
         let state = self.block_stood_on(world);
         let under = world.block_state_table.block_state_data(state);
-        let protocol = session_protocol();
         if protocol >= PROTOCOL_26_2 {
             let bounciness = self.traits.bounciness;
             let (fall_y, gravity) = (self.velocity.y, self.gravity());
@@ -640,7 +648,7 @@ impl Body {
         if z {
             self.velocity.z = 0.0;
         }
-        if y {
+        if y && self.driven {
             let falls = self.velocity.y < 0.0;
             self.velocity.y = speed_after_fall_on(under.id(), self.velocity.y, false);
             if falls && !self.living() {
@@ -698,9 +706,13 @@ impl Body {
         let collided = collided_axes(wanted, moved);
         let [x, y, z] = collided;
         self.horizontal_collision = x || z;
-        self.on_ground = y && wanted.y < 0.0;
-        self.find_support(world, moved);
-        self.fall(place, moved.y);
+        if self.driven || wanted.y != 0.0 {
+            self.on_ground = y && wanted.y < 0.0;
+            self.find_support(world, moved);
+        }
+        if self.driven {
+            self.fall(place, moved.y);
+        }
         self.stop(world, moved.y, collided);
         let factor = f64::from(self.speed_factor(world));
         self.velocity.x *= factor;

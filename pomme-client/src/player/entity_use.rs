@@ -358,11 +358,32 @@ fn fits(equippable: &Equippable, entity: &LivingEntity) -> bool {
             _ => false,
         },
     };
-    // `AbstractHorse.canUseSlot` and its like: grown, and tamed.
-    let tames = crate::entity::is_equine(&kind)
-        || is_llama(kind)
-        || matches!(kind, EntityKind::Nautilus | EntityKind::ZombieNautilus);
-    allowed && !entity.is_baby && (!tames || entity.is_tame)
+    allowed && can_use_slot(entity, equippable.slot)
+}
+
+/// `LivingEntity.canUseSlot` for the slots only animals have: some of them
+/// must be grown, alive and tame to have anything on.
+fn can_use_slot(mob: &LivingEntity, slot: EquipmentSlot) -> bool {
+    use EntityKind as K;
+    let grown = mob.health > 0.0 && !mob.is_baby;
+    match (mob.entity_type, slot) {
+        (K::Donkey | K::Mule, EquipmentSlot::Saddle)
+        | (K::Nautilus | K::ZombieNautilus, EquipmentSlot::Saddle | EquipmentSlot::Body) => {
+            grown && mob.is_tame
+        }
+        (K::Camel | K::CamelHusk | K::Pig | K::Strider, EquipmentSlot::Saddle)
+        | (K::HappyGhast | K::SulfurCube, EquipmentSlot::Body) => grown,
+        // A horse keeps its saddle in death.
+        _ => true,
+    }
+}
+
+/// `LivingEntity.hasValidEquippableItemForSlot`: whether `mob` has on what
+/// belongs in `slot`, and may.
+pub fn wears(mob: &LivingEntity, slot: EquipmentSlot) -> bool {
+    mob.equipment(slot)
+        .and_then(|stack| stack_component::<Equippable>(stack.as_present()?))
+        .is_some_and(|equippable| equippable.slot == slot && fits(&equippable, mob))
 }
 
 /// `Animal.mobInteract`: food hurries the young along, and the grown leave

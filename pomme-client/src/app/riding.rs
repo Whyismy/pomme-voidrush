@@ -11,7 +11,7 @@ use glam::DVec3;
 use pomme_protocol::entity::{PathStep, Relative};
 use pomme_protocol::wire::{encode_move_vehicle, encode_paddle_boat};
 
-use crate::app::core::PlayerInputState;
+use crate::app::core::{PlayerInputState, local_push_box};
 use crate::app::phases::in_game::{GameState, display_seat};
 use crate::entity::components::{LookDirection, Position};
 use crate::entity::dimensions::EntityDimensions;
@@ -32,6 +32,7 @@ use crate::physics::vehicle::{Body, PROTOCOL_26_3, Place, turn_about};
 use crate::position::BlockPos;
 use crate::version::session_protocol;
 use crate::world::block::BlockStateTable;
+use crate::world::block::block_registry::BlockRegistry;
 use crate::world::block_entity_anim::BlockEntityAnimStore;
 use crate::world::border::WorldBorder;
 use crate::world::chunk::ChunkStore;
@@ -306,6 +307,17 @@ fn turn_with_boat(
     rider.look_dir = LookDirection::new(y_rot, x_rot);
 }
 
+/// `isPushable`: whether boats and minecarts bump into `mob`, and whatever
+/// touches it moves it.
+pub(super) fn is_pushable(mob: &LivingEntity, chunks: &ChunkStore, blocks: &BlockRegistry) -> bool {
+    mob.is_pushable(|| {
+        let at = mob.position.floor().as_ivec3();
+        let at = BlockPos::new(at.x, at.y, at.z);
+        let table = blocks.block_state_table();
+        ridden::on_climbable(mob.entity_type, at, chunks, table, blocks.tags())
+    })
+}
+
 /// The level as something moving through it finds it, `entities` in its way.
 pub(super) fn world_of<'a>(
     chunks: &'a ChunkStore,
@@ -393,6 +405,17 @@ impl GameState {
         (rides.is_player(rider) && rides.steers(rider, vehicle)).then_some(rider)
     }
 
+    /// What entity `id` could bump into in its tick, which one that goes where
+    /// the server puts it only asks about once something else has moved it.
+    pub(super) fn bumps_into(&self, id: i32, driven: bool) -> Vec<Aabb> {
+        let strayed = |it: &dyn Guided| it.glide().strayed(it.at().position);
+        if driven || self.guided(id).is_some_and(strayed) {
+            self.obstacles(id)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn boat(&self, id: i32) -> Option<&ModelEntity> {
         self.model_entities
             .entities
@@ -455,6 +478,20 @@ impl GameState {
         }
     }
 
+    /// `LocalPlayer.sendOpenInventory`: the server opens the inventory of what
+    /// the player rides.
+    pub fn ask_for_ride_inventory(&self, sender: &PacketSender) {
+        use azalea_protocol::packets::game::ServerboundGamePacket;
+        use azalea_protocol::packets::game::s_player_command::{Action, ServerboundPlayerCommand};
+        sender.send(ServerboundGamePacket::PlayerCommand(
+            ServerboundPlayerCommand {
+                id: azalea_core::entity_id::MinecraftEntityId(self.player.entity_id),
+                action: Action::OpenInventory,
+                data: 0,
+            },
+        ));
+    }
+
     /// `LocalPlayer.vehicleCanSprint`: only a camel lets its rider sprint.
     pub fn vehicle_can_sprint(&self) -> bool {
         self.controlled_mount()
@@ -472,40 +509,45 @@ impl GameState {
         Some(seat - DVec3::Y * vehicle_attachment(EntityKind::Player))
     }
 
-    /// What `vehicle` bumps into that isn't a block: for a boat whatever can
-    /// be pushed too (`AbstractBoat.canVehicleCollide`), for a mount only
-    /// what `canBeCollidedWith`.
-    fn obstacles(&self, vehicle: i32) -> Vec<Aabb> {
-        let Some(at) = self.guided(vehicle).map(|vehicle| vehicle.at().position) else {
+    /// What entity `id` bumps into that isn't a block: a boat or minecart into
+    /// whatever can be pushed too (`AbstractBoat.canVehicleCollide`), anything
+    /// else only into what `canBeCollidedWith`.
+    fn obstacles(&self, id: i32) -> Vec<Aabb> {
+        let Some(at) = self.guided(id).map(|entity| entity.at().position) else {
             return Vec::new();
         };
+        let near = |aabb: &Aabb| {
+            aabb.min.distance_squared(at) < 144.0 && aabb.max.distance_squared(at) < 144.0
+        };
         let rides = self.rides();
-        let own = rides.root_vehicle(vehicle);
-        let rows = self.boat(vehicle).is_some();
-        let mover = self.entity_store.living.get(&vehicle);
+        let own = rides.root_vehicle(id);
+        let mover = self.entity_store.living.get(&id);
+        let rolls = mover.is_none();
         let solid = |mob: &LivingEntity| match mob.entity_type {
-            EntityKind::Shulker => true,
-            EntityKind::HappyGhast => ridden::blocks_way(mob, mover),
+            EntityKind::Shulker => mob.health > 0.0,
+            EntityKind::HappyGhast => mob.health > 0.0 && ridden::blocks_way(mob, mover),
             _ => false,
         };
-        let pushed = |mob: &LivingEntity| match mob.entity_type {
-            EntityKind::ArmorStand | EntityKind::Bat => false,
-            kind => !is_abstract_horse(kind) || mob.passengers.is_empty(),
-        };
-        let mobs = (self.entity_store.living.iter())
-            .filter(|(_, mob)| mob.health > 0.0 && (solid(mob) || rows && pushed(mob)))
-            .map(|(id, mob)| {
-                let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
-                (*id, aabb)
-            });
+        let mobs = (self.entity_store.living.iter()).filter_map(|(id, mob)| {
+            let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
+            let bumps = || {
+                let (chunks, blocks) = (&self.chunk_store, &self.block_registry);
+                solid(mob) || rolls && is_pushable(mob, chunks, blocks)
+            };
+            (near(&aabb) && bumps()).then_some((*id, aabb))
+        });
         let vehicles = (self.model_entities.entities.iter())
-            .filter(|(_, other)| rows || model_entity::boat(other.kind).is_some())
-            .filter_map(|(id, other)| Some((*id, other.pick_box()?.0)));
-        mobs.chain(vehicles)
-            .filter(|(id, aabb)| {
-                let near = aabb.min.clamp(at, at).distance_squared(aabb.min) < 144.0;
-                near && aabb.max.distance_squared(at) < 144.0 && rides.root_vehicle(*id) != own
+            .filter(|(_, other)| match rolls {
+                true => model_entity::is_vehicle(other.kind),
+                false => model_entity::boat(other.kind).is_some(),
             })
+            .filter_map(|(id, other)| Some((*id, other.pick_box()?.0)))
+            .filter(|(_, aabb)| near(aabb));
+        let player = (rolls.then(|| local_push_box(self)).flatten())
+            .map(|aabb| (self.player.entity_id, aabb));
+        mobs.chain(vehicles)
+            .chain(player)
+            .filter(|(id, _)| rides.root_vehicle(*id) != own)
             .map(|(_, aabb)| aabb)
             .collect()
     }
@@ -519,11 +561,7 @@ impl GameState {
         driven: bool,
         sender: &PacketSender,
     ) {
-        let obstacles = if driven {
-            self.obstacles(id)
-        } else {
-            Vec::new()
-        };
+        let obstacles = self.bumps_into(id, driven);
         let place = Place {
             world: world_of(
                 &self.chunk_store,
@@ -574,11 +612,7 @@ impl GameState {
             }
         });
         let vehicle = self.rides().vehicle_of(id);
-        let obstacles = if driven {
-            self.obstacles(id)
-        } else {
-            Vec::new()
-        };
+        let obstacles = self.bumps_into(id, driven);
         let ride = Ride {
             boat: vehicle.and_then(|vehicle| self.hull(vehicle)),
             strider: vehicle
@@ -668,15 +702,9 @@ impl GameState {
                 ),
                 fast_lava: self.player.fast_lava,
             };
-            // `Entity.canSimulateMovement`: from 26.3 on slime only throws
-            // what this client moves.
-            let keeps_speed = !driven && session_protocol() >= PROTOCOL_26_3;
             let push = |body: &mut Body| {
-                let speed = body.velocity;
+                body.driven = driven;
                 push_by_moving_piston(body, place, pos, piston, progress, tick);
-                if keeps_speed {
-                    body.velocity = speed;
-                }
             };
             if let Some(mob) = self.entity_store.living.get_mut(&id) {
                 let from = *mob.position;
