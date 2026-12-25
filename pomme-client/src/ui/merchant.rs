@@ -1,22 +1,19 @@
 //! Vanilla `MerchantScreen`: a villager's or a wandering trader's trades
 //! down the left (seven showing, a scroller for more), the two payment
 //! slots and the result on the right, and a villager's level and progress
-//! over them. Picking a trade tells the server (`ServerboundSelectTrade`),
-//! which moves the payment in.
+//! over them. Picking a trade moves the payment in.
 
-use std::time::Instant;
-
-use azalea_inventory::item::MaxStackSizeExt;
 use azalea_inventory::{ItemStack, ItemStackData};
 
 use super::common::{
     FONT_SIZE, hit_test, push_button, push_item_count, push_item_icon, push_tooltip_lines,
 };
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_backdrop, push_clipped_sprite,
-    push_cursor_stack, resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_backdrop, push_clipped_sprite,
+    push_cursor_stack,
 };
-use crate::player::menu_click::ContainerKind;
+use super::container_mouse::Widget;
+use crate::player::menu_click::{MenuState, max_stack};
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
 
 /// The trades on screen at once.
@@ -34,7 +31,8 @@ pub struct Offer {
     pub result: ItemStack,
     /// The second cost; empty where there is none.
     pub cost_b: ItemStack,
-    pub out_of_stock: bool,
+    pub uses: i32,
+    pub max_uses: i32,
     pub xp: i32,
     pub special_price_diff: i32,
     pub price_multiplier: f32,
@@ -51,56 +49,21 @@ impl Offer {
         let rise =
             (((base.count * self.demand) as f32 * self.price_multiplier).floor() as i32).max(0);
         let mut cost = base.clone();
-        cost.count = (base.count + rise + self.special_price_diff)
-            .clamp(1, base.kind.max_stack_size().max(1));
+        cost.count = (base.count + rise + self.special_price_diff).clamp(1, max_stack(base).max(1));
         ItemStack::Present(cost)
     }
 }
 
-/// The open merchant menu's trades, and where the list stands.
+/// The open menu's merchant, and where the list of its trades stands.
 #[derive(Default)]
 pub struct MerchantState {
-    pub offers: Vec<Offer>,
     pub level: u32,
     pub xp: u32,
     pub show_progress: bool,
     pub can_restock: bool,
-    /// The trade picked (vanilla `shopItem`).
-    shop_item: usize,
     /// The first trade on screen (`scrollOff`).
     scroll_off: usize,
     dragging: bool,
-}
-
-impl MerchantState {
-    /// `ClientPacketListener.handleMerchantOffers`.
-    pub fn set_offers(
-        &mut self,
-        offers: Vec<Offer>,
-        level: u32,
-        xp: u32,
-        show_progress: bool,
-        can_restock: bool,
-    ) {
-        self.offers = offers;
-        self.level = level;
-        self.xp = xp;
-        self.show_progress = show_progress;
-        self.can_restock = can_restock;
-    }
-
-    /// The trade the result slot's stack comes of: the picked one where it
-    /// makes that, else the first that does.
-    fn active_offer(&self, result: &ItemStack) -> Option<&Offer> {
-        let ItemStack::Present(result) = result else {
-            return None;
-        };
-        let makes = |offer: &&Offer| matches!(&offer.result, ItemStack::Present(made) if made.kind == result.kind);
-        self.offers
-            .get(self.shop_item)
-            .filter(makes)
-            .or_else(|| self.offers.iter().find(makes))
-    }
 }
 
 /// Where the scroller sits, in pixels down its 139 pixel track, with
@@ -160,7 +123,6 @@ fn tooltip(elements: &mut Vec<MenuElement>, panel: &Panel, cursor: (f32, f32), s
     }
 }
 
-/// Builds the screen; the second value is a trade picked this frame.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     elements: &mut Vec<MenuElement>,
@@ -169,15 +131,14 @@ pub fn build(
     cursor: (f32, f32),
     input: &ContainerInput,
     slots: &[ItemStack],
+    menu: &MenuState,
     title: &str,
     state: &mut MerchantState,
     wheel: f32,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     text_width: &dyn Fn(&str, f32) -> f32,
-) -> (ContainerResult, Option<u32>) {
+) -> ContainerResult {
     let panel = push_backdrop(elements, screen_w, screen_h, gs, 276.0, 166.0);
     let scale = panel.scale;
     panel.image(
@@ -201,7 +162,7 @@ pub fn build(
     panel.label(elements, 107.0, 72.0, "Inventory");
     panel.label(elements, 5.0 + 48.0 - half_width("Trades"), 6.0, "Trades");
 
-    let count = state.offers.len();
+    let count = menu.offers.len();
     let can_scroll = count > SHOWN;
     let mouse = ((cursor.0 - panel.ox) / scale, (cursor.1 - panel.oy) / scale);
     if can_scroll {
@@ -227,13 +188,11 @@ pub fn build(
     if !input.left_held {
         state.dragging = false;
     }
-    state.shop_item = state.shop_item.min(count.saturating_sub(1));
-
-    if state
+    let picked_is_out = menu
         .offers
-        .get(state.shop_item)
-        .is_some_and(|offer| offer.out_of_stock)
-    {
+        .get(menu.picked_offer)
+        .is_some_and(Offer::is_out_of_stock);
+    if picked_is_out {
         panel.image(
             elements,
             SpriteId::MerchantOutOfStock,
@@ -245,7 +204,6 @@ pub fn build(
     }
 
     // The trades' buttons, then what each trades.
-    let mut picked = None;
     let mut hovered_row = None;
     for row in 0..SHOWN.min(count) {
         let y = 18.0 + row as f32 * 20.0;
@@ -263,10 +221,6 @@ pub fn build(
         );
         if over {
             hovered_row = Some(row);
-            if input.left_pressed {
-                state.shop_item = row + state.scroll_off;
-                picked = Some(state.shop_item as u32);
-            }
         }
     }
     if count > 0 {
@@ -299,7 +253,7 @@ pub fn build(
             stack,
         );
     };
-    for (row, offer) in state
+    for (row, offer) in menu
         .offers
         .iter()
         .skip(state.scroll_off)
@@ -339,7 +293,7 @@ pub fn build(
         }
         panel.image(
             elements,
-            if offer.out_of_stock {
+            if offer.is_out_of_stock() {
                 SpriteId::MerchantArrowOutOfStock
             } else {
                 SpriteId::MerchantArrow
@@ -356,7 +310,6 @@ pub fn build(
 
     // `extractProgressBar`: a villager's way to its next level, and what
     // the trade in hand would add.
-    let result_slot = slots.get(2).unwrap_or(&ItemStack::Empty);
     if count > 0 && state.show_progress && state.level < 5 {
         panel.image(
             elements,
@@ -366,7 +319,8 @@ pub fn build(
             102.0,
             5.0,
         );
-        let gain = state.active_offer(result_slot).map_or(0, |offer| offer.xp);
+        let active = menu.active_offer.and_then(|at| menu.offers.get(at));
+        let gain = active.map_or(0, |offer| offer.xp);
         if let Some((filled, more)) = progress_bar(state.level, state.xp as i32, gain) {
             let bar = [136.0, 16.0, 102.0, 5.0];
             if filled > 0.0 {
@@ -400,27 +354,24 @@ pub fn build(
         screen: panel.screen,
         gs: panel.gs,
     };
-    let kind = ContainerKind::Merchant;
-    let mut ctx = SlotCtx::new(
-        elements,
-        &slot_panel,
-        cursor,
-        kind,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &slot_panel, cursor, input);
     ctx.player_rows(slots, 3, 30, 84.0);
     for (num, x) in [(0u16, 36.0), (1, 62.0), (2, 120.0)] {
         let item = slots.get(usize::from(num)).unwrap_or(&ItemStack::Empty);
         ctx.slot(x, 37.0, item, None, num);
     }
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
+    let mut result = result.on_panel(&panel);
+    for row in 0..SHOWN.min(count) {
+        let button = [5.0, 18.0 + row as f32 * 20.0, 88.0, 20.0];
+        let trade = Widget::Trade(row + state.scroll_off);
+        result.add_widget(panel.pixels(button), trade);
+    }
 
     // `TradeOfferButton.extractToolTip`: what is under the cursor on a
     // trade's button; and why a villager's trade is shut.
     if let Some(row) = hovered_row
-        && let Some(offer) = state.offers.get(row + state.scroll_off)
+        && let Some(offer) = menu.offers.get(row + state.scroll_off)
     {
         if mouse.0 < 25.0 {
             tooltip(elements, &panel, cursor, &offer.cost_a());
@@ -430,13 +381,7 @@ pub fn build(
             tooltip(elements, &panel, cursor, &offer.result);
         }
     }
-    if state.can_restock
-        && state
-            .offers
-            .get(state.shop_item)
-            .is_some_and(|offer| offer.out_of_stock)
-        && hit_test(mouse, [186.0, 35.0, 22.0, 21.0])
-    {
+    if state.can_restock && picked_is_out && hit_test(mouse, [186.0, 35.0, 22.0, 21.0]) {
         push_tooltip_lines(
             elements,
             cursor,
@@ -450,27 +395,7 @@ pub fn build(
         );
     }
     push_cursor_stack(elements, cursor, scale, &shown_cursor);
-
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        kind,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-    (
-        ContainerResult {
-            clicked_outside,
-            ops,
-            button: None,
-            hovered,
-        },
-        picked,
-    )
+    result
 }
 
 #[cfg(test)]
@@ -484,7 +409,8 @@ mod tests {
             base_cost_a: ItemStack::Present(ItemStackData::new(ItemKind::Emerald, count)),
             result: ItemStack::Present(ItemStackData::new(ItemKind::Bread, 6)),
             cost_b: ItemStack::Empty,
-            out_of_stock: false,
+            uses: 0,
+            max_uses: 16,
             xp: 2,
             special_price_diff: special,
             price_multiplier: 0.05,

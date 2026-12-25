@@ -2,14 +2,13 @@
 //! into (four across, three rows showing, a scroller for the rest) and the
 //! result. Picking one is a menu button click; the server makes the result.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 use azalea_registry::builtin::ItemKind;
 
 use super::chest::build_slots;
 use super::common::{hit_test, push_item_icon, push_tooltip_lines};
-use super::container::{ContainerInput, ContainerResult, DragState, push_panel};
+use super::container::{ContainerInput, ContainerResult, push_panel};
+use super::container_mouse::Widget;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -18,7 +17,7 @@ const COLUMNS: i32 = 4;
 const ROWS: i32 = 3;
 const SHOWN: i32 = COLUMNS * ROWS;
 
-/// Where a menu's own list is scrolled, and what was last picked from it.
+/// Where a menu's own list is scrolled.
 #[derive(Default)]
 pub struct ListState {
     /// Through the rows off screen, 0 at the top to 1.
@@ -28,8 +27,6 @@ pub struct ListState {
     /// What the list was last built for; another input starts it over
     /// (`StonecutterScreen.containerChanged`).
     input: Option<ItemKind>,
-    /// The option picked this visit, ahead of the server's word of it.
-    picked: Option<i16>,
 }
 
 /// The rows of `count` options that do not fit on screen.
@@ -59,8 +56,6 @@ pub fn build(
     state: &mut ListState,
     wheel: f32,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
     let panel = push_panel(
@@ -121,8 +116,8 @@ pub fn build(
         15.0,
     );
 
-    let selected = i32::from(state.picked.unwrap_or(data.first().copied().unwrap_or(-1)));
-    let mut button = None;
+    let selected = i32::from(data.first().copied().unwrap_or(-1));
+    let mut buttons = Vec::new();
     let mut hovered_option = None;
     for index in start..(start + SHOWN).min(count) {
         let shown = index - start;
@@ -154,15 +149,8 @@ pub fn build(
         if over {
             hovered_option = Some(option);
         }
-        // `mouseClicked`: any button, on the row's own 16 by 18, and
-        // `clickMenuButton` turns down the one already picked.
-        if (input.left_pressed || input.right_pressed)
-            && hit_test(mouse, [x, row_y, 16.0, 18.0])
-            && index != selected
-        {
-            button = Some(index as u32);
-            state.picked = Some(index as i16);
-        }
+        // `mouseClicked`: on the row's own 16 by 18.
+        buttons.push((panel.pixels([x, row_y, 16.0, 18.0]), index as u32));
     }
 
     let mut result = build_slots(
@@ -181,10 +169,10 @@ pub fn build(
         },
         slots,
         cursor_item,
-        drag,
-        last_click,
     );
-    result.button = button;
+    for (rect, index) in buttons {
+        result.add_widget(rect, Widget::Menu(index));
+    }
 
     if cursor_item.is_empty()
         && let Some(option) = hovered_option

@@ -14,6 +14,7 @@ use crate::app::core::{AppCore, PlayerInputState};
 use crate::app::input;
 use crate::app::input::{Action, InputKey, KeyBindings};
 use crate::app::level_load::LevelLoadTracker;
+use crate::app::menu::{LeftMenu, MenuInput, OtherMenu, send_menu_button};
 use crate::app::phases::Gfx;
 use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
@@ -25,10 +26,9 @@ use crate::entity::light::entity_light;
 use crate::entity::{EntityStore, ItemEntityStore, lerp_angle};
 use crate::net::connection::ConnectionHandle;
 use crate::player::LocalPlayer;
-use crate::player::interaction::{
-    HANDS, HitResult, InteractionHand, InteractionState, send_use_swing,
-};
-use crate::player::menu_click::ContainerKind;
+use crate::player::enchantments::EnchantmentRules;
+use crate::player::interaction::{HANDS, HitResult, InteractionHand, InteractionState};
+use crate::player::menu_click::{ContainerKind, MenuState};
 use crate::player::tab_list::TabList;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
@@ -51,6 +51,8 @@ use crate::renderer::pipelines::shaderpack::PackWorld;
 use crate::renderer::{Renderer, SkyState};
 use crate::resource_pack::ResourcePackManager;
 use crate::ui::chat::{ChatState, ChatUiAction};
+use crate::ui::container::{ContainerInput, ContainerResult};
+use crate::ui::container_mouse::ContainerMouse;
 use crate::ui::death::{self, DeathAction};
 use crate::ui::pause::{self, PauseAction, PauseScreen};
 use crate::ui::{common, hud};
@@ -115,12 +117,10 @@ pub enum ContainerScreen {
     Lectern,
     Beacon,
     Loom,
-    /// A mount's inventory; `nautilus` for a nautilus's own picture.
+    /// A mount's inventory.
     Mount {
         columns: u8,
-        saddle: bool,
-        armor: crate::player::menu_click::MountArmor,
-        nautilus: bool,
+        mount: EntityKind,
     },
     Anvil,
     Enchantment,
@@ -131,7 +131,7 @@ impl ContainerScreen {
     pub fn click_kind(self) -> ContainerKind {
         match self {
             Self::CraftingTable => ContainerKind::CraftingTable,
-            Self::Furnace(_) => ContainerKind::Furnace,
+            Self::Furnace(variant) => ContainerKind::Furnace(variant),
             Self::Chest { rows } => ContainerKind::Chest { rows },
             Self::ShulkerBox => ContainerKind::ShulkerBox,
             Self::Hopper => ContainerKind::Hopper,
@@ -146,16 +146,7 @@ impl ContainerScreen {
             Self::Lectern => ContainerKind::Lectern,
             Self::Beacon => ContainerKind::Beacon,
             Self::Loom => ContainerKind::Loom,
-            Self::Mount {
-                columns,
-                saddle,
-                armor,
-                ..
-            } => ContainerKind::Mount {
-                columns,
-                saddle,
-                armor,
-            },
+            Self::Mount { columns, mount } => ContainerKind::Mount { columns, mount },
             Self::Anvil => ContainerKind::Anvil,
             Self::Enchantment => ContainerKind::Enchantment,
         }
@@ -172,11 +163,9 @@ pub struct OpenContainer {
     /// Menu slots in container indices; slots from `inv_start()` on are backed
     /// by the player inventory.
     pub slots: Vec<azalea_inventory::ItemStack>,
-    /// The menu's data values (`ClientboundContainerSetData`), e.g. furnace
-    /// lit/cook progress or the anvil repair cost. Vanilla data slots are
-    /// shorts; the enchanting table uses all 10 (costs, seed, clues) with -1
-    /// sentinels, so values are kept sign-extended.
-    pub data: [i16; 10],
+    /// What the menu keeps besides its stacks, the data the server sends
+    /// among it.
+    pub state: MenuState,
     /// The anvil rename field's state; Some only for the anvil screen.
     pub anvil: Option<crate::ui::anvil::AnvilState>,
     /// The book animation's state; Some only for the enchantment screen.
@@ -255,21 +244,17 @@ pub struct GameState {
     pub cursor_item: azalea_inventory::ItemStack,
     /// The server-opened container screen (crafting table), if any.
     pub open_container: Option<OpenContainer>,
-    /// Which container menu was open last frame (0 = survival inventory), to
-    /// detect the close transition and send a container-close packet.
-    pub container_was_open: Option<i32>,
-    /// Active survival click-drag (button + slots covered), if any.
-    pub inv_drag: Option<(azalea_inventory::operations::QuickCraftKind, Vec<u16>)>,
-    /// Last survival left click (slot, time) for double-click detection.
-    pub inv_last_click: Option<(u16, Instant)>,
-    /// The selected entry of a bundle in (menu id, slot). Vanilla keeps it on
-    /// the stack but never sends it, so a server update of the slot drops it.
-    pub bundle_selection: Option<(i32, u16, i32)>,
-    /// The slot the container screen hovered last frame (menu id, slot, and
-    /// whether it held a bundle), for vanilla `onStopHovering`.
-    pub bundle_hovered: Option<(i32, u16, bool)>,
-    /// `BundleMouseActions`' `ScrollWheelHandler` accumulators (x, y).
-    pub bundle_scroll: (f32, f32),
+    /// The menu open besides the player's own (`Player.containerMenu`). Its
+    /// screen may be gone while it is not.
+    pub(crate) other_menu: Option<OtherMenu>,
+    /// The menu the player closed since the server was last told of one.
+    pub(crate) left_menu: Option<LeftMenu>,
+    /// What the player's own menu keeps besides its stacks.
+    pub(crate) inventory_menu: MenuState,
+    /// The mouse over the menu on screen.
+    pub(crate) menu_mouse: ContainerMouse,
+    /// The server's enchantments, as an anvil goes by them.
+    pub(crate) enchantments: EnchantmentRules,
     /// Server registries, for hashing predicted container clicks.
     pub registries: Arc<azalea_core::registry_holder::RegistryHolder>,
     /// Session metadata and state bindings to the app-owned block definitions.
@@ -741,12 +726,11 @@ impl GameState {
             inventory_state_id: 0,
             cursor_item: azalea_inventory::ItemStack::Empty,
             open_container: None,
-            container_was_open: None,
-            inv_drag: None,
-            inv_last_click: None,
-            bundle_selection: None,
-            bundle_hovered: None,
-            bundle_scroll: (0.0, 0.0),
+            other_menu: None,
+            left_menu: None,
+            inventory_menu: MenuState::new(ContainerKind::Player),
+            menu_mouse: ContainerMouse::default(),
+            enchantments: EnchantmentRules::default(),
             registries: Arc::new(azalea_core::registry_holder::RegistryHolder::default()),
             block_registry,
             recipe_book: crate::recipe::RecipeBookState::default(),
@@ -1032,26 +1016,6 @@ impl GameState {
             || self.is_raining_at(feet + glam::DVec3::Y * self.player.height())
     }
 
-    /// Tells the server when a container menu has closed, so it returns or
-    /// drops the cursor stack (and a crafting grid's contents). The creative
-    /// inventory closes as the player's own.
-    pub fn sync_container_close(&mut self, connection: &ConnectionHandle) {
-        let open_menu = self
-            .open_menu_id()
-            .or(self.creative_inventory_open.then_some(0));
-        if let Some(prev) = self.container_was_open
-            && open_menu != Some(prev)
-        {
-            use azalea_protocol::packets::game::s_container_close::ServerboundContainerClose;
-            connection
-                .packet_tx
-                .send(ServerboundGamePacket::ContainerClose(
-                    ServerboundContainerClose { container_id: prev },
-                ));
-        }
-        self.container_was_open = open_menu;
-    }
-
     /// The container menu the player currently has open (0 = survival
     /// inventory), if any.
     pub fn open_menu_id(&self) -> Option<i32> {
@@ -1118,22 +1082,109 @@ impl GameState {
         if crate::player::is_creative(self.player.game_mode) {
             self.open_creative_inventory();
         } else {
-            self.inventory_open = true;
+            self.open_survival_inventory();
         }
+    }
+
+    pub fn open_survival_inventory(&mut self) {
+        self.inventory_open = true;
+        self.menu_mouse = ContainerMouse::default();
     }
 
     pub fn open_creative_inventory(&mut self) {
         self.creative_inventory_open = true;
         self.creative_state.reopen();
+        // Its screen has a menu of its own, by the player's menu's number.
+        self.other_menu = Some(OtherMenu {
+            id: 0,
+            kind: ContainerKind::Player,
+        });
     }
 
-    /// Closes whichever inventory or container menu is open.
-    pub fn close_inventory(&mut self) {
-        if self.creative_inventory_open {
-            self.close_creative_inventory();
-        } else {
-            self.close_menu();
+    /// Shows the menu the server opened (`MenuScreens.create`).
+    pub fn open_menu(&mut self, menu: OpenContainer) {
+        self.other_menu = Some(OtherMenu {
+            id: menu.id,
+            kind: menu.screen.click_kind(),
+        });
+        self.menu_mouse = ContainerMouse::default();
+        self.menu_list = Default::default();
+        self.merchant = Default::default();
+        self.beacon = Default::default();
+        self.loom = Default::default();
+        self.open_container = Some(menu);
+        self.sync_container_from_inventory();
+    }
+
+    /// `LocalPlayer.handlePortalTransitionEffect`: a nether portal shuts the
+    /// screens that let the game run on (`Screen.isAllowedInPortal`). Whether
+    /// there was one.
+    fn close_for_portal(&mut self, connection: &ConnectionHandle) -> bool {
+        if !std::mem::take(&mut self.player.in_portal) {
+            return false;
         }
+        let menu = self.menu_is_up();
+        self.close_container();
+        let sign = self.close_sign_edit(connection);
+        let switcher = self.game_mode_switcher.take().is_some();
+        menu || sign || switcher
+    }
+
+    /// `AbstractSignEditScreen.removed`: closing it, however it is closed,
+    /// sends what was written. Whether it was open.
+    fn close_sign_edit(&mut self, connection: &ConnectionHandle) -> bool {
+        use azalea_protocol::packets::game::s_sign_update::ServerboundSignUpdate;
+        let Some(edit) = self.sign_edit.take() else {
+            return false;
+        };
+        connection
+            .packet_tx
+            .send(ServerboundGamePacket::SignUpdate(ServerboundSignUpdate {
+                pos: edit.pos.into(),
+                is_front_text: edit.front,
+                lines: edit.into_lines(),
+            }));
+        true
+    }
+
+    /// `AdvancementsScreen.removed`: the server hears that it was closed.
+    fn close_advancements(&mut self, connection: &ConnectionHandle) {
+        use azalea_protocol::packets::game::s_seen_advancements::{
+            Action as SeenAction, ServerboundSeenAdvancements,
+        };
+        let Some(ui) = self.advancements_ui.take() else {
+            return;
+        };
+        self.paused = ui.from_pause;
+        connection
+            .packet_tx
+            .send(ServerboundGamePacket::SeenAdvancements(
+                ServerboundSeenAdvancements {
+                    action: SeenAction::ClosedScreen,
+                    tab: None,
+                },
+            ));
+    }
+
+    /// Takes down whatever screen is up but chat, as another takes its place
+    /// (`Gui.setScreen`). A menu stays open on both sides all the same. With
+    /// no `connection` the server isn't told of what the screens had to say.
+    pub fn close_screens(&mut self, connection: Option<&ConnectionHandle>) {
+        if let Some(connection) = connection {
+            self.close_sign_edit(connection);
+            self.close_advancements(connection);
+        }
+        self.sign_edit = None;
+        self.advancements_ui = None;
+        self.close_menu();
+        self.close_creative_inventory();
+        self.book_view = None;
+        self.book_edit = None;
+        self.stats_ui = None;
+        self.game_master_ui = None;
+        self.game_mode_switcher = None;
+        self.server_dialog = None;
+        self.paused = false;
     }
 
     pub fn close_creative_inventory(&mut self) {
@@ -1141,19 +1192,14 @@ impl GameState {
         self.creative_state.reset_interaction();
     }
 
-    /// Close whichever container menu is open. Clears the carried stack
-    /// (vanilla switches to the inventory menu, whose carried stack is empty;
-    /// the server returns the items via inventory sync) and any in-flight
-    /// gesture so a stale drag can't commit on reopen.
+    /// Takes down the screen of whichever menu is open. Clears the carried
+    /// stack (vanilla switches to the inventory menu, whose carried stack is
+    /// empty; the server returns the items via inventory sync).
     pub fn close_menu(&mut self) {
         self.inventory_open = false;
         self.open_container = None;
         self.cursor_item = azalea_inventory::ItemStack::Empty;
-        self.inv_drag = None;
-        self.inv_last_click = None;
-        self.bundle_selection = None;
-        self.bundle_hovered = None;
-        self.bundle_scroll = (0.0, 0.0);
+        self.menu_mouse = ContainerMouse::default();
         self.recipe_book_ui
             .reset_for_closed_screen(&mut self.recipe_book);
     }
@@ -1168,17 +1214,6 @@ impl GameState {
                         ContainerScreen::CraftingTable | ContainerScreen::Furnace(_)
                     )
             )
-    }
-
-    /// A server update replaced the stack in `slot` of `menu` (every slot when
-    /// `None`), dropping any bundle selection it carried.
-    pub fn drop_bundle_selection(&mut self, menu: i32, slot: Option<u16>) {
-        if self
-            .bundle_selection
-            .is_some_and(|(m, s, _)| m == menu && slot.is_none_or(|slot| slot == s))
-        {
-            self.bundle_selection = None;
-        }
     }
 
     /// Replaces any open server dialog; false (logged) when `reference`
@@ -2405,52 +2440,6 @@ fn end_chunk_load(core: &mut AppCore, game: &mut GameState, connection: &Connect
     }
 }
 
-/// Vanilla `ScrollWheelHandler.onMouseScroll` on one frame's (x, y) scroll,
-/// folded to `BundleMouseActions`' wheel: vertical, else negated horizontal.
-fn scroll_wheel(accumulated: &mut (f32, f32), (x, y): (f32, f32)) -> i32 {
-    let step = |acc: &mut f32, delta: f32| {
-        // `Math.signum`, which is 0 for 0 (Rust's `signum` isn't).
-        if *acc != 0.0 && delta.partial_cmp(&0.0) != (*acc).partial_cmp(&0.0) {
-            *acc = 0.0;
-        }
-        *acc += delta;
-        let whole = acc.trunc();
-        *acc -= whole;
-        whole as i32
-    };
-    let wheel_x = step(&mut accumulated.0, x);
-    let wheel_y = step(&mut accumulated.1, y);
-    if wheel_y == 0 { -wheel_x } else { wheel_y }
-}
-
-/// Vanilla `BundleMouseActions.toggleSelectedBundleItem`: the stack's
-/// selection follows `Mutable.toggleSelectedItem`, and the packet always goes.
-fn toggle_bundle_selection(
-    game: &mut GameState,
-    sender: &crate::net::sender::PacketSender,
-    menu: i32,
-    slot: u16,
-    selected: i32,
-) {
-    let current = game
-        .bundle_selection
-        .filter(|(m, s, _)| *m == menu && *s == slot)
-        .map_or(crate::ui::bundle::NO_SELECTION, |(_, _, i)| i);
-    game.bundle_selection =
-        (selected >= 0 && selected != current).then_some((menu, slot, selected));
-    send_bundle_selection(sender, slot, selected);
-}
-
-fn send_bundle_selection(sender: &crate::net::sender::PacketSender, slot: u16, selected: i32) {
-    use azalea_protocol::packets::game::s_bundle_item_selected::ServerboundBundleItemSelected;
-    sender.send(ServerboundGamePacket::BundleItemSelected(
-        ServerboundBundleItemSelected {
-            slot_id: i32::from(slot),
-            selected_item_index: selected as u32,
-        },
-    ));
-}
-
 /// Vanilla `MultiPlayerGameMode.handleCreativeModeItemAdd`: the creative
 /// screen sets an inventory slot directly. Returns whether it was sent, which
 /// it never is outside creative.
@@ -2504,114 +2493,6 @@ fn send_creative_slot(
             },
         ));
     true
-}
-
-/// Predict each container click locally (instant UI + drag preview), then send
-/// the predicted diff as `HashedStack`es so the server suppresses corrections
-/// when the prediction is right (vanilla lockstep).
-pub(crate) fn send_container_clicks(
-    game: &mut GameState,
-    connection: &ConnectionHandle,
-    audio: &crate::audio::AudioEngine,
-    ops: Vec<azalea_inventory::operations::ClickOperation>,
-) {
-    use azalea_inventory::ItemStack;
-    use azalea_inventory::operations::{
-        ClickOperation, QuickCraftClick, QuickCraftKind, QuickCraftStatus,
-    };
-    use azalea_protocol::packets::game::s_container_click::{
-        HashedStack, ServerboundContainerClick,
-    };
-
-    use crate::player::menu_click;
-
-    let (container_id, kind, state_id) = match &game.open_container {
-        Some(c) => (c.id, c.screen.click_kind(), c.state_id),
-        None => (0, ContainerKind::Player, game.inventory_state_id),
-    };
-
-    let mut drag_kind = QuickCraftKind::Left;
-    let mut drag_slots: Vec<u16> = Vec::new();
-    for op in &ops {
-        let (changed, carried): (Vec<(u16, ItemStack)>, ItemStack) = match op {
-            ClickOperation::QuickCraft(QuickCraftClick {
-                kind: qc_kind,
-                status,
-            }) => match status {
-                QuickCraftStatus::Start => {
-                    drag_kind = qc_kind.clone();
-                    drag_slots.clear();
-                    (Vec::new(), game.cursor_item.clone())
-                }
-                QuickCraftStatus::Add { slot } => {
-                    drag_slots.push(*slot);
-                    (Vec::new(), game.cursor_item.clone())
-                }
-                QuickCraftStatus::End => {
-                    let (changed, remainder) = menu_click::drag_distribution(
-                        kind,
-                        game.menu_slots(),
-                        &game.cursor_item,
-                        &drag_kind,
-                        &drag_slots,
-                    );
-                    for (s, item) in &changed {
-                        game.set_menu_slot(*s as usize, item.clone());
-                    }
-                    game.cursor_item = remainder.clone();
-                    (changed, remainder)
-                }
-            },
-            other => {
-                let mut cursor = std::mem::take(&mut game.cursor_item);
-                let mut bundle = menu_click::BundleClick {
-                    selection: game
-                        .bundle_selection
-                        .filter(|(menu, _, _)| *menu == container_id)
-                        .map(|(_, slot, selected)| (slot, selected)),
-                    sound: None,
-                };
-                let had_selection = bundle.selection.is_some();
-                let changed = menu_click::apply_click(
-                    kind,
-                    game.menu_slots(),
-                    &mut cursor,
-                    other,
-                    crate::player::is_creative(game.player.game_mode),
-                    &mut bundle,
-                );
-                if had_selection && bundle.selection.is_none() {
-                    game.bundle_selection = None;
-                }
-                if let Some(sound) = bundle.sound {
-                    sound.play(audio, game.player.position);
-                }
-                game.cursor_item = cursor;
-                for (s, item) in &changed {
-                    game.set_menu_slot(*s as usize, item.clone());
-                }
-                (changed, game.cursor_item.clone())
-            }
-        };
-
-        let mut click = ServerboundContainerClick {
-            container_id,
-            state_id,
-            slot_num: op.slot_num().map(|s| s as i16).unwrap_or(-999),
-            button_num: op.button_num(),
-            click_type: op.click_type(),
-            changed_slots: Default::default(),
-            carried_item: HashedStack::from_item_stack(&carried, &game.registries),
-        };
-        for (s, item) in &changed {
-            click
-                .changed_slots
-                .insert(*s, HashedStack::from_item_stack(item, &game.registries));
-        }
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::ContainerClick(click));
-    }
 }
 
 fn sleeping_head_pitch_deg(is_sleeping: bool, head_x_rot_deg: f32) -> f32 {
@@ -2999,7 +2880,15 @@ pub fn update_game(
     for _ in 0..ticks {
         #[cfg(feature = "test-harness")]
         crate::harness::trace::before_tick(core, gfx, connection, game);
-        game.sync_container_close(connection);
+        // `AbstractContainerScreen.tick`: a dead player's closes.
+        let is_dead = game.player.health <= 0.0 && game.menu_is_up();
+        if is_dead {
+            game.close_container();
+        }
+        if game.close_for_portal(connection) || is_dead {
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
+        game.tell_left_menu(connection);
         game.tick_rate.tick();
         game.tick_count = game.tick_count.wrapping_add(1);
         // `LivingEntity.tick`: an elytra's wings ease toward their pose.
@@ -3037,7 +2926,7 @@ pub fn update_game(
         if game.dead && !has_screen {
             match crate::app::core::death_route(game.show_death_screen) {
                 crate::app::core::DeathRoute::ShowDeathScreen => {
-                    core.open_death_screen(&gfx.window, game, None);
+                    core.open_death_screen(&gfx.window, connection, game, None);
                 }
                 crate::app::core::DeathRoute::Respawn => core.send_respawn(connection, game),
             }
@@ -3212,17 +3101,29 @@ pub fn update_game(
                 game.block_registry.block_state_table(),
             ));
         game.block_entity_anim.tick();
+        crate::app::core::tick_shulker_boxes(game);
         crate::app::core::tick_moving_pistons(game);
         core.send_pending_changes(connection, game);
         game.title.tick();
         tick_tool_highlight(core, game);
         // LocalPlayer.handlePortalTransitionEffect belongs to aiStep, which is
         // skipped once tickDeath removes the player at exactly death tick 20.
-        let local_player_ai_step_ran = !game.dead || !game.player.death_animation_finished();
-        let inside_portal = game
-            .player
-            .is_inside_nether_portal(&game.chunk_store, game.block_registry.block_state_table());
-        if local_player_ai_step_ran && game.player.tick_portal_effect(inside_portal) {
+        let local_player_ai_step_ran =
+            game.client_loaded && (!game.dead || !game.player.death_animation_finished());
+        if local_player_ai_step_ran {
+            // `LivingEntity.canUsePortal`.
+            let usable = game.riding_vehicle_id.is_none()
+                && game.player.health > 0.0
+                && !game.player.is_sleeping();
+            let inside = usable
+                && game.player.is_inside_nether_portal(
+                    &game.chunk_store,
+                    game.block_registry.block_state_table(),
+                );
+            game.player.tick_portal(inside);
+        }
+        let in_portal = game.player.in_portal;
+        if local_player_ai_step_ran && game.player.tick_portal_effect(in_portal) {
             // Vanilla forLocalAmbience: AMBIENT category at the listener,
             // volume 0.25, pitch 0.8..1.2.
             core.audio.play_world_sound(
@@ -3249,7 +3150,7 @@ pub fn update_game(
         if let Some(c) = &mut game.open_container
             && let Some(state) = &mut c.enchant
         {
-            state.tick(&c.slots, &c.data);
+            state.tick(&c.slots, &c.state.data);
             // Vanilla `EnchantmentScreen.containerTick` keeps the XP bar
             // prioritized while the screen is open.
             game.xp_display_start_tick = game.tick_count as i64;
@@ -3422,7 +3323,6 @@ pub fn update_game(
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
 
-    let mut close_inventory = false;
     let mut pause_action = PauseAction::None;
     let mut death_action = DeathAction::None;
 
@@ -3958,20 +3858,8 @@ pub fn update_game(
                 ));
         }
     }
-    // `AdvancementsScreen.removed`: and that the screen was closed.
     if game.advancements_ui.as_ref().is_some_and(|ui| ui.closing()) {
-        use azalea_protocol::packets::game::s_seen_advancements::{
-            Action as SeenAction, ServerboundSeenAdvancements,
-        };
-        game.paused = game.advancements_ui.take().is_some_and(|ui| ui.from_pause);
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::SeenAdvancements(
-                ServerboundSeenAdvancements {
-                    action: SeenAction::ClosedScreen,
-                    tab: None,
-                },
-            ));
+        game.close_advancements(connection);
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
 
@@ -4220,19 +4108,9 @@ pub fn update_game(
             edit.finish();
         }
     }
-    // Closing it, however it is closed, sends what was written
-    // (`AbstractSignEditScreen.removed`).
     if game.sign_edit.as_ref().is_some_and(|edit| edit.finished())
-        && let Some(edit) = game.sign_edit.take()
+        && game.close_sign_edit(connection)
     {
-        use azalea_protocol::packets::game::s_sign_update::ServerboundSignUpdate;
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::SignUpdate(ServerboundSignUpdate {
-                pos: edit.pos.into(),
-                is_front_text: edit.front,
-                lines: edit.into_lines(),
-            }));
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
 
@@ -4526,6 +4404,8 @@ pub fn update_game(
     let previewed_map = game.previewed_map();
     let mut player_preview = None;
     let mut book_preview = None;
+    // What came in while no menu was up is for none.
+    let menu_events = core.input.take_menu_events();
     if (game.inventory_open || game.open_container.is_some()) && !dialog_open {
         let cursor = core.input.cursor_pos();
         let raw_left = core.input.left_just_pressed();
@@ -4582,76 +4462,62 @@ pub fn update_game(
                 &|t, s| gfx.renderer.menu_text_width(t, s),
             )
         });
-        let book_blocks_pointer = recipe_context
-            .as_ref()
-            .zip(recipe_frame.as_ref())
-            .is_some_and(|((spec, _), frame)| {
-                frame.consumed_left_click
-                    || frame.consumed_right_click
-                    || crate::ui::recipe_book::click_hits_book(
-                        &game.recipe_book,
-                        spec.kind,
-                        sw,
-                        sh,
-                        gs,
-                        cursor,
-                    )
-            });
-        // Key shortcuts stay quiet while a text field (anvil rename or recipe
-        // search) types.
-        let keys_live = !game.wants_text_input();
-        let menu_scroll = core.input.consume_menu_scroll_xy();
-        let input = crate::ui::container::ContainerInput {
-            left_pressed: raw_left && !book_blocks_pointer,
-            right_pressed: raw_right && !book_blocks_pointer,
-            left_held: core.input.left_held() && !book_blocks_pointer,
-            right_held: core.input.right_held() && !book_blocks_pointer,
-            middle_pressed: core
-                .input
-                .key_bindings
-                .inputs_for_action(Action::PickBlock)
-                .any(|key| {
-                    (keys_live || !matches!(key, InputKey::Keyboard(_)))
-                        && core.input.input_just_pressed(key)
-                })
-                && !book_blocks_pointer,
-            shift: core.input.shift_held(),
-            hotbar_swap: keys_live
-                .then(|| core.input.hotbar_key_just_pressed())
-                .flatten(),
-            swap_offhand: keys_live && core.input.action_input_just_pressed(Action::SwapOffhand),
-            throw: keys_live && core.input.action_input_just_pressed(Action::DropItem),
-            throw_all: core.input.ctrl_held(),
-        };
-        // The anvil rename field consumes this frame's typing; a changed
-        // accepted name goes to the server (vanilla `onNameChanged`).
-        if let Some(c) = &mut game.open_container
-            && let Some(state) = &mut c.anvil
-            && let Some(name) =
-                crate::ui::anvil::update_rename(state, &c.slots, &text_events, &|s| {
-                    gfx.renderer.menu_text_width(s, common::FONT_SIZE)
-                })
-        {
-            use azalea_protocol::packets::game::s_rename_item::ServerboundRenameItem;
-            connection
-                .packet_tx
-                .send(ServerboundGamePacket::RenameItem(ServerboundRenameItem {
-                    name,
-                }));
-        }
+        // The menu's events tell it one by one.
+        core.input.consume_menu_scroll();
         let main_x_offset = recipe_frame.map_or(0.0, |frame| frame.main_x_offset);
         let recipe_book_visible = recipe_frame.is_some_and(|frame| frame.visible);
         let hide_main_for_book = recipe_frame.is_some_and(|frame| frame.visible && frame.narrow);
+        if game.inventory_open && recipe_frame.is_some_and(|frame| frame.toggled) {
+            game.menu_mouse.book_toggled = true;
+        }
+        let is_searching = recipe_context.is_some() && game.recipe_book_ui.captures_typing();
+        let played = game.play_menu_input(
+            core.menu_ctx(connection),
+            &core.input,
+            MenuInput {
+                events: menu_events,
+                typed: &text_events,
+                is_searching,
+                book_takes: &|button| {
+                    hide_main_for_book
+                        || recipe_frame.is_some_and(|frame| match button {
+                            winit::event::MouseButton::Left => frame.consumed_left_click,
+                            winit::event::MouseButton::Right => frame.consumed_right_click,
+                            _ => false,
+                        })
+                },
+                text_width: &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+            },
+        );
+        if let Some((spec, _)) = recipe_context.as_ref()
+            && played
+                .clicked
+                .iter()
+                .any(|slot| spec.crafting_slots.contains(&(*slot as usize)))
+        {
+            game.recipe_book_ui
+                .crafting_slot_clicked(&mut game.recipe_book);
+        }
+        let input = ContainerInput {
+            left_pressed: raw_left,
+            left_held: core.input.left_held(),
+            preview: played.preview,
+        };
+        let wheel = played.wheel;
         let mut deferred_recipe_cursor = azalea_inventory::ItemStack::Empty;
         // A lectern's Done button (or a beacon's Done or Cancel), which
         // closes its menu once the frame's clicks are sent.
         let mut lectern_done = false;
-        let (clicked_outside, ops, hovered) = if hide_main_for_book {
+        let result = if hide_main_for_book {
             // `AbstractRecipeBookScreen`: a narrow screen with the book open
             // shows only the screen's background behind it, and the book
             // takes every click.
             let cursor = core.input.cursor_pos();
-            match game.open_container.as_ref().map(|c| (c.screen, &c.data)) {
+            let panel = match game
+                .open_container
+                .as_ref()
+                .map(|c| (c.screen, &c.state.data))
+            {
                 Some((ContainerScreen::CraftingTable, _)) => {
                     crate::ui::crafting_table::push_crafting_table_background(
                         &mut elements,
@@ -4659,7 +4525,7 @@ pub fn update_game(
                         sh,
                         gs,
                         0.0,
-                    );
+                    )
                 }
                 Some((ContainerScreen::Furnace(variant), data)) => {
                     crate::ui::furnace::push_furnace_background(
@@ -4670,10 +4536,10 @@ pub fn update_game(
                         variant,
                         data,
                         0.0,
-                    );
+                    )
                 }
                 _ => {
-                    let (_, preview) = crate::ui::inventory::push_inventory_background(
+                    let (panel, preview) = crate::ui::inventory::push_inventory_background(
                         &mut elements,
                         sw,
                         sh,
@@ -4683,11 +4549,12 @@ pub fn update_game(
                         &game.player.inventory,
                     );
                     player_preview = Some(preview);
+                    panel
                 }
-            }
-            (false, Vec::new(), None)
+            };
+            ContainerResult::bare(&panel)
         } else if let Some(container) = &game.open_container {
-            let result = match container.screen {
+            match container.screen {
                 ContainerScreen::CraftingTable => crate::ui::crafting_table::build_crafting_table(
                     &mut elements,
                     sw,
@@ -4697,8 +4564,6 @@ pub fn update_game(
                     &container.slots,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                     main_x_offset,
                     recipe_book_visible.then_some(&mut deferred_recipe_cursor),
@@ -4711,11 +4576,9 @@ pub fn update_game(
                     &input,
                     variant,
                     &container.slots,
-                    &container.data,
+                    &container.state.data,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                     main_x_offset,
                     recipe_book_visible.then_some(&mut deferred_recipe_cursor),
@@ -4731,8 +4594,6 @@ pub fn update_game(
                     &container.slots,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                 ),
                 ContainerScreen::ShulkerBox => crate::ui::chest::build_shulker_box(
@@ -4744,8 +4605,6 @@ pub fn update_game(
                     &container.slots,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                 ),
                 ContainerScreen::Hopper => crate::ui::chest::build_hopper(
@@ -4757,8 +4616,6 @@ pub fn update_game(
                     &container.slots,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                 ),
                 ContainerScreen::Beacon => {
@@ -4770,11 +4627,9 @@ pub fn update_game(
                         core.input.cursor_pos(),
                         &input,
                         &container.slots,
-                        &container.data,
+                        &container.state.data,
                         &mut game.beacon,
                         &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
                         gs,
                     );
                     // `BeaconConfirmButton`: the powers go to the server and
@@ -4805,7 +4660,7 @@ pub fn update_game(
                     let over = crate::ui::book::build(
                         &mut elements,
                         &pages,
-                        container.data[0].max(0) as usize,
+                        container.state.data[0].max(0) as usize,
                         // `Player.mayBuild`, as far as the game mode says.
                         Some(!matches!(game.player.game_mode, 2 | 3)),
                         sw,
@@ -4827,7 +4682,7 @@ pub fn update_game(
                         .then(|| {
                             crate::ui::book::link_at(
                                 &pages,
-                                container.data[0].max(0) as usize,
+                                container.state.data[0].max(0) as usize,
                                 sw,
                                 core.input.cursor_pos(),
                                 gs,
@@ -4867,88 +4722,41 @@ pub fn update_game(
                             _ => None,
                         },
                     };
-                    crate::ui::container::ContainerResult {
-                        clicked_outside: false,
-                        ops: Vec::new(),
-                        button,
-                        hovered: None,
+                    if let Some(button) = button {
+                        send_menu_button(&connection.packet_tx, container.id, button);
                     }
+                    ContainerResult::default()
                 }
-                ContainerScreen::Crafter => {
-                    let (result, toggled) = crate::ui::crafter::build(
-                        &mut elements,
-                        sw,
-                        sh,
-                        core.input.cursor_pos(),
-                        &input,
-                        &container.slots,
-                        &container.data,
-                        &container.title,
-                        crate::player::is_spectator(game.player.game_mode),
-                        &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
-                        gs,
-                        &|t, s| gfx.renderer.menu_text_width(t, s),
-                    );
-                    // `CrafterScreen.updateSlotState`: the server keeps the
-                    // slot's state and says it back.
-                    if let Some((slot_id, new_state)) = toggled {
-                        use azalea_protocol::packets::game::s_container_slot_state_changed::ServerboundContainerSlotStateChanged;
-                        connection.packet_tx.send(
-                            ServerboundGamePacket::ContainerSlotStateChanged(
-                                ServerboundContainerSlotStateChanged {
-                                    slot_id,
-                                    container_id: container.id,
-                                    new_state,
-                                },
-                            ),
-                        );
-                        core.audio.play_ui_sound(
-                            "ui.button.click",
-                            0.4,
-                            if new_state { 1.0 } else { 0.75 },
-                        );
-                    }
-                    result
-                }
-                ContainerScreen::Merchant => {
-                    let wheel = core.input.consume_menu_scroll();
-                    let (result, picked) = crate::ui::merchant::build(
-                        &mut elements,
-                        sw,
-                        sh,
-                        core.input.cursor_pos(),
-                        &input,
-                        &container.slots,
-                        &container.title,
-                        &mut game.merchant,
-                        wheel,
-                        &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
-                        gs,
-                        &|t, s| gfx.renderer.menu_text_width(t, s),
-                    );
-                    // `MerchantScreen.postButtonClick`; the server moves the
-                    // payment in and says so.
-                    if let Some(item) = picked {
-                        use azalea_protocol::packets::game::s_select_trade::ServerboundSelectTrade;
-                        core.audio.play_ui_click();
-                        connection
-                            .packet_tx
-                            .send(ServerboundGamePacket::SelectTrade(ServerboundSelectTrade {
-                                item,
-                            }));
-                    }
-                    result
-                }
-                ContainerScreen::Mount {
-                    columns,
-                    saddle,
-                    armor,
-                    nautilus,
-                } => crate::ui::mount::build(
+                ContainerScreen::Crafter => crate::ui::crafter::build(
+                    &mut elements,
+                    sw,
+                    sh,
+                    core.input.cursor_pos(),
+                    &input,
+                    &container.slots,
+                    &container.state.data,
+                    &container.title,
+                    crate::player::is_spectator(game.player.game_mode),
+                    &game.cursor_item,
+                    gs,
+                    &|t, s| gfx.renderer.menu_text_width(t, s),
+                ),
+                ContainerScreen::Merchant => crate::ui::merchant::build(
+                    &mut elements,
+                    sw,
+                    sh,
+                    core.input.cursor_pos(),
+                    &input,
+                    &container.slots,
+                    &container.state,
+                    &container.title,
+                    &mut game.merchant,
+                    wheel,
+                    &game.cursor_item,
+                    gs,
+                    &|t, s| gfx.renderer.menu_text_width(t, s),
+                ),
+                ContainerScreen::Mount { columns, mount } => crate::ui::mount::build(
                     &mut elements,
                     sw,
                     sh,
@@ -4956,31 +4764,24 @@ pub fn update_game(
                     &input,
                     &container.slots,
                     &container.title,
-                    (columns, saddle, armor, nautilus),
+                    (columns, mount),
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                 ),
-                ContainerScreen::Loom => {
-                    let wheel = core.input.consume_menu_scroll();
-                    crate::ui::loom::build(
-                        &mut elements,
-                        sw,
-                        sh,
-                        core.input.cursor_pos(),
-                        &input,
-                        &container.slots,
-                        &container.data,
-                        &container.title,
-                        &mut game.loom,
-                        wheel,
-                        &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
-                        gs,
-                    )
-                }
+                ContainerScreen::Loom => crate::ui::loom::build(
+                    &mut elements,
+                    sw,
+                    sh,
+                    core.input.cursor_pos(),
+                    &input,
+                    &container.slots,
+                    &container.state.data,
+                    &container.title,
+                    &mut game.loom,
+                    wheel,
+                    &game.cursor_item,
+                    gs,
+                ),
                 ContainerScreen::Stonecutter => {
                     let options = crate::ui::recipe_book::stonecutter_options(
                         &game.recipe_book,
@@ -4989,7 +4790,6 @@ pub fn update_game(
                             .first()
                             .unwrap_or(&azalea_inventory::ItemStack::Empty),
                     );
-                    let wheel = core.input.consume_menu_scroll();
                     crate::ui::stonecutter::build(
                         &mut elements,
                         sw,
@@ -4997,14 +4797,12 @@ pub fn update_game(
                         core.input.cursor_pos(),
                         &input,
                         &container.slots,
-                        &container.data,
+                        &container.state.data,
                         &container.title,
                         &options,
                         &mut game.menu_list,
                         wheel,
                         &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
                         gs,
                     )
                 }
@@ -5027,11 +4825,9 @@ pub fn update_game(
                             drawn: core.preview_map_is_packed(id),
                         })
                     }),
-                    &container.data,
+                    &container.state.data,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                     &|t, s| gfx.renderer.menu_text_width(t, s),
                 ),
@@ -5044,8 +4840,6 @@ pub fn update_game(
                     &container.slots,
                     &container.title,
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                     &|t, s| gfx.renderer.menu_text_width(t, s),
                 ),
@@ -5056,14 +4850,12 @@ pub fn update_game(
                     core.input.cursor_pos(),
                     &input,
                     &container.slots,
-                    &container.data,
+                    &container.state.data,
                     &container.title,
                     container.anvil.as_ref().expect("anvil screen has state"),
                     game.player.experience_level,
                     crate::player::is_creative(game.player.game_mode),
                     &game.cursor_item,
-                    &mut game.inv_drag,
-                    &mut game.inv_last_click,
                     gs,
                     &|t, s| gfx.renderer.menu_text_width(t, s),
                 ),
@@ -5075,7 +4867,7 @@ pub fn update_game(
                         core.input.cursor_pos(),
                         &input,
                         &container.slots,
-                        &container.data,
+                        &container.state.data,
                         &container.title,
                         container
                             .enchant
@@ -5086,8 +4878,6 @@ pub fn update_game(
                         game.player.experience_level,
                         crate::player::is_creative(game.player.game_mode),
                         &game.cursor_item,
-                        &mut game.inv_drag,
-                        &mut game.inv_last_click,
                         gs,
                         &|t, s| gfx.renderer.menu_text_width(t, s),
                         &|t, s| gfx.renderer.menu_text_width_sga(t, s),
@@ -5095,28 +4885,9 @@ pub fn update_game(
                     book_preview = Some(result.book);
                     result.container
                 }
-            };
-            if let Some(button_id) = result.button {
-                use azalea_protocol::packets::game::s_container_button_click::ServerboundContainerButtonClick;
-                if container.screen == ContainerScreen::Stonecutter {
-                    core.audio
-                        .play_ui_sound("ui.stonecutter.select_recipe", 1.0, 1.0);
-                }
-                if container.screen == ContainerScreen::Loom {
-                    core.audio.play_ui_sound("ui.loom.select_pattern", 1.0, 1.0);
-                }
-                connection
-                    .packet_tx
-                    .send(ServerboundGamePacket::ContainerButtonClick(
-                        ServerboundContainerButtonClick {
-                            container_id: container.id,
-                            button_id,
-                        },
-                    ));
             }
-            (result.clicked_outside, result.ops, result.hovered)
         } else {
-            let result = crate::ui::inventory::build_inventory(
+            let (result, preview) = crate::ui::inventory::build_inventory(
                 &mut elements,
                 sw,
                 sh,
@@ -5124,24 +4895,32 @@ pub fn update_game(
                 &input,
                 &game.player.inventory,
                 &game.cursor_item,
-                &mut game.inv_drag,
-                &mut game.inv_last_click,
                 gs,
                 main_x_offset,
                 recipe_book_visible.then_some(&mut deferred_recipe_cursor),
             );
-            player_preview = Some(result.player_preview);
-            (result.clicked_outside, result.ops, result.hovered)
+            player_preview = Some(preview);
+            result
         };
 
-        if let Some((spec, _)) = recipe_context.as_ref()
-            && ops
-                .iter()
-                .filter_map(|op| op.slot_num())
-                .any(|slot| spec.crafting_slots.contains(&(slot as usize)))
-        {
-            game.recipe_book_ui
-                .crafting_slot_clicked(&mut game.recipe_book);
+        let ContainerResult {
+            mut layout,
+            hovered,
+        } = result;
+        if let (Some(layout), Some((spec, _))) = (&mut layout, recipe_context.as_ref()) {
+            layout.beside = crate::ui::recipe_book::beside(
+                &game.recipe_book_ui,
+                &game.recipe_book,
+                *spec,
+                sw,
+                sh,
+                gs,
+            );
+        }
+        // After the clicks, as `extractContents` finds the slot under the
+        // cursor.
+        if let Some(slot) = game.menu_mouse.drawn(layout, hovered) {
+            game.leave_slot(core.menu_ctx(connection), slot);
         }
 
         if let (Some((spec, _)), Some(frame)) = (recipe_context.as_ref(), recipe_frame) {
@@ -5173,89 +4952,20 @@ pub fn update_game(
             }
         }
 
-        close_inventory = clicked_outside;
-
-        let menu_id = game.open_container.as_ref().map_or(0, |c| c.id);
-        let is_bundle_slot = |game: &GameState, slot: u16| {
-            game.menu_slots()
-                .get(usize::from(slot))
-                .and_then(azalea_inventory::ItemStack::as_present)
-                .is_some_and(crate::ui::bundle::is_bundle)
-        };
-        // Vanilla `onMouseClickAction`: a shift-click or number-key swap on a
-        // bundle unselects it before the click goes out.
-        for op in &ops {
-            use azalea_inventory::operations::{ClickOperation, QuickMoveClick};
-            let slot = match op {
-                ClickOperation::QuickMove(
-                    QuickMoveClick::Left { slot } | QuickMoveClick::Right { slot },
-                ) => *slot,
-                ClickOperation::Swap(click) => click.source_slot,
-                _ => continue,
-            };
-            if is_bundle_slot(game, slot) {
-                toggle_bundle_selection(
-                    game,
-                    &connection.packet_tx,
-                    menu_id,
-                    slot,
-                    crate::ui::bundle::NO_SELECTION,
-                );
-            }
-        }
-        send_container_clicks(game, connection, &core.audio, ops);
         if lectern_done {
-            game.close_menu();
+            game.leave_menu();
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
 
-        // Vanilla `extractContents`: after the clicks, leaving a slot that
-        // holds a bundle unselects it (`onStopHovering`).
-        if let Some((menu, slot, _)) = game.bundle_hovered
-            && menu == menu_id
-            && Some(slot) != hovered
-            && is_bundle_slot(game, slot)
-        {
-            toggle_bundle_selection(
-                game,
-                &connection.packet_tx,
-                menu_id,
-                slot,
-                crate::ui::bundle::NO_SELECTION,
-            );
-        }
-        game.bundle_hovered = hovered.map(|slot| (menu_id, slot, is_bundle_slot(game, slot)));
-
-        if let Some((_, slot, true)) = game.bundle_hovered {
+        if let Some(slot) = hovered.filter(|slot| game.is_bundle_slot(*slot)) {
             let data = game.menu_slots()[usize::from(slot)]
                 .as_present()
                 .cloned()
                 .expect("a bundle slot holds a stack");
-            let shown = crate::ui::bundle::contents(&data)
-                .map_or(0, |c| crate::ui::bundle::shown_count(c.items.len()));
-            let current = game
-                .bundle_selection
-                .filter(|(m, s, _)| *m == menu_id && *s == slot)
-                .map_or(crate::ui::bundle::NO_SELECTION, |(_, _, i)| i);
-            // `BundleMouseActions.onMouseScrolled`.
-            // TODO: vanilla steps once per wheel event, scaled by
-            // `mouseWheelSensitivity`; the input layer sums a frame's events.
-            if shown > 0 && menu_scroll != (0.0, 0.0) {
-                let wheel = scroll_wheel(&mut game.bundle_scroll, menu_scroll);
-                let next = crate::ui::bundle::next_selection(wheel, current, shown);
-                if wheel != 0 && next != current {
-                    toggle_bundle_selection(game, &connection.packet_tx, menu_id, slot, next);
-                }
-            }
-            let selected = game
-                .bundle_selection
-                .filter(|(m, s, _)| *m == menu_id && *s == slot)
-                .map_or(crate::ui::bundle::NO_SELECTION, |(_, _, i)| i);
-            crate::ui::bundle::push_selected_icon(&mut elements, &data, selected);
+            crate::ui::bundle::push_selected_icon(&mut elements, &data);
             crate::ui::bundle::push_tooltip(
                 &mut elements,
                 &data,
-                selected,
                 core.input.cursor_pos(),
                 sw,
                 sh,
@@ -5325,20 +5035,21 @@ pub fn update_game(
                     set_creative_slot(game, connection, slot_num, item);
                 }
             }
-            // TODO: vanilla's client `LivingEntity.drop` also starts the local
-            // arm swing; only the packet is sent here, as for the world drop.
+            // `LivingEntity.drop` swings, before the server hears of the stack.
             crate::ui::creative_inventory::CreativeAction::DropItem(item) => {
+                game.interaction
+                    .swing_use(&connection.packet_tx, InteractionHand::MainHand);
                 drop_creative_item(game, connection, item);
-                send_use_swing(&connection.packet_tx, InteractionHand::MainHand);
             }
             crate::ui::creative_inventory::CreativeAction::DropSlot {
                 slot,
                 dropped,
                 remaining,
             } => {
-                set_creative_slot(game, connection, slot, remaining);
+                game.interaction
+                    .swing_use(&connection.packet_tx, InteractionHand::MainHand);
                 drop_creative_item(game, connection, dropped);
-                send_use_swing(&connection.packet_tx, InteractionHand::MainHand);
+                set_creative_slot(game, connection, slot, remaining);
             }
             crate::ui::creative_inventory::CreativeAction::None => {}
         }
@@ -6964,20 +6675,7 @@ pub fn update_game(
     game.last_update_phases.update_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
     crate::frame_log::add("frame", game.last_update_phases.update_ms);
 
-    // Vanilla `onClose`: `closeContainer`, then `onStopHovering`.
-    let stop_hovering = close_inventory
-        .then(|| game.bundle_hovered.filter(|(_, _, bundle)| *bundle))
-        .flatten();
-    if close_inventory {
-        game.close_menu();
-        game.close_creative_inventory();
-        core.apply_cursor_grab(&gfx.window, Some(game));
-    }
-
-    game.sync_container_close(connection);
-    if let Some((_, slot, _)) = stop_hovering {
-        send_bundle_selection(&connection.packet_tx, slot, crate::ui::bundle::NO_SELECTION);
-    }
+    game.tell_left_menu(connection);
 
     match death_action {
         DeathAction::Respawn => {
@@ -9953,6 +9651,17 @@ fn model_entity_render(
         }
         // `LeashKnotRenderer`.
         EntityKind::LeashKnot => info.body_transform = Some(flipped * unliving),
+        // `CushionRenderer`: square to the world.
+        EntityKind::Cushion => {
+            let quarters = (entity.y_rot / 90.0 + 0.5).floor();
+            info.body_transform = Some(
+                Mat4::from_rotation_y((180.0 - quarters * 90.0).to_radians())
+                    * Mat4::from_rotation_x(std::f32::consts::PI)
+                    * Mat4::from_translation(Vec3::new(0.0, -0.25, 0.0))
+                    * unliving,
+            );
+            info.variant_index = u32::from(entity.color);
+        }
         // `EvokerFangsRenderer`: nothing until the bite starts; then turned
         // a quarter from its facing, with the model root's rise and final
         // shrink (`EvokerFangsModel.setupAnim`).
@@ -12322,7 +12031,7 @@ fn darkness_scale(game_time: u64, gamma: f32, partial_tick: f32) -> f32 {
 mod tests {
     use super::{
         MAX_TICKS_PER_FRAME, MeshGate, advance_ticks, detached_distance, has_red_overlay,
-        night_vision_scale, scroll_wheel, section_bit, section_bits, tick_block_light_flicker,
+        night_vision_scale, section_bit, section_bits, tick_block_light_flicker,
     };
     use crate::app::TICK_RATE;
 
@@ -12410,21 +12119,6 @@ mod tests {
         assert_eq!(detached_distance(4.0, None), 4.0);
         assert_eq!(detached_distance(4.0, Some(8.0)), 8.0);
         assert_eq!(detached_distance(10.0, Some(8.0)), 10.0);
-    }
-
-    #[test]
-    fn scroll_wheel_matches_scroll_wheel_handler() {
-        let mut acc = (0.0, 0.0);
-        // Fractions accumulate into whole steps; vertical wins over horizontal.
-        assert_eq!(scroll_wheel(&mut acc, (0.0, 0.6)), 0);
-        assert_eq!(scroll_wheel(&mut acc, (0.0, 0.6)), 1);
-        // A sign flip drops the leftover, and horizontal steps are negated.
-        assert_eq!(scroll_wheel(&mut acc, (0.0, -1.0)), -1);
-        assert_eq!(scroll_wheel(&mut acc, (1.0, 0.0)), -1);
-        // `Math.signum(0)` is 0, so an idle axis clears its leftover.
-        let mut acc = (0.5, 0.0);
-        assert_eq!(scroll_wheel(&mut acc, (0.0, 0.0)), 0);
-        assert_eq!(acc, (0.0, 0.0));
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod entity_status;
 pub mod input;
 mod install;
 pub mod level_load;
+pub mod menu;
 pub mod phases;
 mod sniffer;
 pub mod state_slot;
@@ -472,15 +473,21 @@ impl App {
     /// The effective framerate cap, or `None` for uncapped, matching vanilla
     /// `FramerateLimitTracker`: occluded/iconified → 10, the title/menu (no
     /// world) → 60, otherwise the Max Framerate setting (uncapped at its top).
+    /// A background client stays under a cap of its own.
     fn effective_framerate_limit(&self) -> Option<u32> {
-        if self.occluded {
+        let limit = if self.occluded {
             Some(10)
         } else if !matches!(self.phase.get(), AppPhase::InGame { .. }) {
             Some(60)
         } else {
             let max = self.core.menu.max_framerate;
             (max < crate::ui::menu::MAX_FRAMERATE_UNLIMITED).then_some(max)
+        };
+        if crate::background::on() && std::env::var_os("POMME_BENCH_UNCAPPED").is_none() {
+            let max = crate::background::MAX_FPS;
+            return Some(limit.map_or(max, |limit| limit.min(max)));
         }
+        limit
     }
 }
 
@@ -879,7 +886,7 @@ impl ApplicationHandler for App {
                                             .key_bindings
                                             .matches_key(Action::Close, code) =>
                                         {
-                                            game.close_creative_inventory();
+                                            game.leave_menu();
                                             self.core
                                                 .input
                                                 .clear_action(crate::app::input::Action::OpenMenu);

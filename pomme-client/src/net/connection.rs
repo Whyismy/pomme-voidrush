@@ -400,9 +400,9 @@ async fn read_inline_registries(conn: &mut Conn) -> Result<Joined, ConnectionErr
 
     let mut registry_holder = RegistryHolder::default();
     for frame in frames {
-        match deserialize_packet::<ClientboundConfigPacket>(&mut std::io::Cursor::new(&frame)) {
+        match super::registry_wire::read_config(&frame) {
             Ok(ClientboundConfigPacket::RegistryData(p)) => {
-                registry_holder.append(p.registry_id, p.entries);
+                super::registry_wire::append(&mut registry_holder, p.registry_id, p.entries);
             }
             Ok(_) => {}
             Err(e) => skip_malformed_packet(e)?,
@@ -681,9 +681,7 @@ async fn config_sequence(
                         ) {
                             continue;
                         }
-                        match deserialize_packet::<ClientboundConfigPacket>(
-                            &mut std::io::Cursor::new(&frame),
-                        ) {
+                        match super::registry_wire::read_config(&frame) {
                             Ok(packet) => pending.push_back(packet),
                             Err(e) => skip_malformed_packet(e)?,
                         }
@@ -728,7 +726,7 @@ async fn config_sequence(
             ClientboundConfigPacket::RegistryData(p) => {
                 received_registry_data = true;
                 // The server omits the data of every entry the pack we claimed
-                // carries, so fill those in before azalea drops them.
+                // carries.
                 let entries = if selected_known_packs {
                     super::known_packs::fill_known_entries(
                         crate::version::session_protocol(),
@@ -739,7 +737,7 @@ async fn config_sequence(
                 } else {
                     p.entries
                 };
-                registry_holder.append(p.registry_id, entries);
+                super::registry_wire::append(&mut registry_holder, p.registry_id, entries);
             }
             ClientboundConfigPacket::UpdateTags(p) => {
                 // A later packet replaces an earlier one's tags per registry.
@@ -1024,7 +1022,7 @@ fn dialog_registry(
 }
 
 /// One registry's tags from an `update_tags` packet, if it has any.
-fn registry_tags(
+pub(super) fn registry_tags(
     tags: &azalea_protocol::common::tags::TagMap,
     registry: &azalea_registry::identifier::Identifier,
 ) -> Option<std::collections::HashMap<String, Vec<usize>>> {
@@ -1043,16 +1041,22 @@ fn registry_tags(
     )
 }
 
-/// Forwards the `minecraft:block` tags of an `update_tags` packet, if it has
+/// Forwards the tags of an `update_tags` packet the game goes by, where it has
 /// any.
 fn forward_tags(event_tx: &Sender<NetworkEvent>, tags: &azalea_protocol::common::tags::TagMap) {
     send_ordered(
         event_tx,
-        NetworkEvent::ItemTags(super::recipe_wire::item_tags(tags)),
+        NetworkEvent::ItemTags(super::recipe_wire::item_tags(
+            tags,
+            super::translate::active(),
+        )),
     );
     // The patterns a loom offers are a tag's.
     if let Some(patterns) = registry_tags(tags, &"minecraft:banner_pattern".into()) {
         crate::banner::set_tags(patterns);
+    }
+    if let Some(tags) = registry_tags(tags, &"minecraft:enchantment".into()) {
+        send_ordered(event_tx, NetworkEvent::EnchantmentTags(tags));
     }
     let key: azalea_registry::identifier::Identifier = "minecraft:block".into();
     let Some(tags) = tags.0.get(&key) else {
@@ -1377,7 +1381,7 @@ async fn write_outbound(
 }
 
 /// The frame one queued outbound item writes, if any.
-fn outbound_frame(
+pub(super) fn outbound_frame(
     out: Outbound,
     translation: Option<&super::translate::Translation>,
     chat: &mut ChatSender,
@@ -1385,12 +1389,15 @@ fn outbound_frame(
 ) -> Result<Option<Vec<u8>>, ConnectionError> {
     Ok(match out {
         Outbound::Packet(mut packet) => {
-            // Pomme encodes creative slots itself in vanilla's layout; a wire
-            // version with an item grammar translates that encoding.
+            // Pomme encodes creative slots itself for a version with an item
+            // grammar.
             if let ServerboundGamePacket::SetCreativeModeSlot(p) = &*packet
                 && translation.is_none_or(|t| t.translates_items())
             {
-                return Ok(Some(super::item_codec::creative_slot_frame(p)));
+                let items = super::item_codec::WireItems::of_session();
+                return Ok(Some(
+                    items.creative_slot_frame(p.slot_num as i16, &p.item_stack),
+                ));
             }
             if let Some(t) = translation {
                 t.remap_outbound(&mut packet);
@@ -1425,7 +1432,7 @@ fn outbound_frame(
 /// A custom click action for `phase`, unless the wire version predates the
 /// packet (the id translation passes appended packets through unmapped) or
 /// the action doesn't encode.
-fn custom_click_frame(
+pub(super) fn custom_click_frame(
     phase: Phase,
     id: &str,
     payload: Option<&simdnbt::owned::NbtTag>,
@@ -1443,7 +1450,7 @@ fn custom_click_frame(
         .ok()
 }
 
-fn serialize_frame<P: azalea_protocol::packets::ProtocolPacket + std::fmt::Debug>(
+pub(super) fn serialize_frame<P: azalea_protocol::packets::ProtocolPacket + std::fmt::Debug>(
     packet: &P,
 ) -> Result<Vec<u8>, ConnectionError> {
     azalea_protocol::write::serialize_packet(packet)

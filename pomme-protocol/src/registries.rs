@@ -8,10 +8,10 @@
 //! translates another version's ids into the native version's id space so
 //! the rest of the client stays single-version.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use crate::version::{EMBEDDED, NATIVE, ProtocolVersion};
+use crate::version::{EMBEDDED, LATEST, NATIVE, ProtocolVersion};
 
 /// Declares `ClientRegistry` with its `ALL` list and report keys from one
 /// table, so the variants, their order and their keys can't drift apart.
@@ -41,6 +41,7 @@ client_registries! {
     /// protogen's `CLIENT_REGISTRIES`): the ones whose numeric ids reach the
     /// client inside game packets.
     Attribute => "attribute",
+    Block => "block",
     BlockEntityType => "block_entity_type",
     CommandArgumentType => "command_argument_type",
     ConsumeEffectType => "consume_effect_type",
@@ -73,12 +74,25 @@ impl ClientRegistry {
             | ClientRegistry::ConsumeEffectType => 768,
             // Debug subscriptions arrived in 1.21.9.
             ClientRegistry::DebugSubscription => 773,
+            // Blocks are only looked up in item components, which are read
+            // from 1.21.11 on.
+            ClientRegistry::Block => 774,
             _ => 0,
         }
     }
 }
 
+/// The registries the client's own table carries on past the native version:
+/// it has a value for each entry a newer version added (`third_party/azalea`).
+const EXTENDED: [ClientRegistry; 4] = [
+    ClientRegistry::Block,
+    ClientRegistry::EntityType,
+    ClientRegistry::Item,
+    ClientRegistry::SoundEvent,
+];
+
 /// One version's ordered registry entry names (wire id == index).
+#[derive(Clone)]
 pub struct RegistryTable {
     version: ProtocolVersion,
     registries: [Vec<String>; ClientRegistry::ALL.len()],
@@ -92,9 +106,25 @@ struct TableFile {
 }
 
 impl RegistryTable {
-    /// The table for the version the client speaks natively.
+    /// The client's own ids: the version it speaks natively's, then what the
+    /// newest version added to the [`EXTENDED`] registries, in its order.
     pub fn native() -> &'static RegistryTable {
-        Self::for_protocol(NATIVE.protocol).expect("native registry table is embedded")
+        static TABLE: OnceLock<RegistryTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let table = |version: ProtocolVersion| {
+                Self::for_protocol(version.protocol).expect("embedded registry table")
+            };
+            let (mut own, newest) = (table(NATIVE).clone(), table(LATEST));
+            for reg in EXTENDED {
+                let known: HashSet<&String> = table(NATIVE).names(reg).iter().collect();
+                let added = newest
+                    .names(reg)
+                    .iter()
+                    .filter(|name| !known.contains(name));
+                own.registries[reg as usize].extend(added.cloned());
+            }
+            own
+        })
     }
 
     /// The table for a launchable protocol number, or `None` for versions
@@ -164,17 +194,23 @@ pub struct RegistryRemaps {
 
 /// Entry renames name-matching can't bridge, applied both directions
 /// (26.x renamed the chain item to iron_chain, 1.20.3 renamed the grass
-/// block/item to short_grass, 26.2 the color argument type to team_color).
+/// block/item to short_grass, 26.2 the color argument type to team_color,
+/// 26.3 the swing_animation component to attack_animation).
 const RENAMED: &[(ClientRegistry, &str, &str)] = &[
     (ClientRegistry::Item, "chain", "iron_chain"),
     (ClientRegistry::Item, "grass", "short_grass"),
     (ClientRegistry::CommandArgumentType, "color", "team_color"),
+    (
+        ClientRegistry::DataComponentType,
+        "swing_animation",
+        "attack_animation",
+    ),
 ];
 
 impl RegistryRemaps {
-    /// Remaps from `protocol`'s id space to the native version's (for
-    /// inbound packets), or `None` for versions without an embedded registry
-    /// table. For the native version itself this is an identity map.
+    /// Remaps from `protocol`'s id space to the client's own (for inbound
+    /// packets), or `None` for versions without an embedded registry table.
+    /// For the native version itself this is an identity map.
     pub fn to_native(protocol: i32) -> Option<&'static RegistryRemaps> {
         static REMAPS: [OnceLock<RegistryRemaps>; EMBEDDED.len()] =
             [const { OnceLock::new() }; EMBEDDED.len()];
@@ -183,8 +219,8 @@ impl RegistryRemaps {
         })
     }
 
-    /// Remaps from the native version's id space to `protocol`'s (for
-    /// outbound packets); the mirror of [`Self::to_native`].
+    /// Remaps from the client's own id space to `protocol`'s (for outbound
+    /// packets); the mirror of [`Self::to_native`].
     pub fn from_native(protocol: i32) -> Option<&'static RegistryRemaps> {
         static REMAPS: [OnceLock<RegistryRemaps>; EMBEDDED.len()] =
             [const { OnceLock::new() }; EMBEDDED.len()];
@@ -364,11 +400,12 @@ mod tests {
         assert_eq!(r.remap(ClientRegistry::EntityType, 32), Some(32));
         assert_eq!(r.remap(ClientRegistry::EntityType, 34), Some(33));
         assert_eq!(r.remap(ClientRegistry::EntityType, 160), Some(157));
-        assert_unmapped(r, from, ClientRegistry::EntityType, "cushion");
+        // The client's own table goes on with them where 26.2's ends.
+        assert_eq!(r.remap(ClientRegistry::EntityType, 33), Some(158));
 
         // Items diverge at poplar_planks (72).
         assert_eq!(r.remap(ClientRegistry::Item, 71), Some(71));
-        assert_unmapped(r, from, ClientRegistry::Item, "poplar_planks");
+        assert_eq!(r.remap(ClientRegistry::Item, 72), Some(1537));
         assert_eq!(r.remap(ClientRegistry::Item, 73), Some(72));
         assert_eq!(r.remap(ClientRegistry::Item, 1657), Some(1536));
 
@@ -392,9 +429,10 @@ mod tests {
             r,
             from,
             ClientRegistry::DataComponentType,
-            "attack_animation",
+            "interact_animation",
         );
         for (wire, native, name) in [
+            (40, 40, "attack_animation"),
             (42, 41, "additional_trade_cost"),
             (45, 42, "stored_enchantments"),
             (48, 46, "map_id"),
@@ -419,9 +457,9 @@ mod tests {
 
         // Four cushion sounds were inserted at 492; the other 19 are appended.
         assert_eq!(r.remap(ClientRegistry::SoundEvent, 491), Some(491));
-        assert_unmapped(r, from, ClientRegistry::SoundEvent, "entity.cushion.break");
+        assert_eq!(r.remap(ClientRegistry::SoundEvent, 492), Some(1968));
         assert_eq!(r.remap(ClientRegistry::SoundEvent, 496), Some(492));
-        assert_eq!(r.remap(ClientRegistry::SoundEvent, 1990), None);
+        assert_eq!(r.remap(ClientRegistry::SoundEvent, 1990), Some(1990));
 
         for reg in [
             ClientRegistry::Attribute,
@@ -794,10 +832,18 @@ mod tests {
     #[test]
     fn native_identity() {
         let r = RegistryRemaps::to_native(NATIVE.protocol).unwrap();
-        let names = RegistryTable::native().names(ClientRegistry::SoundEvent);
-        assert_eq!(
-            r.remap(ClientRegistry::SoundEvent, names.len() as u32 - 1),
-            Some(names.len() as u32 - 1)
-        );
+        let back = RegistryRemaps::from_native(NATIVE.protocol).unwrap();
+        for reg in ClientRegistry::ALL {
+            let vanilla = RegistryTable::for_protocol(NATIVE.protocol)
+                .unwrap()
+                .names(reg);
+            let own = RegistryTable::native().names(reg);
+            assert_eq!(own[..vanilla.len()], *vanilla);
+            assert_eq!(own.len() > vanilla.len(), EXTENDED.contains(&reg));
+            let last = vanilla.len() as u32 - 1;
+            assert_eq!(r.remap(reg, last), Some(last));
+            assert_eq!(back.remap(reg, last), Some(last));
+            assert_eq!(back.remap(reg, last + 1), None);
+        }
     }
 }

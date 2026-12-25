@@ -23,6 +23,8 @@ use pomme_protocol::scoreboard::{self, NumberFormat, ObjectiveMethod, Scoreboard
 use pomme_protocol::sound::{self, SoundPacket};
 use pomme_protocol::wire;
 
+use super::item_codec::WireItems;
+
 fn table_id(phase: Phase, dir: Direction, name: &str) -> u32 {
     PacketTable::native().id(phase, dir, name).unwrap()
 }
@@ -511,12 +513,39 @@ fn translate_and_read<P>(protocol: i32, old: Vec<u8>, name: &str, read: RawRead<
     read_native_frame(&translated, name, read)
 }
 
+/// [`translate_and_read`] for a container packet, whose stacks stay in the
+/// version's own grammar if it has one.
+fn translate_and_read_container(protocol: i32, old: Vec<u8>, name: &str) -> ContainerPacket {
+    let translated = translation_for(protocol)
+        .translate_game_frame(old.into_boxed_slice())
+        .unwrap();
+    read_native_frame(&translated, name, containers(protocol))
+}
+
+/// The container reader for a version's stacks, as `container_wire` has it.
+fn containers(
+    protocol: i32,
+) -> impl Fn(
+    &str,
+    &mut pomme_protocol::codec::Reader,
+) -> Option<pomme_protocol::codec::DecodeResult<ContainerPacket>> {
+    let items = WireItems::for_protocol(protocol);
+    move |name, r| container::read(items.codec(), name, r)
+}
+
 /// A pomme-protocol decoder (`chunk::read`, `block::read`, …).
 type RawRead<P> =
     fn(&str, &mut pomme_protocol::codec::Reader) -> Option<pomme_protocol::codec::DecodeResult<P>>;
 
 /// A native 26.2 game frame for packet `name`, decoded with `read`.
-fn read_native_frame<P>(frame: &[u8], name: &str, read: RawRead<P>) -> P {
+fn read_native_frame<P>(
+    frame: &[u8],
+    name: &str,
+    read: impl FnOnce(
+        &str,
+        &mut pomme_protocol::codec::Reader,
+    ) -> Option<pomme_protocol::codec::DecodeResult<P>>,
+) -> P {
     let mut r = pomme_protocol::codec::Reader::new(frame);
     assert_eq!(
         r.varint(),
@@ -770,7 +799,7 @@ fn remap_add_entity_26_1() {
 /// version without an item grammar a creative stack whose patch touches a
 /// shifted id is cleared wholesale outbound; unshifted components survive.
 #[test]
-fn strip_creative_components_774() {
+fn strip_creative_components_773() {
     use azalea_inventory::{DataComponentPatch, ItemStack, ItemStackData};
     use azalea_protocol::packets::game::ServerboundGamePacket;
     use azalea_protocol::packets::game::s_set_creative_mode_slot::ServerboundSetCreativeModeSlot;
@@ -790,7 +819,7 @@ fn strip_creative_components_774() {
                     component_patch: patch,
                 }),
             });
-        translation_for(774).remap_outbound(&mut packet);
+        translation_for(773).remap_outbound(&mut packet);
         let ServerboundGamePacket::SetCreativeModeSlot(p) = packet else {
             unreachable!()
         };
@@ -800,9 +829,9 @@ fn strip_creative_components_774() {
         data.component_patch
     };
 
-    // max_stack_size (id 1) is numbered the same in 1.21.11: kept.
+    // max_stack_size (id 1) is numbered the same in 1.21.10: kept.
     assert_eq!(remap(DataComponentKind::MaxStackSize).iter().count(), 1);
-    // lock (79 in 26.2, 76 in 1.21.11) is shifted: the patch is cleared.
+    // lock (79 in 26.2, 75 in 1.21.10) is shifted: the patch is cleared.
     assert_eq!(remap(DataComponentKind::Lock).iter().count(), 0);
 }
 
@@ -2157,7 +2186,7 @@ fn translate_container_set_slot_767() {
         old
     };
 
-    let read = |name, old| translate_and_read(767, old, name, container::read);
+    let read = |name, old| translate_and_read_container(767, old, name);
     assert_eq!(
         read("set_cursor_item", build(-1, 0)),
         ContainerPacket::Cursor { item: None }
@@ -2411,7 +2440,7 @@ fn translate_container_set_content_765() {
     old.push(0); // carried: empty
 
     assert_eq!(
-        translate_and_read(765, old, "container_set_content", container::read),
+        translate_and_read_container(765, old, "container_set_content"),
         ContainerPacket::Content {
             container_id: 1,
             state_id: 2,
@@ -2450,7 +2479,7 @@ fn translate_set_equipment_765() {
     old.push(0); // empty stack
 
     let ContainerPacket::Equipment { entity, slots } =
-        translate_and_read(765, old, "set_equipment", container::read)
+        translate_and_read_container(765, old, "set_equipment")
     else {
         panic!("wrong packet");
     };
@@ -2487,7 +2516,7 @@ fn translate_set_player_inventory_remaps_765() {
     let ContainerPacket::PlayerInventory {
         slot: 7,
         item: Some(item),
-    } = translate_and_read(765, old, "set_player_inventory", container::read)
+    } = translate_and_read_container(765, old, "set_player_inventory")
     else {
         panic!("wrong packet");
     };
@@ -2535,22 +2564,28 @@ fn translate_merchant_offers_765() {
     wire::write_varint(&mut old, 30); // villager xp
     old.extend_from_slice(&[1, 1]); // show progress, can restock
 
-    let ClientboundGamePacket::MerchantOffers(p) = translate_decode_and_remap(765, old) else {
+    let ContainerPacket::MerchantOffers {
+        container_id: 1,
+        offers,
+        level: 2,
+        can_restock: true,
+        ..
+    } = translate_and_read_container(765, old, "merchant_offers")
+    else {
         panic!("wrong packet");
     };
-    assert_eq!(p.container_id, 1);
-    let offer = &p.offers[0];
+    let offer = &offers[0];
     assert_eq!(offer.base_cost_a.count, 3);
-    assert_eq!(offer.base_cost_a.item, SHIFTED_ITEM_KIND);
+    assert_eq!(
+        native_item(765, offer.base_cost_a.item),
+        Some(SHIFTED_ITEM_KIND)
+    );
     assert!(offer.cost_b.is_none());
-    assert_eq!(offer.uses, 5);
-    assert_eq!(offer.max_uses, 12);
-    assert_eq!(p.villager_level, 2);
-    assert!(p.can_restock);
+    assert_eq!((offer.uses, offer.max_uses), (5, 12));
 }
 
-/// An offer whose second cost 26.2 lacks is left out, not shown cheaper;
-/// the offers around it remap and keep their order.
+/// Offers keep their order and their number, by which a trade is picked, and
+/// their items are the native ones, those 26.3 added too.
 #[test]
 fn translate_merchant_offers_777() {
     use pomme_protocol::{ClientRegistry, RegistryTable};
@@ -2598,23 +2633,29 @@ fn translate_merchant_offers_777() {
     wire::write_varint(&mut old, 30); // villager xp
     old.extend_from_slice(&[1, 1]); // show progress, can restock
 
-    let ClientboundGamePacket::MerchantOffers(p) = translate_and_decode(777, old) else {
+    let ContainerPacket::MerchantOffers { offers, level, .. } =
+        translate_and_read_container(777, old, "merchant_offers")
+    else {
         panic!("wrong packet");
     };
     use azalea_registry::builtin::ItemKind;
-    let kept: Vec<_> = p
-        .offers
+    let item = |id| native_item(777, id).unwrap();
+    let costs: Vec<_> = offers
         .iter()
-        .map(|o| (o.base_cost_a.item, o.cost_b.as_ref().map(|c| c.item)))
+        .map(|o| {
+            let second = o.cost_b.as_ref().map(|c| item(c.item));
+            (item(o.base_cost_a.item), second)
+        })
         .collect();
     assert_eq!(
-        kept,
+        costs,
         [
             (ItemKind::Diamond, None),
+            (ItemKind::Diamond, Some(ItemKind::PoplarPlanks)),
             (ItemKind::Bread, Some(ItemKind::Diamond))
         ]
     );
-    assert_eq!(p.villager_level, 2);
+    assert_eq!(level, 2);
 }
 
 /// 1.20.5 widened `update_mob_effect`'s amplifier from a byte to a varint
@@ -2788,28 +2829,15 @@ fn entity_data_item_with_components_remaps_once_777() {
     );
 }
 
-/// An item 26.2 lacks (26.3 `poplar_log`, 172) empties the stack; a walkable
-/// one keeps the entries after it.
+/// An item 26.3 added (`poplar_log`, 172) is the client's own as well, and the
+/// list carries on past its components (`damage`, 5).
 #[test]
-fn entity_data_unmapped_item_empties_777() {
-    // poplar_log (varint 172), empty patch; then index 9, int serializer, 7
-    let entries = entity_data_entries(777, &[8, 7, 1, 0xAC, 1, 0, 0, 9, 1, 7]);
-    assert!(matches!(
-        entity_data_stack(&entries[0]),
-        azalea_inventory::ItemStack::Empty
-    ));
-    assert_eq!(entries.len(), 2);
-}
-
-/// 26.3's item grammar sizes an unmapped item's components (`damage`, 5), so
-/// the stack empties and the list carries on past it.
-#[test]
-fn entity_data_unmapped_item_with_components_keeps_the_list_777() {
+fn entity_data_of_a_new_item_777() {
     let entries = entity_data_entries(777, &[8, 7, 1, 0xAC, 1, 1, 0, 3, 5, 9, 1, 7]);
-    assert!(matches!(
-        entity_data_stack(&entries[0]),
-        azalea_inventory::ItemStack::Empty
-    ));
+    assert_eq!(
+        entity_data_item(&entries[0]),
+        azalea_registry::builtin::ItemKind::PoplarLog
+    );
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[1].index, 9);
 }
@@ -2840,7 +2868,7 @@ fn translate_container_set_slot_765() {
         old
     };
 
-    let read = |name, old| translate_and_read(765, old, name, container::read);
+    let read = |name, old| translate_and_read_container(765, old, name);
     assert_eq!(
         read("set_cursor_item", build(-1, 0)),
         ContainerPacket::Cursor {
@@ -2880,120 +2908,105 @@ fn dripstone_with_size(table: &pomme_protocol::RegistryTable) -> (u32, u32, Vec<
     (item, size, stack)
 }
 
-/// [`dripstone_with_size`]'s stack in native ids, its size `medium`.
-fn native_dripstone_with_size() -> pomme_protocol::item::ItemStack {
-    let (item, size, _) = dripstone_with_size(pomme_protocol::RegistryTable::native());
-    let mut stack = pomme_protocol::item::ItemStack {
-        item,
+/// A stack in version `protocol` holding `name` with one component `value`.
+fn wire_stack(
+    protocol: i32,
+    name: &str,
+    component: &str,
+    value: &[u8],
+) -> pomme_protocol::item::ItemStack {
+    use pomme_protocol::ClientRegistry;
+
+    let table = pomme_protocol::RegistryTable::for_protocol(protocol).unwrap();
+    let component = registry_id(table, ClientRegistry::DataComponentType, component);
+    pomme_protocol::item::ItemStack {
+        item: registry_id(table, ClientRegistry::Item, name),
         count: 1,
-        patch: Default::default(),
-    };
-    stack.patch.added.push((size, [1].into()));
-    stack
+        patch: pomme_protocol::item::ComponentPatch {
+            added: vec![(component, value.into())],
+            removed: Vec::new(),
+        },
+    }
 }
 
-/// A native creative stack goes out in 26.1's item and component ids, each
-/// component value still length-prefixed (`OPTIONAL_UNTRUSTED_STREAM_CODEC`).
+/// A stack goes back into a creative slot in 26.1's item and component ids,
+/// each component value length-prefixed (`OPTIONAL_UNTRUSTED_STREAM_CODEC`),
+/// whether the server sent it or the client made it.
 #[test]
 fn translate_creative_slot_775() {
-    use pomme_protocol::RegistryTable;
+    use azalea_inventory::ItemStack;
+    use azalea_inventory::components::SalmonSize;
+    use azalea_registry::builtin::ItemKind;
 
-    let (native_item, native_size, _) = dripstone_with_size(RegistryTable::native());
-    let frame = pomme_protocol::wire::encode_set_creative_mode_slot(
-        36,
-        Some(&native_dripstone_with_size()),
-    );
-
-    let (wire_item, wire_size, wire_stack) =
-        dripstone_with_size(RegistryTable::for_protocol(775).unwrap());
-    assert_ne!((wire_item, wire_size), (native_item, native_size));
+    let (_, _, wire_stack_bytes) =
+        dripstone_with_size(pomme_protocol::RegistryTable::for_protocol(775).unwrap());
     let mut expected = Vec::new();
     wire::write_varint(
         &mut expected,
         old_id(775, Direction::Serverbound, "set_creative_mode_slot"),
     );
     expected.extend_from_slice(&36i16.to_be_bytes());
-    expected.extend_from_slice(&wire_stack);
+    expected.extend_from_slice(&wire_stack_bytes);
     expected.extend_from_slice(&[1, 1]); // value length, medium
-    assert_eq!(
-        translation_for(775).translate_outbound_game_frame(frame),
-        vec![expected]
-    );
+
+    let items = WireItems::for_protocol(775);
+    let sent = items.stack(wire_stack(775, "dripstone_block", "salmon/size", &[1]));
+    let made = ItemStack::from(ItemKind::DripstoneBlock).with_component(SalmonSize::Medium);
+    assert_eq!(sent, made);
+    for stack in [sent, made] {
+        let frame = items.creative_slot_frame(36, &stack);
+        assert_eq!(
+            translation_for(775).translate_outbound_game_frame(frame),
+            vec![expected.clone()]
+        );
+    }
 }
 
-/// The same stack inbound lands in native ids, decoded by pomme's own
-/// container reader.
+/// The stack in a slot stays in the version's own ids until it's the client's,
+/// which has it in native ones.
 #[test]
-fn translate_container_set_slot_775() {
-    use pomme_protocol::RegistryTable;
+fn translate_container_set_slot_with_a_grammar() {
+    use azalea_inventory::components::{DyedColor, SalmonSize};
+    use azalea_registry::builtin::ItemKind;
 
-    let (_, _, wire_stack) = dripstone_with_size(RegistryTable::for_protocol(775).unwrap());
-    let mut old = Vec::new();
-    wire::write_varint(
-        &mut old,
-        old_id(775, Direction::Clientbound, "container_set_slot"),
+    let read = |protocol, stack: &pomme_protocol::item::ItemStack| {
+        let mut old = Vec::new();
+        wire::write_varint(
+            &mut old,
+            old_id(protocol, Direction::Clientbound, "container_set_slot"),
+        );
+        old.extend_from_slice(&[0, 4]); // container, state id
+        old.extend_from_slice(&36i16.to_be_bytes());
+        pomme_protocol::item::write_stack(&mut old, Some(stack), false);
+        assert_eq!(
+            translate_and_read_container(protocol, old, "container_set_slot"),
+            ContainerPacket::Slot {
+                container_id: 0,
+                state_id: 4,
+                slot: 36,
+                item: Some(stack.clone())
+            }
+        );
+        let items = WireItems::for_protocol(protocol);
+        let ours = items.stack(stack.clone());
+        assert_eq!(items.wire(&ours).as_ref(), Some(stack));
+        ours
+    };
+    let salmon = read(
+        775,
+        &wire_stack(775, "dripstone_block", "salmon/size", &[1]),
     );
-    old.extend_from_slice(&[0, 4]); // container, state id
-    old.extend_from_slice(&36i16.to_be_bytes());
-    old.extend_from_slice(&wire_stack);
-    old.push(1); // medium
-
+    assert_eq!(salmon.kind(), ItemKind::DripstoneBlock);
     assert_eq!(
-        translate_and_read(775, old, "container_set_slot", container::read),
-        ContainerPacket::Slot {
-            container_id: 0,
-            state_id: 4,
-            slot: 36,
-            item: Some(native_dripstone_with_size())
-        }
+        *salmon.get_component::<SalmonSize>().unwrap(),
+        SalmonSize::Medium
     );
-}
-
-/// 26.3's item and component ids shift past 26.2's; a slot holding a dyed
-/// diamond lands in native ids, decoded by pomme's own container reader.
-#[test]
-fn translate_container_set_slot_777() {
-    use pomme_protocol::{ClientRegistry, RegistryTable};
-
-    let wire_table = RegistryTable::for_protocol(777).unwrap();
-    let native_table = RegistryTable::native();
-    let mut old = Vec::new();
-    wire::write_varint(
-        &mut old,
-        old_id(777, Direction::Clientbound, "container_set_slot"),
+    let dyed = read(
+        777,
+        &wire_stack(777, "diamond", "dyed_color", &0x123456i32.to_be_bytes()),
     );
-    old.extend_from_slice(&[0, 4]); // container, state id
-    old.extend_from_slice(&36i16.to_be_bytes());
-    old.push(1); // count
-    wire::write_varint(
-        &mut old,
-        registry_id(wire_table, ClientRegistry::Item, "diamond"),
-    );
-    old.extend_from_slice(&[1, 0]); // one added, none removed
-    wire::write_varint(
-        &mut old,
-        registry_id(wire_table, ClientRegistry::DataComponentType, "dyed_color"),
-    );
-    old.extend_from_slice(&0x123456i32.to_be_bytes());
-
-    let mut item = pomme_stack(azalea_registry::builtin::ItemKind::Diamond, 1).unwrap();
-    item.patch.added.push((
-        registry_id(
-            native_table,
-            ClientRegistry::DataComponentType,
-            "dyed_color",
-        ),
-        0x123456i32.to_be_bytes().into(),
-    ));
-    assert_eq!(
-        translate_and_read(777, old, "container_set_slot", container::read),
-        ContainerPacket::Slot {
-            container_id: 0,
-            state_id: 4,
-            slot: 36,
-            item: Some(item)
-        }
-    );
+    assert_eq!(dyed.kind(), ItemKind::Diamond);
+    assert_eq!(dyed.get_component::<DyedColor>().unwrap().rgb, 0x123456);
 }
 
 /// 765's single-NBT `registry_data` splits into per-registry frames whose
@@ -4081,7 +4094,7 @@ fn translate_container_set_content_763() {
     old.push(0); // carried: empty
 
     assert_eq!(
-        translate_and_read(763, old, "container_set_content", container::read),
+        translate_and_read_container(763, old, "container_set_content"),
         ContainerPacket::Content {
             container_id: 1,
             state_id: 2,
@@ -4741,176 +4754,8 @@ fn translate_level_particles_777() {
     }
 }
 
-/// 26.3's `update_advancements` sends each advancement's screen position
-/// after the entry rather than inside its `DisplayInfo`, and sends one even
-/// without a display.
-#[test]
-fn translate_update_advancements_774() {
-    use azalea_buf::AzBuf;
-    use azalea_inventory::{ItemStack, ItemStackData};
-    use azalea_protocol::packets::game::c_update_advancements::{
-        Advancement, AdvancementHolder, ClientboundUpdateAdvancements, DisplayInfo, FrameType,
-    };
-    use pomme_protocol::{ClientRegistry, RegistryTable};
-
-    let displayed = AdvancementHolder {
-        id: "voidrush:void/first_rush".into(),
-        value: Advancement {
-            parent_id: None,
-            display: Some(Box::new(DisplayInfo {
-                title: azalea_chat::FormattedText::default(),
-                description: azalea_chat::FormattedText::default(),
-                icon: ItemStack::Present(ItemStackData {
-                    count: 1,
-                    kind: azalea_registry::builtin::ItemKind::EnderPearl,
-                    component_patch: Default::default(),
-                }),
-                frame: FrameType::Goal,
-                show_toast: true,
-                hidden: false,
-                background: None,
-                x: 3.0,
-                y: 0.5,
-            })),
-            requirements: vec![vec!["a".into()]],
-            sends_telemetry_event: false,
-        },
-    };
-    let bare = AdvancementHolder {
-        id: "voidrush:void/second".into(),
-        value: Advancement {
-            parent_id: Some("voidrush:void/first_rush".into()),
-            display: None,
-            requirements: vec![],
-            sends_telemetry_event: true,
-        },
-    };
-    let packet = ClientboundGamePacket::UpdateAdvancements(ClientboundUpdateAdvancements {
-        reset: true,
-        added: vec![displayed.clone(), bare.clone()],
-        removed: vec![],
-        progress: Default::default(),
-        show_advancements: true,
-    });
-    let frame = azalea_protocol::write::serialize_packet(&packet).unwrap();
-
-    // The icon's item in 1.21.11's ids (count 1, no components).
-    let native_item = azalea_registry::builtin::ItemKind::EnderPearl as u32;
-    let wire_item = registry_id(
-        RegistryTable::for_protocol(774).unwrap(),
-        ClientRegistry::Item,
-        "ender_pearl",
-    );
-    let mut native_stack = vec![1];
-    wire::write_varint(&mut native_stack, native_item);
-    native_stack.extend_from_slice(&[0, 0]);
-    let mut wire_stack = vec![1];
-    wire::write_varint(&mut wire_stack, wire_item);
-    wire_stack.extend_from_slice(&[0, 0]);
-    let mut holder = Vec::new();
-    displayed.azalea_write(&mut holder).unwrap();
-    let at = holder
-        .windows(native_stack.len())
-        .position(|w| w == native_stack)
-        .unwrap();
-    holder.splice(at..at + native_stack.len(), wire_stack);
-
-    let mut old = Vec::new();
-    wire::write_varint(
-        &mut old,
-        old_id(774, Direction::Clientbound, "update_advancements"),
-    );
-    old.push(1); // reset
-    wire::write_varint(&mut old, 2);
-    old.extend_from_slice(&holder);
-    bare.azalea_write(&mut old).unwrap();
-    old.extend_from_slice(&[0, 0, 1]); // no removals, no progress, show
-
-    let translated = translation_for(774)
-        .translate_game_frame(old.into_boxed_slice())
-        .unwrap();
-    assert_eq!(&translated[..], &frame[..]);
-}
-
-#[test]
-fn translate_update_advancements_777() {
-    use azalea_buf::AzBuf;
-    use azalea_inventory::{ItemStack, ItemStackData};
-    use azalea_protocol::packets::game::c_update_advancements::{
-        Advancement, AdvancementHolder, ClientboundUpdateAdvancements, DisplayInfo, FrameType,
-    };
-
-    let displayed = AdvancementHolder {
-        id: "minecraft:story/root".into(),
-        value: Advancement {
-            parent_id: None,
-            display: Some(Box::new(DisplayInfo {
-                title: azalea_chat::FormattedText::default(),
-                description: azalea_chat::FormattedText::default(),
-                icon: ItemStack::Present(ItemStackData {
-                    count: 1,
-                    kind: azalea_registry::builtin::ItemKind::Stone,
-                    component_patch: Default::default(),
-                }),
-                frame: FrameType::Task,
-                show_toast: true,
-                hidden: false,
-                background: Some(
-                    "minecraft:textures/gui/advancements/backgrounds/stone.png".into(),
-                ),
-                x: 1.5,
-                y: -2.0,
-            })),
-            requirements: vec![vec!["a".into()]],
-            sends_telemetry_event: false,
-        },
-    };
-    let bare = AdvancementHolder {
-        id: "minecraft:story/mine_stone".into(),
-        value: Advancement {
-            parent_id: Some("minecraft:story/root".into()),
-            display: None,
-            requirements: vec![],
-            sends_telemetry_event: true,
-        },
-    };
-    let packet = ClientboundGamePacket::UpdateAdvancements(ClientboundUpdateAdvancements {
-        reset: true,
-        added: vec![displayed.clone(), bare.clone()],
-        removed: vec![],
-        progress: Default::default(),
-        show_advancements: true,
-    });
-    let frame = azalea_protocol::write::serialize_packet(&packet).unwrap();
-
-    let mut old = Vec::new();
-    wire::write_varint(
-        &mut old,
-        old_id(777, Direction::Clientbound, "update_advancements"),
-    );
-    old.push(1); // reset
-    wire::write_varint(&mut old, 2);
-    // The displayed holder ends in its one requirement (4 bytes) and the
-    // telemetry bool; the position pair precedes those in the native form.
-    let mut holder = Vec::new();
-    displayed.azalea_write(&mut holder).unwrap();
-    let (body, tail) = holder.split_at(holder.len() - 5);
-    let (display, position) = body.split_at(body.len() - 8);
-    old.extend_from_slice(display);
-    old.extend_from_slice(tail);
-    old.extend_from_slice(position);
-    bare.azalea_write(&mut old).unwrap();
-    old.extend_from_slice(&[0; 8]); // a position without a display
-    old.extend_from_slice(&[0, 0, 1]); // no removals, no progress, show
-
-    let translated = translation_for(777)
-        .translate_game_frame(old.into_boxed_slice())
-        .unwrap();
-    assert_eq!(&translated[..], &frame[..]);
-}
-
-/// 26.3 appended the `dye_color` serializer (43); an entry using it drops
-/// and the rest of the list survives.
+/// 26.3 appended the `dye_color` serializer (43), an enum's number: an entry
+/// using it arrives as an int, which this client reads it as.
 #[test]
 fn translate_entity_data_777() {
     let mut old = Vec::new();
@@ -4932,7 +4777,7 @@ fn translate_entity_data_777() {
         table_id(Phase::Game, Direction::Clientbound, "set_entity_data"),
     );
     wire::write_varint(&mut expected, 7);
-    expected.extend_from_slice(&[0, 0, 5, 1, 1, 9, 0xFF]);
+    expected.extend_from_slice(&[0, 0, 5, 12, 1, 3, 1, 1, 9, 0xFF]);
     assert_eq!(&translated[..], &expected[..]);
 }
 
@@ -5692,7 +5537,8 @@ fn sample_component(
         Int | Float => out.extend(1i32.to_be_bytes()),
         Long | Double => out.extend(1i64.to_be_bytes()),
         VarInt => out.push(1),
-        Utf(_) => out.extend([1, b'a']),
+        // An identifier, where one is asked for.
+        Utf(_) => out.extend([3, b'a', b':', b'a']),
         Uuid => out.extend([0; 16]),
         Nbt => out.extend([8, 0, 1, b'a']),
         Compound => out.extend([10, 0]),
@@ -5727,7 +5573,8 @@ fn sample_component(
             }
         }
         RegistryId(_) => out.push(1),
-        HolderSet => out.extend([2, 1]),
+        RegistryIds(_) => out.extend([1, 1]),
+        HolderSet | RegistryHolderSet(_) => out.extend([2, 1]),
         ById(arms) => {
             out.push(arms.len() as u8 - 1);
             deeper(&arms[arms.len() - 1], out);
@@ -5745,7 +5592,7 @@ fn sample_component(
         TypedComponent => out.extend([3, 1]),
         // One stone with an empty patch, count first.
         CountFirstStack | OptionalCountFirstStack => out.extend([1, 1, 0, 0]),
-        TagKey => out.extend([1, b'a']),
+        TagKey => out.extend([3, b'a', b':', b'a']),
         EitherHolder(holder) => {
             out.push(1);
             deeper(holder, out);
@@ -5753,61 +5600,167 @@ fn sample_component(
     }
 }
 
+/// [`sample_component`] of a version's component `id`, called `name`.
+fn component_samples(codec: &pomme_protocol::item::ItemCodec, id: u32, name: &str) -> Vec<Vec<u8>> {
+    use pomme_protocol::codec::Reader;
+
+    let samples = match name {
+        // NBT, of which vanilla reads one kind only.
+        "recipes" => {
+            let mut list = vec![9, 8, 0, 0, 0, 1, 0, 15];
+            list.extend(b"minecraft:stick");
+            vec![list]
+        }
+        "intangible_projectile" => vec![vec![10, 0]],
+        _ => [false, true]
+            .map(|inline| {
+                let mut value = Vec::new();
+                sample_component(codec.component_shape(id).unwrap(), inline, 0, &mut value);
+                value
+            })
+            .into(),
+    };
+    for value in &samples {
+        let mut r = Reader::new(value);
+        codec
+            .read_component(&mut r, id)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(r.remaining(), 0, "{name} sample");
+    }
+    samples
+}
+
+/// One stone with one component.
+fn stone_with(id: u32, value: &[u8]) -> pomme_protocol::item::ItemStack {
+    pomme_protocol::item::ItemStack {
+        item: 1,
+        count: 1,
+        patch: pomme_protocol::item::ComponentPatch {
+            added: vec![(id, value.into())],
+            removed: Vec::new(),
+        },
+    }
+}
+
+/// Holders azalea keeps as plain ids, so inline values can't cross.
+const PLAIN_HOLDERS: &[&str] = &[
+    "equippable",
+    "consumable",
+    "death_protection",
+    "trim",
+    "banner_patterns",
+];
+
+/// Whether there is text in a value of `shape`.
+fn holds_text(shape: &pomme_protocol::item::Shape, depth: u32) -> bool {
+    use pomme_protocol::item::Shape::*;
+
+    let within = |shape| depth < 8 && holds_text(shape, depth + 1);
+    match shape {
+        Nbt => true,
+        Optional(inner) | List(_, inner) | Ref(inner) | EitherHolder(inner) => within(inner),
+        Holder(inner) | RegistryHolder(_, inner) => within(inner),
+        Map(one, other) | Either(one, other) => within(one) || within(other),
+        Struct(fields) => fields.iter().any(|field| within(field)),
+        ById(arms) => arms.iter().any(|arm| within(arm)),
+        ByRegistry(_, arms) | ByRegistryOr(_, arms, _) => arms.iter().any(|(_, arm)| within(arm)),
+        _ => false,
+    }
+}
+
 /// Every component pomme hands to azalea must read back to exactly its
-/// vanilla span; a shared-layout claim that's wrong fails here.
+/// vanilla span; a shared-layout claim that's wrong fails here. What azalea
+/// holds then goes out the way vanilla writes it, but for plain text inside a
+/// component: as a compound, which vanilla reads like the string it writes.
 #[test]
 fn azalea_reads_every_kept_component_exactly() {
+    use azalea_registry::Registry;
+    use azalea_registry::builtin::DataComponentKind;
     use pomme_protocol::ClientRegistry;
-    use pomme_protocol::codec::Reader;
     use pomme_protocol::item::ItemCodec;
 
-    use super::item_codec::{DROPPED, transcode_to_azalea};
+    use super::item_codec::{DROPPED, to_azalea};
 
-    // Holders azalea keeps as plain ids, so inline values can't cross.
-    const PLAIN_HOLDERS: &[&str] = &[
-        "equippable",
-        "consumable",
-        "death_protection",
-        "trim",
-        "banner_patterns",
-    ];
-    // Dropped for wrong values rather than a wrong layout.
-    const SAME_BYTES: &[&str] = &[
-        "block_entity_data",
-        "tropical_fish/pattern",
-        "rabbit/variant",
-    ];
+    // Conditions on a placed block's components, which azalea has none of.
+    const LOSSY: &[&str] = &["can_place_on", "can_break"];
+    const TEXTS: &[&str] = &["custom_name", "item_name", "lore"];
 
     let codec = ItemCodec::native();
+    let native = WireItems::for_protocol(pomme_protocol::version::NATIVE.protocol);
     let names = codec.registries().names(ClientRegistry::DataComponentType);
-    for (id, name) in names.iter().enumerate() {
+    for (id, name) in (0..).zip(names) {
         let name = name.as_str();
-        let shape = codec.component_shape(id as u32).unwrap();
-        let mut reads = Vec::new();
-        for inline in [false, true] {
-            let mut value = Vec::new();
-            sample_component(shape, inline, 0, &mut value);
-            let mut r = Reader::new(&value);
-            codec
-                .read_component(&mut r, id as u32)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(r.remaining(), 0, "{name} sample");
-            if !(inline && PLAIN_HOLDERS.contains(&name)) {
-                reads.push(transcode_to_azalea(id as u32, &value).is_some());
+        let kind = DataComponentKind::from_u32(id).unwrap();
+        for (sample, value) in component_samples(codec, id, name).iter().enumerate() {
+            if sample == 1 && PLAIN_HOLDERS.contains(&name) {
+                continue;
+            }
+            let stack = stone_with(id, value);
+            let ours = to_azalea(&stack);
+            assert_eq!(
+                ours.component_patch().has_kind(kind),
+                !DROPPED.contains(&name),
+                "whether {name} reads through azalea"
+            );
+            if DROPPED.contains(&name) || LOSSY.contains(&name) {
+                continue;
+            }
+            let wire = native.wire(&ours);
+            if TEXTS.contains(&name) || !holds_text(codec.component_shape(id).unwrap(), 0) {
+                assert_eq!(wire, Some(stack), "{name}");
+            } else {
+                assert_eq!(to_azalea(&wire.unwrap()), ours, "{name}");
             }
         }
-        if !DROPPED.contains(&name) {
-            assert!(
-                reads.iter().all(|&r| r),
-                "{name} doesn't read through azalea"
-            );
-        } else if !SAME_BYTES.contains(&name) {
-            assert!(
-                !reads.iter().all(|&r| r),
-                "{name} reads fine; no need to drop it"
-            );
+    }
+}
+
+/// Whatever the client can hold of a stack, it tells the server of it as the
+/// server did, on each version with an item grammar.
+#[test]
+fn stacks_go_back_as_they_came() {
+    use pomme_protocol::ClientRegistry;
+
+    for protocol in [774, 775, 776, 777] {
+        let items = WireItems::for_protocol(protocol);
+        let names = items
+            .codec()
+            .registries()
+            .names(ClientRegistry::DataComponentType);
+        for (id, name) in (0..).zip(names) {
+            for value in component_samples(items.codec(), id, name) {
+                let mut stack = stone_with(id, &value);
+                // One the item is without, too.
+                stack.patch.removed.push((id + 1) % names.len() as u32);
+                let ours = items.stack(stack.clone());
+                assert_eq!(ours.count(), 1);
+                assert_eq!(items.wire(&ours), Some(stack), "{protocol} {name}");
+            }
         }
     }
+}
+
+/// pomme's table of the client's own ids and azalea's enums number everything
+/// alike, what 26.3 added too.
+#[test]
+fn native_ids_match_azalea() {
+    use azalea_registry::Registry;
+    use azalea_registry::builtin::{BlockKind, DataComponentKind, EntityKind, ItemKind};
+    use pomme_protocol::{ClientRegistry, RegistryTable};
+
+    fn check<T: Registry + std::fmt::Display>(registry: ClientRegistry) {
+        let names = RegistryTable::native().names(registry);
+        for (id, name) in (0..).zip(names) {
+            let kind = T::from_u32(id).unwrap_or_else(|| panic!("no {registry:?} {name}"));
+            assert_eq!(kind.to_string(), format!("minecraft:{name}"));
+        }
+        assert!(T::from_u32(names.len() as u32).is_none(), "{registry:?}");
+    }
+    check::<BlockKind>(ClientRegistry::Block);
+    check::<ItemKind>(ClientRegistry::Item);
+    check::<EntityKind>(ClientRegistry::EntityType);
+    check::<SoundEvent>(ClientRegistry::SoundEvent);
+    check::<DataComponentKind>(ClientRegistry::DataComponentType);
 }
 
 /// A game frame: the native packet id, then `payload`.
@@ -5972,7 +5925,7 @@ fn advancements_match_azalea() {
     else {
         panic!("azalea reads the frame");
     };
-    let ours = super::advancement_wire::read_update(&p).unwrap();
+    let ours = super::advancement_wire::read_update(&p, 776).unwrap();
 
     assert_eq!(ours.reset, azalea.reset);
     assert_eq!(ours.show_advancements, azalea.show_advancements);
@@ -6504,7 +6457,14 @@ fn player_packets_match_azalea() {
 }
 
 /// `packet` as azalea encodes it, decoded by pomme's `read` for `name`.
-fn decode_azalea<P>(name: &str, packet: ClientboundGamePacket, read: RawRead<P>) -> P {
+fn decode_azalea<P>(
+    name: &str,
+    packet: ClientboundGamePacket,
+    read: impl FnOnce(
+        &str,
+        &mut pomme_protocol::codec::Reader,
+    ) -> Option<pomme_protocol::codec::DecodeResult<P>>,
+) -> P {
     read_native_frame(
         &azalea_protocol::write::serialize_packet(&packet).unwrap(),
         name,
@@ -6757,7 +6717,8 @@ fn container_packets_match_azalea() {
     use azalea_registry::Registry;
     use azalea_registry::builtin::{ItemKind, MenuKind};
 
-    let decode = |name, packet| decode_azalea(name, packet, container::read);
+    let native = pomme_protocol::version::NATIVE.protocol;
+    let decode = |name, packet| decode_azalea(name, packet, containers(native));
     let azalea_stack = |kind, count| {
         ItemStack::Present(ItemStackData {
             kind,

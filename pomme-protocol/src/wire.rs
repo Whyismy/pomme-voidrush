@@ -234,6 +234,103 @@ pub fn encode_set_creative_mode_slot(slot: i16, stack: Option<&crate::item::Item
     buf
 }
 
+/// `HashedStack.ActualItem`: a stack as a click tells the server of it, with a
+/// checksum in place of each component's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashedItem {
+    pub item: u32,
+    pub count: i32,
+    pub added: Vec<(u32, u32)>,
+    pub removed: Vec<u32>,
+}
+
+/// `ServerboundContainerClickPacket`: a click in a menu and what the client
+/// expects of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerClick {
+    pub container_id: i32,
+    pub state_id: u32,
+    pub slot: i16,
+    pub button: u8,
+    /// A `ContainerInput` id.
+    pub input: u32,
+    /// The slots whose stacks changed.
+    pub changed: Vec<(u16, Option<HashedItem>)>,
+    /// What the cursor holds now.
+    pub carried: Option<HashedItem>,
+}
+
+pub fn encode_container_click(click: &ContainerClick) -> Vec<u8> {
+    fn write_item(buf: &mut Vec<u8>, item: Option<&HashedItem>) {
+        buf.push(item.is_some() as u8);
+        let Some(item) = item else { return };
+        write_varint(buf, item.item);
+        write_varint(buf, item.count as u32);
+        write_varint(buf, item.added.len() as u32);
+        for (id, hash) in &item.added {
+            write_varint(buf, *id);
+            buf.extend(hash.to_be_bytes());
+        }
+        write_varint(buf, item.removed.len() as u32);
+        for id in &item.removed {
+            write_varint(buf, *id);
+        }
+    }
+    let mut buf = Vec::new();
+    write_varint(&mut buf, game_serverbound_id("container_click"));
+    write_varint(&mut buf, click.container_id as u32);
+    write_varint(&mut buf, click.state_id);
+    buf.extend(click.slot.to_be_bytes());
+    buf.push(click.button);
+    write_varint(&mut buf, click.input);
+    write_varint(&mut buf, click.changed.len() as u32);
+    for slot in map_order(click.changed.iter().map(|(slot, _)| *slot)) {
+        let changed = click.changed.iter().find(|(changed, _)| *changed == slot);
+        buf.extend(slot.to_be_bytes());
+        write_item(&mut buf, changed.and_then(|(_, item)| item.as_ref()));
+    }
+    write_item(&mut buf, click.carried.as_ref());
+    buf
+}
+
+/// The order `Int2ObjectOpenHashMap`, which vanilla collects the changed slots
+/// in from the first to the last, hands `slots` out in.
+fn map_order(slots: impl Iterator<Item = u16>) -> Vec<u16> {
+    /// The empty place `slot` goes to in a table of a power of two places.
+    fn place(table: &[Option<u16>], slot: u16) -> usize {
+        let mask = table.len() - 1;
+        let hash = u32::from(slot).wrapping_mul(0x9E37_79B9);
+        let mut at = (hash ^ (hash >> 16)) as usize & mask;
+        while table[at].is_some() {
+            at = (at + 1) & mask;
+        }
+        at
+    }
+    let mut slots: Vec<u16> = slots.collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut table: Vec<Option<u16>> = vec![None; 32];
+    for (taken, &slot) in slots.iter().enumerate() {
+        // Zero has a place of its own.
+        if slot != 0 {
+            let at = place(&table, slot);
+            table[at] = Some(slot);
+        }
+        if taken >= table.len() / 4 * 3 {
+            let mut larger = vec![None; table.len() * 2];
+            for slot in table.iter().rev().flatten() {
+                let at = place(&larger, *slot);
+                larger[at] = Some(*slot);
+            }
+            table = larger;
+        }
+    }
+    let zero = slots.first().copied().filter(|slot| *slot == 0);
+    zero.into_iter()
+        .chain(table.into_iter().rev().flatten())
+        .collect()
+}
+
 /// Reads one varint, advancing `pos`; `None` on truncation or overlong data.
 pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let mut v = 0u32;
@@ -401,6 +498,69 @@ mod tests {
             [0x2e, 2, 1, 0]
         );
         assert_eq!(encode_recipe_book_seen_recipe(300), [0x2f, 0xac, 0x02]);
+    }
+
+    #[test]
+    fn container_click_packet_layout() {
+        let sword = HashedItem {
+            item: 200,
+            count: 1,
+            added: vec![(3, 0x0102_0304)],
+            removed: vec![9],
+        };
+        let click = ContainerClick {
+            container_id: 2,
+            state_id: 300,
+            slot: -999,
+            button: 1,
+            input: 4,
+            changed: vec![(5, Some(sword.clone())), (37, None)],
+            carried: Some(sword),
+        };
+        let sword = [1, 0xC8, 1, 1, 1, 3, 1, 2, 3, 4, 1, 9];
+        let mut expected = Vec::new();
+        write_varint(&mut expected, game_serverbound_id("container_click"));
+        expected.extend([2, 0xAC, 2, 0xFC, 0x19, 1, 4, 2]);
+        expected.extend([0, 37, 0]);
+        expected.extend([0, 5]);
+        expected.extend(sword);
+        expected.extend(sword);
+        assert_eq!(encode_container_click(&click), expected);
+    }
+
+    /// Printed by fastutil 8.5.18, 26.3's, whose maps go like 1.21.11's
+    /// 8.5.15.
+    #[test]
+    fn changed_slots_go_in_the_order_of_vanillas_map() {
+        let order = |slots: std::ops::Range<u16>| map_order(slots.into_iter());
+        assert_eq!(map_order([0].into_iter()), [0]);
+        assert_eq!(map_order([36, 9].into_iter()), [9, 36]);
+        assert_eq!(order(0..5), [0, 2, 4, 1, 3]);
+        assert_eq!(
+            map_order([5, 10, 37, 44, 45].into_iter()),
+            [37, 10, 5, 45, 44]
+        );
+        assert_eq!(
+            map_order([1, 17, 33, 49, 65].into_iter()),
+            [33, 49, 1, 65, 17]
+        );
+        assert_eq!(
+            order(9..36),
+            [
+                33, 29, 25, 12, 13, 9, 30, 28, 24, 18, 26, 16, 17, 19, 23, 20, 22, 21, 35, 27, 15,
+                14, 10, 11, 31, 32, 34
+            ]
+        );
+        assert_eq!(
+            order(0..90),
+            [
+                0, 33, 58, 25, 50, 49, 75, 74, 8, 9, 67, 65, 57, 24, 59, 26, 16, 17, 23, 18, 35,
+                60, 39, 56, 27, 47, 51, 48, 55, 52, 31, 32, 34, 36, 38, 46, 40, 41, 45, 44, 42, 43,
+                70, 29, 78, 4, 37, 54, 12, 13, 71, 53, 69, 61, 30, 28, 63, 19, 62, 21, 22, 20, 64,
+                89, 2, 88, 6, 87, 68, 15, 14, 85, 76, 73, 72, 11, 10, 84, 1, 3, 83, 7, 77, 79, 5,
+                82, 80, 86, 81, 66
+            ]
+        );
     }
 
     #[test]

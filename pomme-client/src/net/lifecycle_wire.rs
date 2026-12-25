@@ -380,6 +380,12 @@ fn spawn_events(
             ),
         },
     );
+    send_ordered(
+        event_tx,
+        NetworkEvent::PortalCooldown {
+            ticks: spawn.portal_cooldown,
+        },
+    );
 }
 
 const WORLD_CLOCK: &str = "minecraft:world_clock";

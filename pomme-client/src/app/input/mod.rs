@@ -14,6 +14,7 @@ use self::touch::{TouchControls, TouchLayout, TouchOutput};
 use crate::app::TICK_RATE_MS;
 use crate::app::phases::AppPhase;
 use crate::app::state_slot::StateSlot;
+use crate::ui::container_mouse::MenuEvent;
 
 pub mod action;
 
@@ -106,6 +107,8 @@ pub struct InputState {
     // ended on the preceding frame (notably F3's release-triggered shortcut).
     binding_keys_down: HashSet<KeyCode>,
     binding_gamepad_buttons_down: HashSet<(gilrs::GamepadId, Button)>,
+    /// What a menu's screen goes by, in order, until a frame takes it.
+    menu_events: Vec<MenuEvent>,
     enter_pressed: bool,
     escape_pressed: bool,
     tab_pressed: bool,
@@ -230,6 +233,7 @@ impl InputState {
             down_pressed: false,
             page_up_pressed: false,
             page_down_pressed: false,
+            menu_events: Vec::new(),
             gamepad_manager,
             weak_rumble_effect: weak_effect,
             strong_rumble_effect: strong_effect,
@@ -253,6 +257,10 @@ impl InputState {
             .tick(std::time::Instant::now(), phase.get().world_has_pointer());
         self.apply_touch(held);
 
+        // Only a game has menus.
+        if !matches!(phase.get(), AppPhase::InGame { .. }) {
+            self.menu_events.clear();
+        }
         if self.binding_capture {
             return false;
         }
@@ -270,16 +278,12 @@ impl InputState {
                 // A dialog (or the confirm screen over it) is a screen, and
                 // vanilla runs no key mapping while one is up.
                 if self.action_just_pressed(Action::ToggleInventory) && !game.dialog_open() {
-                    if game.creative_inventory_open
-                        || game.open_container.is_some()
-                        || game.inventory_open
-                    {
-                        game.close_inventory();
+                    if game.menu_is_up() {
+                        game.leave_menu();
                         should_apply_cursor_grab = true;
                     } else if !game.paused
                         && !game.dead
                         && !game.death_screen_open
-                        && game.player.game_mode != 3
                         && !game.chat.is_open()
                         && game.game_mode_switcher.is_none()
                         && game.sign_edit.is_none()
@@ -375,7 +379,7 @@ impl InputState {
                                 .recipe_book_ui
                                 .close_for_escape(&mut game.recipe_book, &connection.packet_tx)
                             {
-                                game.close_menu();
+                                game.leave_menu();
                             }
                         } else if game.paused {
                             // Step back through the benchmark sub-screens; close
@@ -402,7 +406,7 @@ impl InputState {
                         && !game.death_screen_open
                         && (game.inventory_open || game.open_container.is_some())
                     {
-                        game.close_menu();
+                        game.leave_menu();
                         should_apply_cursor_grab = true;
                     }
 
@@ -524,6 +528,7 @@ impl InputState {
 
         if let gilrs::EventType::ButtonPressed(button, _) = event.event {
             self.gamepad_buttons_just_pressed.insert((event.id, button));
+            self.menu_key(InputKey::Controller(button));
         }
 
         let (button, pressed) = match event.event {
@@ -554,6 +559,16 @@ impl InputState {
                 _ => {}
             }
         }
+    }
+
+    fn menu_key(&mut self, input: InputKey) {
+        let ctrl = self.ctrl_held();
+        self.menu_events.push(MenuEvent::Key { input, ctrl });
+    }
+
+    /// What came in for a menu's screen since the last frame, in order.
+    pub fn take_menu_events(&mut self) -> Vec<MenuEvent> {
+        std::mem::take(&mut self.menu_events)
     }
 
     /// Every action bound to `input`: vanilla `KeyMapping.click` and `set`
@@ -884,6 +899,7 @@ impl InputState {
             ElementState::Pressed => {
                 self.pressed.insert(code);
                 self.just_pressed.insert(code);
+                self.menu_key(InputKey::Keyboard(code));
                 let actions = self.bound_actions(InputKey::Keyboard(code));
                 // Vanilla `handleKeybinds` visits slots in order: the last
                 // selects, and in spectator each one reaches the menu.
@@ -951,6 +967,7 @@ impl InputState {
             self.just_pressed.clear();
             self.mouse_buttons_just_pressed.clear();
             self.gamepad_buttons_just_pressed.clear();
+            self.menu_events.clear();
             self.text_events.clear();
             self.enter_pressed = false;
             self.escape_pressed = false;
@@ -1075,6 +1092,7 @@ impl InputState {
     pub fn on_menu_scroll_xy(&mut self, x: f32, y: f32) {
         self.menu_scroll_x += x;
         self.menu_scroll += y;
+        self.menu_events.push(MenuEvent::Scroll { x, y });
     }
 
     pub fn enter_pressed(&mut self) -> bool {
@@ -1237,11 +1255,20 @@ impl InputState {
             ElementState::Released => false,
         };
 
+        let (at, shift) = (self.cursor_pos, self.shift_held());
         if was_pressed {
             self.mouse_buttons_down.insert(button);
             self.mouse_buttons_just_pressed.insert(button);
+            self.menu_events.push(MenuEvent::Press {
+                button,
+                at,
+                shift,
+                time: std::time::Instant::now(),
+            });
         } else {
             self.mouse_buttons_down.remove(&button);
+            self.menu_events
+                .push(MenuEvent::Release { button, at, shift });
         }
         match button {
             MouseButton::Left => self.left_click.set(was_pressed),
@@ -1314,7 +1341,7 @@ fn key_code_of(physical: &PhysicalKey, logical: &Key) -> Option<KeyCode> {
 }
 
 /// The hotbar actions, slot 0 first.
-const HOTBAR_SLOTS: [Action; 9] = [
+pub(crate) const HOTBAR_SLOTS: [Action; 9] = [
     Action::Hotbar1,
     Action::Hotbar2,
     Action::Hotbar3,

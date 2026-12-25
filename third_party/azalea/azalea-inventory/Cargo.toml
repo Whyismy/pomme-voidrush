@@ -1,0 +1,20 @@
+[package]
+name = "azalea-inventory"
+description = "Representations of various inventory data structures in Minecraft."
+version = "0.16.0+mc26.2"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/azalea-rs/azalea"
+
+[dependencies]
+azalea-auth = { version = "0.16.0", default-features = false }
+azalea-buf = { version = "0.16.0", default-features = false }
+azalea-chat = { version = "0.16.0", default-features = false, features = ["azalea-buf"] }
+azalea-core = { version = "0.16.0", default-features = false, features = ["serde"] }
+azalea-inventory-macros = { version = "0.16.0", default-features = false }
+azalea-registry = { version = "0.16.0", default-features = false, features = ["serde"] }
+indexmap = "2.14.0"
+serde = "1.0.228"
+simdnbt = "0.10.0"
+tracing = "0.1.44"
+uuid = "1.23.1"

@@ -1,15 +1,10 @@
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
-use azalea_inventory::operations::ClickOperation;
 
 use super::common::SLOT_STRIDE;
 use super::container::{
-    ContainerInput, DragState, Panel, SlotCtx, push_cursor_stack, push_panel_offset,
-    resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_cursor_stack, push_panel_offset,
 };
 use crate::player::inventory::{self, Inventory};
-use crate::player::menu_click::ContainerKind;
 use crate::renderer::PlayerPreview;
 use crate::renderer::pipelines::entity_renderer::armor_render_infos;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
@@ -28,15 +23,6 @@ const ARMOR_EMPTY_SPRITES: [SpriteId; 4] = [
     SpriteId::EmptyLeggings,
     SpriteId::EmptyBoots,
 ];
-
-pub struct InventoryResult {
-    pub clicked_outside: bool,
-    /// Container-click operations to send this frame (usually 0-1; a drag
-    /// release emits a start/add.../end sequence).
-    pub ops: Vec<ClickOperation>,
-    pub player_preview: PlayerPreview,
-    pub hovered: Option<u16>,
-}
 
 /// Vanilla `InventoryScreen.extractBackground`: the panel and the player
 /// model, all a narrow screen shows behind the open recipe book.
@@ -82,27 +68,17 @@ pub fn build_inventory(
     input: &ContainerInput,
     inventory: &Inventory,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     x_offset: f32,
     deferred_cursor: Option<&mut ItemStack>,
-) -> InventoryResult {
+) -> (ContainerResult, PlayerPreview) {
     let (panel, player_preview) = push_inventory_background(
         elements, screen_w, screen_h, gs, x_offset, cursor, inventory,
     );
     panel.label(elements, 97.0, 6.0, "Crafting");
 
     let slots = inventory.slots();
-    let mut ctx = SlotCtx::new(
-        elements,
-        &panel,
-        cursor,
-        ContainerKind::Player,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &panel, cursor, input);
 
     ctx.player_rows(slots, SLOT_MAIN_BASE, SLOT_HOTBAR_BASE, 84.0);
 
@@ -146,7 +122,7 @@ pub fn build_inventory(
         SLOT_OFFHAND,
     );
 
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
 
     if let Some(out) = deferred_cursor {
         *out = shown_cursor;
@@ -154,22 +130,5 @@ pub fn build_inventory(
         push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
     }
 
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        ContainerKind::Player,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-
-    InventoryResult {
-        clicked_outside,
-        ops,
-        hovered,
-        player_preview,
-    }
+    (result, player_preview)
 }

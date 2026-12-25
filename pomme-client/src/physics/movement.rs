@@ -158,7 +158,7 @@ pub fn tick(
         && !toggled_flight
         && !player.was_jump_pressed
         && !on_climbable(player, world.chunks, world.block_state_table, tags)
-        && try_to_start_fall_flying(player, is_passenger)
+        && try_to_start_fall_flying(player, is_passenger, input.selected_slot())
     {
         player.start_fall_flying = true;
     }
@@ -308,9 +308,9 @@ fn apply_living_immobility(
 
 /// Vanilla `Player.tryToStartFallFlying`: gliding starts if it can, out of
 /// water, and from 26.3 on out of lava.
-fn try_to_start_fall_flying(player: &mut LocalPlayer, is_passenger: bool) -> bool {
+fn try_to_start_fall_flying(player: &mut LocalPlayer, is_passenger: bool, selected: u8) -> bool {
     let in_liquid = player.in_water || player.in_lava && crate::version::session_protocol() >= 777;
-    if player.fall_flying || !can_glide(player, is_passenger) || in_liquid {
+    if player.fall_flying || !can_glide(player, is_passenger, selected) || in_liquid {
         return false;
     }
     player.fall_flying = true;
@@ -318,9 +318,9 @@ fn try_to_start_fall_flying(player: &mut LocalPlayer, is_passenger: bool) -> boo
 }
 
 /// Vanilla `Player.canGlide`: in the air, not flying or riding or
-/// levitating, and wearing a glider that has a use left.
-// TODO: a glider held in a hand whose `equippable` slot is that hand.
-fn can_glide(player: &LocalPlayer, is_passenger: bool) -> bool {
+/// levitating, and wearing a glider that has a use left, or holding one whose
+/// `equippable` slot is that hand.
+fn can_glide(player: &LocalPlayer, is_passenger: bool, selected: u8) -> bool {
     use azalea_inventory::components::EquipmentSlot;
     if player.flying
         || player.on_ground
@@ -329,22 +329,21 @@ fn can_glide(player: &LocalPlayer, is_passenger: bool) -> bool {
     {
         return false;
     }
-    let slots = [
-        EquipmentSlot::Head,
-        EquipmentSlot::Chest,
-        EquipmentSlot::Legs,
+    [
+        EquipmentSlot::Mainhand,
+        EquipmentSlot::Offhand,
         EquipmentSlot::Feet,
-    ];
-    player
-        .inventory
-        .armor_slots()
-        .iter()
-        .zip(slots)
-        .any(|(stack, slot)| {
-            stack
-                .as_present()
-                .is_some_and(|stack| crate::player::inventory::can_glide_using(stack, slot))
-        })
+        EquipmentSlot::Legs,
+        EquipmentSlot::Chest,
+        EquipmentSlot::Head,
+    ]
+    .into_iter()
+    .any(|slot| {
+        player
+            .inventory
+            .equipped(slot, selected)
+            .is_some_and(|stack| crate::player::inventory::can_glide_using(stack, slot))
+    })
 }
 
 /// Vanilla `Entity.calculateViewVector`: where a look (degrees) points.
@@ -2121,6 +2120,20 @@ fn move_by_piston(player: &mut LocalPlayer, mv: PistonMove<'_>, delta: DVec3) {
         return;
     }
     move_by_itself(player, mv.world, mv.descending, delta);
+}
+
+/// Vanilla `Entity.move` by the lid of a shulker, or of its box
+/// (`MoverType.SHULKER`).
+pub fn push_by_lid(player: &mut LocalPlayer, world: CollisionWorld<'_>, mut delta: DVec3) {
+    if is_spectator(player.game_mode) {
+        return;
+    }
+    if player.stuck_speed.length_squared() > 1.0e-7 {
+        delta *= player.stuck_speed;
+        player.stuck_speed = DVec3::ZERO;
+        *player.velocity = DVec3::ZERO;
+    }
+    move_by_itself(player, world, player.was_shift_pressed, delta);
 }
 
 /// Vanilla `Entity.move` by `delta`, whatever the player's own speed.

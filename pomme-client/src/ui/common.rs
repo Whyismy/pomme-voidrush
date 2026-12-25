@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     fn bundle(items: Vec<ItemStack>) -> ItemStackData {
-        present(ItemStack::new(ItemKind::Bundle, 1).with_component(BundleContents { items }))
+        present(ItemStack::new(ItemKind::Bundle, 1).with_component(BundleContents::new(items)))
     }
 
     #[test]

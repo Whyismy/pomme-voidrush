@@ -4,12 +4,11 @@ use std::sync::LazyLock;
 
 use azalea_inventory::ItemStackData;
 use azalea_inventory::components::{CustomData, Tool as WireTool};
+use azalea_registry::HolderSet;
 use azalea_registry::builtin::{BlockKind, DataComponentKind, ItemKind};
 use azalea_registry::identifier::Identifier;
-use azalea_registry::{HolderSet, Registry};
-use pomme_protocol::version::NATIVE;
 
-use crate::world::block::{BlockStateTable, BlockTags};
+use crate::world::block::BlockTags;
 
 /// First protocol whose shears use the `shears_*_breaking_speed` tags (26.2).
 const SHEARS_SPEED_TAGS_PROTOCOL: i32 = 776;
@@ -355,37 +354,22 @@ fn block_name(kind: BlockKind) -> String {
         .to_owned()
 }
 
-fn wire_blocks(blocks: &HolderSet<BlockKind, Identifier>, protocol: i32) -> ToolBlocks {
+fn wire_blocks(blocks: &HolderSet<BlockKind, Identifier>) -> ToolBlocks {
     match blocks {
-        HolderSet::Direct { contents } => ToolBlocks::Direct(
-            contents
-                .iter()
-                .copied()
-                .map(|kind| {
-                    if protocol == NATIVE.protocol {
-                        block_name(kind)
-                    } else {
-                        // azalea decoded the raw id as a native BlockKind;
-                        // map it through that protocol's block registry.
-                        BlockStateTable::for_protocol(protocol)
-                            .registry_name(kind.to_u32())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| block_name(kind))
-                    }
-                })
-                .collect(),
-        ),
+        HolderSet::Direct { contents } => {
+            ToolBlocks::Direct(contents.iter().copied().map(block_name).collect())
+        }
         HolderSet::Named { key, .. } => ToolBlocks::Tag(key.to_string()),
     }
 }
 
-fn from_wire(tool: &WireTool, protocol: i32) -> Tool {
+fn from_wire(tool: &WireTool) -> Tool {
     Tool {
         rules: tool
             .rules
             .iter()
             .map(|rule| ToolRule {
-                blocks: wire_blocks(&rule.blocks, protocol),
+                blocks: wire_blocks(&rule.blocks),
                 speed: rule.speed,
                 correct_for_drops: rule.correct_for_drops,
             })
@@ -412,7 +396,7 @@ pub fn stack_tool(stack: &ItemStackData, protocol: i32) -> Option<Cow<'static, T
             return stack
                 .component_patch
                 .get::<WireTool>()
-                .map(|tool| Cow::Owned(from_wire(tool, protocol)));
+                .map(|tool| Cow::Owned(from_wire(tool)));
         }
     }
 
@@ -422,8 +406,12 @@ pub fn stack_tool(stack: &ItemStackData, protocol: i32) -> Option<Cow<'static, T
 #[cfg(test)]
 mod tests {
     use azalea_inventory::components::{DataComponentUnion, ToolRule as WireToolRule};
+    use pomme_protocol::ClientRegistry;
+    use pomme_protocol::version::NATIVE;
+    use pomme_protocol::wire::write_varint;
 
     use super::*;
+    use crate::world::block::BlockStateTable;
 
     fn test_tags() -> BlockTags {
         crate::world::block::block_tags_for_test(
@@ -627,40 +615,41 @@ mod tests {
         assert!(stack_tool(&stack, 766).is_none());
     }
 
+    /// A rule's blocks come by the server's own numbers.
     #[test]
-    fn direct_holder_ids_use_the_negotiated_block_registry() {
-        let raw_old_id = 998u32;
-        assert_eq!(
-            BlockStateTable::for_protocol(775).registry_name(raw_old_id),
-            Some("calcite")
-        );
-        let latest_interpretation = BlockKind::from_u32(raw_old_id).expect("latest block id");
-        assert_eq!(block_name(latest_interpretation), "sulfur");
+    fn a_rules_blocks_are_the_ones_the_server_named() {
+        use pomme_protocol::item;
 
-        let mut stack = ItemStackData::new(ItemKind::IronPickaxe, 1);
-        let wire = WireTool {
-            rules: vec![WireToolRule {
-                blocks: HolderSet::Direct {
-                    contents: vec![latest_interpretation],
-                },
-                speed: Some(17.0),
-                correct_for_drops: Some(true),
-            }],
-            default_mining_speed: 1.0,
-            damage_per_block: 1,
-            can_destroy_blocks_in_creative: true,
-        };
-        unsafe {
-            stack.component_patch.unchecked_insert_component(
-                DataComponentKind::Tool,
-                Some(DataComponentUnion::from(wire)),
-            );
-        }
+        use crate::net::item_codec::WireItems;
 
-        let tool = stack_tool(&stack, 775).expect("26.1 Tool patch");
         let tags = test_tags();
-        assert_eq!(tool.mining_speed("calcite", &tags), 17.0);
-        assert_eq!(tool.mining_speed("sulfur", &tags), 1.0);
+        for protocol in [774, 775, 776, 777] {
+            let items = WireItems::for_protocol(protocol);
+            let ids = items.codec().registries();
+            let block = ids.id_of(ClientRegistry::Block, "calcite").unwrap();
+            let mut value = vec![1, 2]; // one rule, for one block
+            write_varint(&mut value, block);
+            value.push(1); // speed
+            value.extend(17f32.to_be_bytes());
+            value.extend([1, 1]); // correct for drops
+            value.extend(1f32.to_be_bytes());
+            value.extend([1, 1]); // damage, may break blocks in creative
+            let stack = items.stack(item::ItemStack {
+                item: ids.id_of(ClientRegistry::Item, "iron_pickaxe").unwrap(),
+                count: 1,
+                patch: item::ComponentPatch {
+                    added: vec![(
+                        ids.id_of(ClientRegistry::DataComponentType, "tool")
+                            .unwrap(),
+                        value.into(),
+                    )],
+                    removed: Vec::new(),
+                },
+            });
+            let tool = stack_tool(stack.as_present().unwrap(), protocol).unwrap();
+            assert_eq!(tool.mining_speed("calcite", &tags), 17.0, "{protocol}");
+            assert_eq!(tool.mining_speed("sulfur", &tags), 1.0, "{protocol}");
+        }
     }
 
     #[test]

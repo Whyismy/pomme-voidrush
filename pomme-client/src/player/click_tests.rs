@@ -24,7 +24,7 @@ use azalea_inventory::components::{
     KineticWeapon, MaxDamage, MaxStackSize, PotionContents, Recipes, Unbreakable,
 };
 use azalea_inventory::{ItemStack, ItemStackData};
-use azalea_registry::builtin::{BlockKind, EntityKind, ItemKind, Potion};
+use azalea_registry::builtin::{BlockEntityKind, BlockKind, EntityKind, ItemKind, Potion};
 use azalea_registry::{HolderSet, Registry};
 use glam::DVec3;
 
@@ -111,7 +111,7 @@ fn stack(token: &str) -> ItemStackData {
                 let mut nbt = simdnbt::owned::NbtCompound::new();
                 nbt.insert("RecordItem", simdnbt::owned::NbtCompound::new());
                 stack.with_component(BlockEntityData {
-                    kind: EntityKind::Pig,
+                    kind: BlockEntityKind::Jukebox,
                     data: nbt,
                 })
             }

@@ -6,7 +6,9 @@ use azalea_inventory::components::{EquipmentSlot, Equippable};
 use azalea_inventory::default_components::get_default_component;
 use azalea_inventory::item::MaxStackSizeExt;
 use azalea_inventory::{ItemStack, ItemStackData};
+use azalea_registry::Registry;
 use azalea_registry::builtin::ItemKind;
+use pomme_protocol::{ClientRegistry, RegistryRemaps};
 
 use super::common::{
     self, FONT_SIZE, SLOT_LABEL_COLOR, SLOT_SIZE, SLOT_STRIDE, WHITE, hit_test, push_slot, rgb,
@@ -1529,15 +1531,25 @@ fn draw_scrollbar(
 }
 
 fn visible_items(state: &CreativeState) -> Vec<ItemStack> {
+    let remaps = RegistryRemaps::from_native(crate::version::session_protocol());
+    let known = |kind: ItemKind| {
+        remaps.is_some_and(|r| r.remap(ClientRegistry::Item, kind.to_u32()).is_some())
+    };
     match state.tab.meta().items {
-        ItemSource::Static(list) => list.iter().map(|&kind| stack_of(kind)).collect(),
+        ItemSource::Static(list) => list
+            .iter()
+            .filter(|&&kind| known(kind))
+            .map(|&kind| stack_of(kind))
+            .collect(),
         ItemSource::Search => {
             let raw = state.search.value().to_lowercase();
             let needle = raw.strip_prefix('#').unwrap_or(&raw);
             search_items_cached()
                 .iter()
-                .filter(|kind| {
-                    needle.is_empty() || item_resource_name(**kind).to_lowercase().contains(needle)
+                .filter(|&&kind| {
+                    known(kind)
+                        && (needle.is_empty()
+                            || item_resource_name(kind).to_lowercase().contains(needle))
                 })
                 .map(|&kind| stack_of(kind))
                 .collect()

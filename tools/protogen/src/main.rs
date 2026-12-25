@@ -296,8 +296,9 @@ fn generate(
 
 /// The static registries whose numeric ids reach the client over the wire
 /// and can shift between versions, whether remapped or only named for decoding.
-const CLIENT_REGISTRIES: [&str; 17] = [
+const CLIENT_REGISTRIES: [&str; 18] = [
     "attribute",
+    "block",
     "block_entity_type",
     "command_argument_type",
     "consume_effect_type",

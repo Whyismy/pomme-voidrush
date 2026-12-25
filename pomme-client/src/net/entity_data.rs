@@ -471,6 +471,7 @@ pub(super) fn from_azalea(value: &EntityDataValue) -> Option<Value> {
         EntityDataValue::PaintingVariant(v) => Value::Painting(
             pomme_protocol::entity_data::Painting::Id(v.protocol_id().checked_sub(1)?),
         ),
+        EntityDataValue::Direction(direction) => Value::Int(*direction as i32),
         EntityDataValue::SnifferState(state) => Value::Int(*state as i32),
         EntityDataValue::CopperGolemState(state) => Value::Int(*state as i32),
         EntityDataValue::WeatheringCopperState(state) => Value::Int(*state as i32),

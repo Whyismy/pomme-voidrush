@@ -48,7 +48,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             if *command == Command::OpenInventory {
                 game.open_inventory();
             } else {
-                game.close_inventory();
+                game.leave_menu();
             }
             core.apply_cursor_grab(&gfx.window, Some(game));
             Ok(Value::Null)
@@ -57,12 +57,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             if game.open_menu_id().is_none() {
                 Err("no menu open".into())
             } else {
-                crate::app::phases::in_game::send_container_clicks(
-                    game,
-                    connection,
-                    &core.audio,
-                    vec![click.operation()],
-                );
+                game.click_menu(core.menu_ctx(connection), click.menu_click());
                 Ok(Value::Null)
             }
         }

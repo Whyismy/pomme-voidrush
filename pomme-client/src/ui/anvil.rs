@@ -2,21 +2,18 @@
 //! result 2, player inventory 3..29, hotbar 30..38, plus the rename text
 //! field. The repair cost arrives as menu data value 0.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 
 use super::common::{FONT_SIZE, WHITE, push_field_text};
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_cursor_stack, push_panel,
-    resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_cursor_stack, push_panel,
 };
-use crate::player::menu_click::ContainerKind;
+use super::container_mouse::Widget;
+use crate::player::menu_click::Menu;
+use crate::player::menu_results::MAX_NAME_LENGTH;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 use crate::ui::text_edit::{SystemClipboard, TextFieldState, TextInputEvent};
 
-/// Vanilla `AnvilScreen` name field length (UTF-16 units).
-const MAX_NAME_LENGTH: usize = 50;
 /// The field's inner width in GUI units; editing measures unscaled and the
 /// renderer scales, which stays consistent because glyph widths scale
 /// linearly.
@@ -24,73 +21,31 @@ const FIELD_INNER_W: f32 = 103.0;
 const COST_GREEN: [f32; 4] = [0.502, 1.0, 0.125, 1.0];
 const COST_RED: [f32; 4] = [1.0, 0.376, 0.376, 1.0];
 
-/// The rename field's client state (vanilla `AnvilScreen.name` +
-/// `AnvilMenu.itemName`), kept on the open container.
+/// The rename field's client state (vanilla `AnvilScreen.name`), kept on the
+/// open container.
 pub struct AnvilState {
     pub field: TextFieldState,
-    /// The last name accepted and sent to the server.
-    sent: String,
-    /// Input slot 0 as last seen, to detect changes (vanilla `slotChanged`
-    /// resets the field text whenever the slot is set).
-    last_input: ItemStack,
 }
 
 impl AnvilState {
     pub fn new() -> Self {
         let mut field = TextFieldState::new(MAX_NAME_LENGTH);
         field.set_focused(true);
-        Self {
-            field,
-            sent: String::new(),
-            last_input: ItemStack::Empty,
+        Self { field }
+    }
+
+    /// Puts the name of what was just put in the anvil in the field.
+    pub fn show_name(&mut self, menu: &mut Menu<'_>, width_fn: &dyn Fn(&str) -> f32) {
+        if let Some(name) = menu.take_shown_name() {
+            self.field.set_value(&name, FIELD_INNER_W, width_fn);
         }
     }
-}
 
-/// Applies this frame's typing to the rename field, mirroring vanilla
-/// `AnvilScreen.slotChanged` + `onNameChanged`: reset the text when input
-/// slot 0 changes, edit it while the slot is filled, normalize an unchanged
-/// default name to "", and return the name to send when it differs from the
-/// last one sent.
-pub fn update_rename(
-    state: &mut AnvilState,
-    slots: &[ItemStack],
-    events: &[TextInputEvent],
-    width_fn: &dyn Fn(&str) -> f32,
-) -> Option<String> {
-    let input = slots.first().cloned().unwrap_or(ItemStack::Empty);
-    if input != state.last_input {
-        let name = input
-            .as_present()
-            .map(super::common::item_display_name)
-            .unwrap_or_default();
-        state.field.set_value(&name, FIELD_INNER_W, width_fn);
-        state.last_input = input.clone();
-    }
-    let ItemStack::Present(data) = &input else {
-        return None;
-    };
-
-    let mut clipboard = SystemClipboard;
-    for ev in events {
-        state
-            .field
-            .handle(ev, &mut clipboard, FIELD_INNER_W, width_fn);
-    }
-
-    let mut name = state.field.value().to_string();
-    if data
-        .get_component::<azalea_inventory::components::CustomName>()
-        .is_none()
-        && name == super::common::item_display_name(data)
-    {
-        name = String::new();
-    }
-    if name != state.sent {
-        state.sent = name.clone();
-        Some(name)
-    } else {
-        None
+    /// Types in the field. What it says then is the menu's to take
+    /// (`AnvilScreen.onNameChanged`).
+    pub fn type_in(&mut self, event: &TextInputEvent, width_fn: &dyn Fn(&str) -> f32) {
+        self.field
+            .handle(event, &mut SystemClipboard, FIELD_INNER_W, width_fn);
     }
 }
 
@@ -108,8 +63,6 @@ pub fn build_anvil(
     experience_level: i32,
     creative: bool,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     text_width_fn: &dyn Fn(&str, f32) -> f32,
 ) -> ContainerResult {
@@ -149,41 +102,17 @@ pub fn build_anvil(
         text_width_fn,
     );
 
-    let mut ctx = SlotCtx::new(
-        elements,
-        &panel,
-        cursor,
-        ContainerKind::Anvil,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &panel, cursor, input);
     ctx.player_rows(slots, 3, 30, 84.0);
     ctx.slot(27.0, 47.0, item(0), None, 0);
     ctx.slot(76.0, 47.0, item(1), None, 1);
     ctx.slot(134.0, 47.0, item(2), None, 2);
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (mut result, shown_cursor) = ctx.finish(cursor_item);
 
     push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
 
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        ContainerKind::Anvil,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-
-    ContainerResult {
-        clicked_outside,
-        ops,
-        button: None,
-        hovered,
-    }
+    result.add_widget(panel.pixels([62.0, 24.0, FIELD_INNER_W, 12.0]), Widget::Own);
+    result
 }
 
 /// The rename text at (62,24): white shadowed inside its 103-wide clip, with

@@ -59,6 +59,28 @@ impl Inventory {
         self.slots.get(index).unwrap_or(&ItemStack::Empty)
     }
 
+    /// The stacks by vanilla's `Inventory` index, the offhand's last.
+    pub fn by_index(&self) -> Vec<ItemStack> {
+        (0..)
+            .map_while(menu_slot_for_inventory_index)
+            .map(|slot| self.slot(slot).clone())
+            .collect()
+    }
+
+    /// Takes what [`Self::by_index`] gave out back.
+    pub fn set_by_index(&mut self, stacks: Vec<ItemStack>) {
+        for (index, stack) in stacks.into_iter().enumerate() {
+            self.set_index(index, stack);
+        }
+    }
+
+    /// Sets the slot with vanilla's `Inventory` index `index`.
+    pub fn set_index(&mut self, index: usize, stack: ItemStack) {
+        if let Some(slot) = menu_slot_for_inventory_index(index as u32) {
+            self.set_slot(slot, stack);
+        }
+    }
+
     pub fn slots(&self) -> &[ItemStack] {
         &self.slots
     }
@@ -260,5 +282,20 @@ mod tests {
         assert_eq!(mapped(39), Some(ARMOR_START));
         assert_eq!(mapped(40), Some(OFFHAND));
         assert_eq!(mapped(41), None);
+    }
+
+    #[test]
+    fn the_stacks_by_index_go_back_where_they_were() {
+        let stone = |slot: usize| ItemStack::new(ItemKind::Stone, slot as i32 + 1);
+        let mut inventory = Inventory::new();
+        inventory.set_contents((0..PLAYER_SLOTS).map(stone).collect());
+        let by_index = inventory.by_index();
+        assert_eq!(by_index.len(), 41);
+        assert_eq!(by_index[0], stone(HOTBAR_START));
+        assert_eq!(by_index[40], stone(OFFHAND));
+        let mut other = Inventory::new();
+        other.set_by_index(by_index);
+        assert_eq!(other.slots()[MAIN_START - 4..], inventory.slots()[5..]);
+        assert_eq!(*other.slot(CRAFT_INPUT_START), ItemStack::Empty);
     }
 }

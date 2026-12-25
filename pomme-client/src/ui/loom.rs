@@ -3,14 +3,13 @@
 //! scroller for more), and picking one is the menu's button click. The
 //! banner as it would come out is drawn beside them.
 
-use std::time::Instant;
-
 use azalea_inventory::components::BannerPatterns;
 use azalea_inventory::{ItemStack, ItemStackData};
 
 use super::chest::build_slots;
 use super::common::hit_test;
-use super::container::{ContainerInput, ContainerResult, DragState, Panel, push_panel};
+use super::container::{ContainerInput, ContainerResult, Panel, push_panel};
+use super::container_mouse::Widget;
 use crate::player::inventory::item_resource_name;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, banner_pattern_sprite};
@@ -88,8 +87,6 @@ pub fn build(
     state: &mut LoomState,
     wheel: f32,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
     let panel = push_panel(
@@ -194,7 +191,7 @@ pub fn build(
     // grey flag.
     let selected = data.first().copied().map_or(-1, i32::from);
     let first = start_row(state.scroll, count) * COLUMNS;
-    let mut button = None;
+    let mut buttons = Vec::new();
     for (shown, (_, asset)) in patterns.iter().skip(first).take(COLUMNS * ROWS).enumerate() {
         let index = first + shown;
         let x = 60.0 + (shown % COLUMNS) as f32 * 14.0;
@@ -218,9 +215,7 @@ pub fn build(
             color: rgb(crate::banner::dye_rgb_named("gray")),
         });
         flag(elements, &panel, asset, small, [1.0; 4]);
-        if over && (input.left_pressed || input.right_pressed) {
-            button = Some(index as u32);
-        }
+        buttons.push((panel.pixels([x, y, 14.0, 14.0]), index as u32));
     }
 
     let mut built = build_slots(
@@ -238,10 +233,10 @@ pub fn build(
         },
         slots,
         cursor_item,
-        drag,
-        last_click,
     );
-    built.button = button;
+    for (rect, index) in buttons {
+        built.add_widget(rect, Widget::Menu(index));
+    }
     built
 }
 

@@ -1,16 +1,12 @@
 //! The crafting table screen (vanilla `CraftingScreen` + `CraftingMenu`):
 //! result slot 0, 3x3 grid 1..9, player inventory 10..36, hotbar 37..45.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 
 use super::common::SLOT_STRIDE;
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_cursor_stack,
-    push_panel_offset, resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_cursor_stack, push_panel_offset,
 };
-use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
 const SLOT_RESULT: u16 = 0;
@@ -48,8 +44,6 @@ pub fn build_crafting_table(
     slots: &[ItemStack],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     x_offset: f32,
     deferred_cursor: Option<&mut ItemStack>,
@@ -58,15 +52,7 @@ pub fn build_crafting_table(
     panel.label(elements, 29.0, 6.0, title);
     panel.label(elements, 8.0, 72.0, "Inventory");
 
-    let mut ctx = SlotCtx::new(
-        elements,
-        &panel,
-        cursor,
-        ContainerKind::CraftingTable,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &panel, cursor, input);
 
     ctx.player_rows(slots, SLOT_MAIN_BASE, SLOT_HOTBAR_BASE, 84.0);
 
@@ -87,7 +73,7 @@ pub fn build_crafting_table(
     let result = slots.get(SLOT_RESULT as usize).unwrap_or(&ItemStack::Empty);
     ctx.fake_slot(124.0, 35.0, result, None, SLOT_RESULT);
 
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
 
     if let Some(out) = deferred_cursor {
         *out = shown_cursor;
@@ -95,22 +81,5 @@ pub fn build_crafting_table(
         push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
     }
 
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        ContainerKind::CraftingTable,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-
-    ContainerResult {
-        clicked_outside,
-        ops,
-        button: None,
-        hovered,
-    }
+    result
 }

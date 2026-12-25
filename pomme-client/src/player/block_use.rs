@@ -9,7 +9,6 @@ use azalea_inventory::components::{
     BannerPatterns, BlockStateValueMatcher, BlocksAttacks, CanPlaceOn, Consumable, DyedColor,
     JukeboxPlayable, LodestoneTracker, PotionContents,
 };
-use azalea_inventory::default_components::DefaultableComponent;
 use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_registry::builtin::{EntityKind, ItemKind, Potion};
 use azalea_registry::{HolderSet, Registry};
@@ -19,7 +18,8 @@ use super::block_level::{Block, HORIZONTAL, Level, counter_clockwise, is_horizon
 use super::block_rules::{growth, has_face, is_cross, is_dot, is_fence_gate, wire_cross};
 use super::entity_use::UseResult;
 use super::held_after::HeldAfter;
-use super::interaction::{BlockHitResult, stack_component};
+use super::interaction::BlockHitResult;
+pub(super) use super::interaction::stack_component as component;
 use super::item_use;
 use super::placement::{Changes, PlaceContext, horizontal_direction, place, placed_block};
 use crate::entity::components::LookDirection;
@@ -111,7 +111,8 @@ impl NearEntity {
             || redirectable
             || matches!(
                 id,
-                "end_crystal"
+                "cushion"
+                    | "end_crystal"
                     | "falling_block"
                     | "glow_item_frame"
                     | "interaction"
@@ -332,7 +333,7 @@ impl Clicker<'_> {
 }
 
 /// `Shapes.joinIsNotEmpty` for two boxes.
-fn overlaps(a: &Aabb, b: &Aabb) -> bool {
+pub(super) fn overlaps(a: &Aabb, b: &Aabb) -> bool {
     let low = a.min.max(b.min);
     let high = a.max.min(b.max);
     (high - low).min_element() > EPSILON
@@ -340,8 +341,14 @@ fn overlaps(a: &Aabb, b: &Aabb) -> bool {
 
 /// `Level.noBlockCollision`: whether `area` is clear of blocks.
 pub(super) fn is_clear_of_blocks(level: &Level, area: &Aabb, context: &CollisionContext) -> bool {
+    collisions(level, area, context).is_empty()
+}
+
+/// `Level.getBlockCollisions`: every box of a block that reaches into `area`.
+pub(super) fn collisions(level: &Level, area: &Aabb, context: &CollisionContext) -> Vec<Aabb> {
     let low = (area.min - EPSILON).floor().as_ivec3() - 1;
     let high = (area.max + EPSILON).floor().as_ivec3() + 1;
+    let mut met = Vec::new();
     for x in low.x..=high.x {
         for y in low.y..=high.y {
             for z in low.z..=high.z {
@@ -350,38 +357,22 @@ pub(super) fn is_clear_of_blocks(level: &Level, area: &Aabb, context: &Collision
                     continue;
                 }
                 let offset = data.collision_shape_position(x, y, z);
-                let hit = match block_shape::collision_shape(data, y, context) {
-                    None => overlaps(&Aabb::block(x, y, z), area),
-                    Some(boxes) => boxes
-                        .iter()
-                        .any(|b| overlaps(&Aabb::from_local(*b, offset), area)),
-                };
-                if hit {
-                    return false;
+                match block_shape::collision_shape(data, y, context) {
+                    None => met.push(Aabb::block(x, y, z)),
+                    Some(boxes) => {
+                        met.extend(boxes.iter().map(|local| Aabb::from_local(*local, offset)));
+                    }
                 }
             }
         }
     }
-    true
+    met.retain(|part| overlaps(part, area));
+    met
 }
 
 /// The item's name without its namespace.
 pub(super) fn item_id(kind: ItemKind) -> String {
     super::inventory::item_resource_name(kind)
-}
-
-/// `ItemStack.get`: the stack's own component, or its item's default unless
-/// the stack has it taken away.
-pub(super) fn component<T: DefaultableComponent + Clone>(stack: &ItemStackData) -> Option<T> {
-    let removed = stack
-        .component_patch
-        .iter()
-        .any(|(kind, component)| kind == T::KIND && component.is_none());
-    if removed {
-        None
-    } else {
-        stack_component(stack)
-    }
 }
 
 /// `ItemStack.canPlaceOnBlockInAdventureMode`. A predicate on the block
@@ -975,6 +966,7 @@ impl BlockClick<'_> {
                 }
             }
             _ if item.ends_with("_spawn_egg") => SUCCESS,
+            _ if item.ends_with("_cushion") => super::cushion::lay(by, level, stack, self.hit),
             _ if item == "minecart" || item.ends_with("_minecart") => {
                 used_up(level.in_tag(block, "rails"), UseResult::Fail, used)
             }

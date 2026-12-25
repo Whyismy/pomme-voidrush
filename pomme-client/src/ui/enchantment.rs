@@ -4,19 +4,16 @@
 //! values are the three level costs, the enchantment seed, and the three
 //! enchantment/level clues.
 
-use std::time::Instant;
-
 use azalea_core::registry_holder::RegistryHolder;
 use azalea_inventory::ItemStack;
 use glam::FloatExt;
 
 use super::common::{FONT_SIZE, WHITE, hit_test, rgb};
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_cursor_stack, push_panel,
-    resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_cursor_stack, push_panel,
 };
+use super::container_mouse::Widget;
 use super::text::TextSpan;
-use crate::player::menu_click::ContainerKind;
 use crate::renderer::BookPreview;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
 use crate::util::JavaRandom;
@@ -213,8 +210,6 @@ pub fn build_enchantment(
     experience_level: i32,
     creative: bool,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     text_width_fn: &dyn Fn(&str, f32) -> f32,
     sga_width_fn: &dyn Fn(&str, f32) -> f32,
@@ -245,15 +240,7 @@ pub fn build_enchantment(
         sga_width_fn,
     );
 
-    let mut ctx = SlotCtx::new(
-        elements,
-        &panel,
-        cursor,
-        ContainerKind::Enchantment,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &panel, cursor, input);
     ctx.player_rows(slots, SLOT_MAIN_BASE, SLOT_HOTBAR_BASE, 84.0);
     ctx.slot(15.0, 47.0, item(SLOT_ITEM), None, SLOT_ITEM);
     ctx.slot(
@@ -263,7 +250,7 @@ pub fn build_enchantment(
         Some(SpriteId::EmptyLapisLazuli),
         SLOT_LAPIS,
     );
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (mut container, shown_cursor) = ctx.finish(cursor_item);
 
     push_clue_tooltip(
         elements,
@@ -280,44 +267,16 @@ pub fn build_enchantment(
 
     push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
 
-    // Vanilla `mouseClicked` runs the `clickMenuButton` predicate before the
-    // click reaches slot handling; a passing option click is consumed. Vanilla
-    // doesn't filter the mouse button, so any button triggers options.
-    let mut button = None;
-    if input.left_pressed || input.right_pressed || input.middle_pressed {
-        for i in 0..3usize {
-            if hit_test(cursor, option_rect(&panel, i))
-                && click_menu_button(i, data, item(SLOT_ITEM), gold, experience_level, creative)
-            {
-                button = Some(i as u32);
-                break;
-            }
+    // Vanilla `mouseClicked`: any button on a row that `clickMenuButton`
+    // takes; a press on another goes on to the slots.
+    for i in 0..3usize {
+        if click_menu_button(i, data, item(SLOT_ITEM), gold, experience_level, creative) {
+            container.add_widget(option_rect(&panel, i), Widget::Menu(i as u32));
         }
     }
 
-    let (ops, clicked_outside) = if button.is_some() {
-        (Vec::new(), false)
-    } else {
-        resolve_gesture(
-            input,
-            hovered,
-            &panel,
-            cursor,
-            ContainerKind::Enchantment,
-            slots,
-            cursor_item,
-            drag,
-            last_click,
-        )
-    };
-
     EnchantmentResult {
-        container: ContainerResult {
-            clicked_outside,
-            ops,
-            button,
-            hovered,
-        },
+        container,
         book: BookPreview {
             rect: [
                 panel.ox + 14.0 * panel.scale,

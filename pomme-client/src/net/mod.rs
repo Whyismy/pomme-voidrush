@@ -23,9 +23,14 @@ pub mod item_codec;
 pub mod known_packs;
 mod lifecycle_wire;
 mod map_wire;
+#[cfg(test)]
+mod menu_corpus;
+#[cfg(test)]
+mod outbound_corpus;
 mod player_info_wire;
 mod player_wire;
 mod recipe_wire;
+mod registry_wire;
 pub mod resolve;
 mod scoreboard_wire;
 pub mod sender;
@@ -68,7 +73,7 @@ pub struct PacketLightData {
 fn read_raw_packet<P>(
     packet_id: u32,
     payload: &[u8],
-    read: fn(
+    read: impl FnOnce(
         &str,
         &mut pomme_protocol::codec::Reader,
     ) -> Option<pomme_protocol::codec::DecodeResult<P>>,
@@ -174,6 +179,8 @@ pub enum NetworkEvent {
     /// and again whenever a tag update replaces the dialog tags.
     DialogRegistry(Arc<crate::ui::server_dialog::DialogRegistry>),
     ItemTags(crate::recipe::ItemTags),
+    /// The enchantments' tags, by protocol id.
+    EnchantmentTags(std::collections::HashMap<String, Vec<usize>>),
     BlockTags {
         tags: Vec<(String, Vec<i32>)>,
     },
@@ -850,6 +857,11 @@ pub enum NetworkEvent {
     PlayerRespawned {
         keep_entity_data: bool,
         keep_attribute_modifiers: bool,
+    },
+    /// `CommonPlayerSpawnInfo.portalCooldown`: how long the portals of the
+    /// level the player joins do nothing.
+    PortalCooldown {
+        ticks: u32,
     },
     PlayerDied {
         player_id: i32,

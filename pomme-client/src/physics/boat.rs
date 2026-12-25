@@ -97,7 +97,7 @@ fn water_height(world: CollisionWorld<'_>, x: i32, y: i32, z: i32) -> Option<(f3
     } else {
         fluid.height()
     };
-    Some((height, fluid.amount == 8 && !fluid.falling))
+    Some((height, fluid.is_source()))
 }
 
 /// The cells a box spans along one axis, as vanilla's `floor(min)..ceil(max)`.

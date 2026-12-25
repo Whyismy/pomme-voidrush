@@ -368,7 +368,7 @@ fn act(
         ["key", "inventory", state] => {
             if state == "down" {
                 if game.inventory_open {
-                    game.close_inventory();
+                    game.leave_menu();
                 } else {
                     game.open_inventory();
                     game.key_opened_screen = true;

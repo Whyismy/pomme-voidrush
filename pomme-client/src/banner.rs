@@ -7,6 +7,7 @@ use std::sync::{PoisonError, RwLock};
 use azalea_core::registry_holder::RegistryHolder;
 use azalea_inventory::ItemStackData;
 use azalea_inventory::components::BannerPatterns;
+use azalea_registry::DataRegistry;
 use azalea_registry::identifier::Identifier;
 
 /// Each pattern's `asset_id`, by protocol id.
@@ -43,7 +44,7 @@ fn tagged_patterns(tag: &str) -> Vec<(usize, String)> {
 
 /// Vanilla `LoomMenu.getSelectablePatterns`: with no pattern item, the
 /// patterns that need none; with one, those its `provides_banner_patterns`
-/// tag names.
+/// lists, by a tag or one by one.
 pub fn selectable_patterns(pattern_item: Option<&ItemStackData>) -> Vec<(usize, String)> {
     use azalea_inventory::components::ProvidesBannerPatterns;
     use azalea_registry::HolderSet;
@@ -55,7 +56,15 @@ pub fn selectable_patterns(pattern_item: Option<&ItemStackData>) -> Vec<(usize, 
         .map(|provides| provides.key.clone())
     {
         Some(HolderSet::Named { key, .. }) => tagged_patterns(&key.to_string()),
-        _ => Vec::new(),
+        Some(HolderSet::Direct { contents }) => {
+            let names = PATTERNS.read().unwrap_or_else(PoisonError::into_inner);
+            let listed = contents.iter().filter_map(|pattern| {
+                let id = pattern.protocol_id() as usize;
+                Some((id, path_of(names.get(id)?).to_owned()))
+            });
+            listed.collect()
+        }
+        None => Vec::new(),
     }
 }
 

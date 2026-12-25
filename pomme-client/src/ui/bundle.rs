@@ -1,9 +1,11 @@
-use azalea_inventory::components::{Bees, BundleContents, MaxStackSize, TooltipDisplay};
+use azalea_inventory::components::{
+    Bees, BundleContents, MaxStackSize, PickedEntry, TooltipDisplay,
+};
 use azalea_inventory::{ItemStack, ItemStackData};
 
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
-pub const NO_SELECTION: i32 = -1;
+pub const NO_SELECTION: i32 = PickedEntry::NONE.0;
 
 /// Vanilla `ItemTags.BUNDLES`: the items `BundleItem` and `BundleMouseActions`
 /// act on.
@@ -16,17 +18,30 @@ pub fn contents(data: &ItemStackData) -> Option<std::borrow::Cow<'_, BundleConte
 }
 
 pub fn set_contents(stack: &mut ItemStack, contents: BundleContents) {
-    let ItemStack::Present(data) = stack else {
+    if stack.is_present() {
+        *stack = std::mem::take(stack).with_component(contents);
+    }
+}
+
+/// `BundleItem.getSelectedItemIndex`.
+pub fn picked(stack: &ItemStack) -> i32 {
+    stack
+        .as_present()
+        .and_then(contents)
+        .map_or(NO_SELECTION, |contents| contents.picked.0)
+}
+
+/// `BundleItem.toggleSelectedItem`: picks an entry, or none for the one that
+/// is picked already or for one the bundle hasn't.
+pub fn toggle(stack: &mut ItemStack, entry: i32) {
+    let Some(contents) = stack.as_present().and_then(contents) else {
         return;
     };
-    let component = azalea_inventory::components::DataComponentUnion::from(contents);
-    // SAFETY: the union was constructed from BundleContents.
-    unsafe {
-        data.component_patch.unchecked_insert_component(
-            azalea_registry::builtin::DataComponentKind::BundleContents,
-            Some(component),
-        );
-    }
+    let mut contents = contents.into_owned();
+    let is_entry = usize::try_from(entry).is_ok_and(|at| at < contents.items.len());
+    let picks = is_entry && entry != contents.picked.0;
+    contents.picked = PickedEntry(if picks { entry } else { NO_SELECTION });
+    set_contents(stack, contents);
 }
 
 /// Vanilla `BundleItem.getNumberOfItemsToShow` for a bundle of `count`
@@ -38,6 +53,27 @@ pub fn shown_count(count: usize) -> usize {
     count.min(available.saturating_sub(empty))
 }
 
+/// Vanilla `ScrollWheelHandler.onMouseScroll` on one turn of the (x, y) wheel,
+/// folded to `BundleMouseActions`' one: vertical, else negated horizontal.
+/// `accumulated` is what was short of a whole notch.
+pub fn whole_notches(accumulated: &mut (f32, f32), (x, y): (f32, f32)) -> i32 {
+    let step = |acc: &mut f32, delta: f32| {
+        // `Math.signum`, which is 0 for 0 (Rust's `signum` isn't).
+        if *acc != 0.0 && delta.partial_cmp(&0.0) != (*acc).partial_cmp(&0.0) {
+            *acc = 0.0;
+        }
+        *acc += delta;
+        let whole = acc.trunc();
+        *acc -= whole;
+        whole as i32
+    };
+    let wheel_x = step(&mut accumulated.0, x);
+    let wheel_y = step(&mut accumulated.1, y);
+    if wheel_y == 0 { -wheel_x } else { wheel_y }
+}
+
+/// `ScrollWheelHandler.getNextScrollWheelSelection`: one entry on, however far
+/// the wheel turned at once.
 pub fn next_selection(wheel: i32, selected: i32, shown: usize) -> i32 {
     if shown == 0 || wheel == 0 {
         return selected;
@@ -46,7 +82,7 @@ pub fn next_selection(wheel: i32, selected: i32, shown: usize) -> i32 {
     if selected == NO_SELECTION {
         return if wheel > 0 { max - 1 } else { 0 };
     }
-    (selected - wheel).rem_euclid(max)
+    (selected - wheel.signum()).rem_euclid(max)
 }
 
 /// Reduced `Fraction`; arithmetic is `None` on overflow, which vanilla reports
@@ -126,6 +162,13 @@ fn can_be_in_bundle(data: &ItemStackData) -> bool {
     data.count > 0 && crate::player::inventory::can_fit_inside_container_items(data.kind)
 }
 
+/// How many of `data` a bundle of `contents` has room for; `None` for what
+/// goes in no bundle (`BundleContents.Mutable.tryTransfer`).
+pub fn room_for(contents: &BundleContents, data: &ItemStackData) -> Option<i32> {
+    let (current, each) = (weight(&contents.items)?, item_weight(data)?);
+    can_be_in_bundle(data).then(|| max_amount_to_add(current, each))
+}
+
 /// `BundleContents.Mutable.tryInsert`: merges into a matching stackable entry
 /// (moved to the front) or adds a new front entry, shrinking `other`.
 pub fn try_insert(contents: &mut BundleContents, other: &mut ItemStack) -> i32 {
@@ -165,13 +208,14 @@ pub fn try_insert(contents: &mut BundleContents, other: &mut ItemStack) -> i32 {
     amount
 }
 
-/// `BundleContents.Mutable.removeOne`: the selected entry, or the first when
-/// nothing valid is selected. Vanilla then clears the selection.
-pub fn remove_one(contents: &mut BundleContents, selected: i32) -> Option<ItemStack> {
+/// `BundleContents.Mutable.removeOne`: the picked entry, or the first when
+/// none is. None is picked afterwards.
+pub fn remove_one(contents: &mut BundleContents) -> Option<ItemStack> {
     if contents.items.is_empty() {
         return None;
     }
-    let index = usize::try_from(selected)
+    let picked = std::mem::replace(&mut contents.picked, PickedEntry::NONE);
+    let index = usize::try_from(picked.0)
         .ok()
         .filter(|&i| i < contents.items.len())
         .unwrap_or(0);
@@ -219,13 +263,14 @@ impl Sound {
 /// and the icon's decorations and front highlight stay drawn after it.
 // TODO: a pack definition without the `has_selected_item` condition keeps the
 // closed icon in vanilla; here its missing layers draw nothing.
-pub fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData, selected: i32) {
+pub fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData) {
     use crate::player::inventory::item_resource_name;
     use crate::world::block::model::selected_bundle_layer_key;
-    let Some(selected) = usize::try_from(selected)
-        .ok()
-        .and_then(|i| contents(data)?.items.get(i)?.as_present().cloned())
-    else {
+    let selected = contents(data).and_then(|contents| {
+        let picked = usize::try_from(contents.picked.0).ok()?;
+        contents.items.get(picked)?.as_present().cloned()
+    });
+    let Some(selected) = selected else {
         return;
     };
     let Some(index) = elements
@@ -283,7 +328,6 @@ pub fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData,
 pub fn push_tooltip(
     elements: &mut Vec<MenuElement>,
     data: &ItemStackData,
-    selected: i32,
     cursor: (f32, f32),
     screen_w: f32,
     screen_h: f32,
@@ -302,15 +346,15 @@ pub fn push_tooltip(
     });
     let image = contents(data)
         .filter(|_| contents_shown)
-        .and_then(|contents| Some((weight(&contents.items)?, contents.into_owned().items)));
+        .and_then(|contents| Some((weight(&contents.items)?, contents.into_owned())));
     elements.push(match image {
-        Some((weight, items)) => MenuElement::BundleTooltip {
+        Some((weight, contents)) => MenuElement::BundleTooltip {
             x,
             y,
             title,
-            items,
+            items: contents.items,
             item_tints: Vec::new(),
-            selected,
+            selected: contents.picked.0,
             weight,
             scale,
             screen_w,
@@ -352,6 +396,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_wheel_counts_in_whole_notches() {
+        let mut acc = (0.0, 0.0);
+        // Fractions accumulate into whole steps; vertical wins over horizontal.
+        assert_eq!(whole_notches(&mut acc, (0.0, 0.6)), 0);
+        assert_eq!(whole_notches(&mut acc, (0.0, 0.6)), 1);
+        // A sign flip drops the leftover, and horizontal steps are negated.
+        assert_eq!(whole_notches(&mut acc, (0.0, -1.0)), -1);
+        assert_eq!(whole_notches(&mut acc, (1.0, 0.0)), -1);
+        // `Math.signum(0)` is 0, so an idle axis clears its leftover.
+        let mut acc = (0.5, 0.0);
+        assert_eq!(whole_notches(&mut acc, (0.0, 0.0)), 0);
+        assert_eq!(acc, (0.0, 0.0));
+    }
+
     fn kinds(contents: &BundleContents) -> Vec<(ItemKind, i32)> {
         contents
             .items
@@ -363,12 +422,10 @@ mod tests {
 
     #[test]
     fn insert_merges_to_the_front_and_stops_at_capacity() {
-        let mut contents = BundleContents {
-            items: vec![
-                ItemStack::new(ItemKind::Dirt, 2),
-                ItemStack::new(ItemKind::Stone, 60),
-            ],
-        };
+        let mut contents = BundleContents::new(vec![
+            ItemStack::new(ItemKind::Dirt, 2),
+            ItemStack::new(ItemKind::Stone, 60),
+        ]);
         let mut stone = ItemStack::new(ItemKind::Stone, 5);
         assert_eq!(try_insert(&mut contents, &mut stone), 2);
         assert_eq!(stone.count(), 3);
@@ -380,30 +437,49 @@ mod tests {
 
     #[test]
     fn shulker_boxes_cannot_be_inserted() {
-        let mut contents = BundleContents { items: Vec::new() };
+        let mut contents = BundleContents::new(Vec::new());
         let mut shulker = ItemStack::new(ItemKind::RedShulkerBox, 1);
         assert_eq!(try_insert(&mut contents, &mut shulker), 0);
         assert_eq!(shulker.count(), 1);
     }
 
     #[test]
-    fn remove_one_takes_the_selected_or_first_entry() {
-        let stacks = || BundleContents {
-            items: vec![
+    fn remove_one_takes_the_picked_or_first_entry() {
+        let removed = |picked| {
+            let mut contents = BundleContents::new(vec![
                 ItemStack::new(ItemKind::Stone, 3),
                 ItemStack::new(ItemKind::Dirt, 2),
-            ],
+            ]);
+            contents.picked = PickedEntry(picked);
+            let removed = remove_one(&mut contents).unwrap();
+            assert_eq!(contents.picked.0, NO_SELECTION);
+            removed.kind()
         };
-        let mut contents = stacks();
-        let removed = remove_one(&mut contents, 1).unwrap();
-        assert_eq!(removed.as_present().map(|d| d.kind), Some(ItemKind::Dirt));
-        let mut contents = stacks();
-        let removed = remove_one(&mut contents, 5).unwrap();
-        assert_eq!(removed.as_present().map(|d| d.kind), Some(ItemKind::Stone));
-        assert_eq!(
-            remove_one(&mut BundleContents { items: Vec::new() }, 0),
-            None
-        );
+        assert_eq!(removed(1), ItemKind::Dirt);
+        assert_eq!(removed(5), ItemKind::Stone);
+        assert_eq!(removed(NO_SELECTION), ItemKind::Stone);
+        assert_eq!(remove_one(&mut BundleContents::new(Vec::new())), None);
+    }
+
+    /// Picking the picked entry again picks none, as does one the bundle
+    /// hasn't; and the pick makes no other stack of it.
+    #[test]
+    fn a_pick_toggles_and_makes_no_difference() {
+        let stones = || vec![ItemStack::new(ItemKind::Stone, 3)];
+        let bundle =
+            |items| ItemStack::new(ItemKind::Bundle, 1).with_component(BundleContents::new(items));
+        let mut stack = bundle(stones());
+        toggle(&mut stack, 0);
+        assert_eq!(picked(&stack), 0);
+        assert_eq!(stack, bundle(stones()));
+        assert_eq!(picked(&stack.clone()), 0);
+        toggle(&mut stack, 0);
+        assert_eq!(picked(&stack), NO_SELECTION);
+        toggle(&mut stack, 0);
+        toggle(&mut stack, 1);
+        assert_eq!(picked(&stack), NO_SELECTION);
+        assert_eq!(picked(&bundle(Vec::new())), NO_SELECTION);
+        assert_eq!(picked(&ItemStack::Empty), NO_SELECTION);
     }
 
     #[test]
@@ -423,5 +499,7 @@ mod tests {
         assert_eq!(next_selection(1, 0, 4), 3);
         assert_eq!(next_selection(-1, 3, 4), 0);
         assert_eq!(next_selection(1, -1, 0), -1);
+        assert_eq!(next_selection(3, 2, 4), 1);
+        assert_eq!(next_selection(-2, 2, 4), 3);
     }
 }

@@ -4,6 +4,8 @@ pub mod block_use;
 #[cfg(test)]
 mod click_tests;
 pub mod cooldowns;
+mod cushion;
+pub mod enchantments;
 pub mod entity_use;
 pub mod hand_equip;
 pub mod held_after;
@@ -11,6 +13,7 @@ pub mod interaction;
 pub mod inventory;
 pub mod item_use;
 pub mod menu_click;
+pub mod menu_results;
 mod placement;
 pub mod tab_list;
 
@@ -70,6 +73,34 @@ pub fn is_spectator(game_mode: u8) -> bool {
 
 fn is_water_block(state: azalea_block::BlockState, block_state_table: BlockStateTable) -> bool {
     block_state_table.block_state_data(state).fluid().kind == FluidKind::Water
+}
+
+/// Whether eyes at `eye_y` are in `kind`, by the fluids of their own column.
+/// Before 26.1 (`Entity.updateFluidOnEyes`) their block's fluid has to stand
+/// over them; from then on (`EntityFluidInteraction.update`) level with them
+/// is enough. In 26.3 a source under a solid ceiling (`roofed`) reaches it
+/// (`FluidState.getHeightForCamera`).
+fn eyes_in_fluid(
+    fluid_at: impl Fn(i32) -> Fluid,
+    roofed: impl Fn(i32) -> bool,
+    kind: FluidKind,
+    eye_y: f64,
+    protocol: i32,
+) -> bool {
+    let height = |y: i32| {
+        let fluid = fluid_at(y);
+        let full =
+            || fluid_at(y + 1).kind == kind || protocol >= 777 && fluid.is_source() && roofed(y);
+        (fluid.kind == kind).then(|| if full() { 1.0 } else { fluid.height() })
+    };
+    let eyes = eye_y.floor() as i32;
+    if protocol < 775 {
+        return height(eyes).is_some_and(|height| f64::from(eyes as f32 + height) > eye_y);
+    }
+    // Eyes on the line between two blocks are in both.
+    [eyes - 1, eyes]
+        .into_iter()
+        .any(|y| height(y).is_some_and(|height| eye_y <= f64::from(y) + f64::from(height)))
 }
 
 #[inline]
@@ -338,6 +369,12 @@ pub struct LocalPlayer {
     /// portal overlay while standing in a nether portal.
     pub portal_effect_intensity: f32,
     pub prev_portal_effect_intensity: f32,
+    /// `Entity.portalCooldown`: for how many more ticks a portal does nothing
+    /// to the player, who just came out of one.
+    pub portal_cooldown: u32,
+    /// `PortalProcessor.isInsidePortalThisTick`: the last tick ended in a
+    /// nether portal that works.
+    pub in_portal: bool,
     /// Vanilla LivingEntity SLEEPING_POS metadata: Some while in a bed.
     pub sleeping_pos: Option<crate::position::BlockPos>,
     /// Vanilla Player.sleepCounter: drives the sleep overlay fade.
@@ -462,6 +499,8 @@ impl LocalPlayer {
             air_supply: MAX_AIR_SUPPLY,
             portal_effect_intensity: 0.0,
             prev_portal_effect_intensity: 0.0,
+            portal_cooldown: 0,
+            in_portal: false,
             sleeping_pos: None,
             sleep_counter: 0,
             game_mode: 0,
@@ -919,39 +958,21 @@ impl LocalPlayer {
         self.lava_height = lava_height;
         self.in_lava = lava_height > 0.0;
 
-        let eye_height = f64::from(self.target_eye_height());
-        let eye_y = self.position.y + eye_height;
-        let eye_block_x = self.position.x.floor() as i32;
-        let eye_block_y = eye_y.floor() as i32;
-        let eye_block_z = self.position.z.floor() as i32;
-        let eye_fluid = block_state_table
-            .block_state_data(chunks.get_block_state(eye_block_x, eye_block_y, eye_block_z))
-            .fluid();
-        let eye_fluid_top = if eye_fluid.kind == FluidKind::Water {
-            let above = chunks.get_block_state(eye_block_x, eye_block_y + 1, eye_block_z);
-            f64::from(eye_block_y)
-                + if is_water_block(above, block_state_table) {
-                    1.0
-                } else {
-                    f64::from(eye_fluid.height())
-                }
-        } else {
-            f64::NEG_INFINITY
+        let eye_y = self.position.y + f64::from(self.target_eye_height());
+        let x = self.position.x.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let block = |y| block_state_table.block_state_data(chunks.get_block_state(x, y, z));
+        let eyes_in = |kind| {
+            eyes_in_fluid(
+                |y| block(y).fluid(),
+                |y| block(y + 1).is_full_face_sturdy(Direction::Down) == Some(true),
+                kind,
+                eye_y,
+                crate::version::session_protocol(),
+            )
         };
-
-        // Eyes count only below the fluid surface.
-        self.eyes_in_water = eye_fluid.kind == FluidKind::Water && eye_y <= eye_fluid_top;
-        self.eyes_in_lava = eye_fluid.kind == FluidKind::Lava && {
-            let above = block_state_table
-                .block_state_data(chunks.get_block_state(eye_block_x, eye_block_y + 1, eye_block_z))
-                .fluid();
-            let top = if above.kind == FluidKind::Lava {
-                1.0
-            } else {
-                f64::from(eye_fluid.height())
-            };
-            eye_y <= f64::from(eye_block_y) + top
-        };
+        self.eyes_in_water = eyes_in(FluidKind::Water);
+        self.eyes_in_lava = eyes_in(FluidKind::Lava);
     }
 
     fn update_swimming_state(
@@ -1011,10 +1032,23 @@ impl LocalPlayer {
         false
     }
 
+    /// `Entity.processPortalCooldown`, then `Entity.setAsInsidePortal` when the
+    /// tick ends in a nether portal: one the player just came through does
+    /// nothing until they have been out of it for a while.
+    pub fn tick_portal(&mut self, inside: bool) {
+        // `Player.getDimensionChangingDelay`.
+        const COOLDOWN: u32 = 10;
+        self.portal_cooldown = self.portal_cooldown.saturating_sub(1);
+        self.in_portal = inside && self.portal_cooldown == 0;
+        if inside && !self.in_portal {
+            self.portal_cooldown = COOLDOWN;
+        }
+    }
+
     /// Vanilla LocalPlayer.handlePortalTransitionEffect: the overlay ramps up
     /// over 80 ticks inside a portal and decays 4x as fast outside. Returns
     /// true when the rise starts from zero (vanilla plays PORTAL_TRIGGER).
-    /// TODO: vanilla also force-closes portal-disallowed screens while rising.
+    /// The screens a portal closes are `GameState::close_for_portal`'s.
     pub fn tick_portal_effect(&mut self, inside_portal: bool) -> bool {
         self.prev_portal_effect_intensity = self.portal_effect_intensity;
         let mut step = 0.0;
@@ -1035,12 +1069,17 @@ impl LocalPlayer {
     }
 
     /// `LivingEntity.onSyncedDataUpdated(SLEEPING_POS)`: `setPosToBed` moves
-    /// only the current position, so the camera lerps in. The sleep counter
-    /// is left alone; only the server's `startSleepInBed` zeroes it.
-    pub fn set_sleeping_pos(&mut self, pos: Option<crate::position::BlockPos>) {
+    /// only the current position to where the player `lies_at`, so the camera
+    /// lerps in. The sleep counter is left alone; only the server's
+    /// `startSleepInBed` zeroes it.
+    pub fn set_sleeping_pos(
+        &mut self,
+        pos: Option<crate::position::BlockPos>,
+        lies_at: Option<Position>,
+    ) {
         self.sleeping_pos = pos;
-        if let Some(pos) = pos {
-            self.position = crate::world::block::sleeping_position(pos).into();
+        if let Some(position) = lies_at {
+            self.position = position;
         }
     }
 
@@ -1117,6 +1156,25 @@ pub fn body_turn(body: f32, head_y_rot: f32, dx: f64, dz: f64, swinging: bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_portal_waits_until_the_player_has_left_it() {
+        use super::LocalPlayer;
+        let mut player = LocalPlayer::new();
+        // Just through one, with the server's cooldown.
+        player.portal_cooldown = 10;
+        for _ in 0..50 {
+            player.tick_portal(true);
+            assert!(!player.in_portal);
+        }
+        for _ in 0..9 {
+            player.tick_portal(false);
+        }
+        player.tick_portal(true);
+        assert!(player.in_portal, "ten ticks after the last one in it");
+        player.tick_portal(false);
+        assert!(!player.in_portal);
+    }
+
     #[test]
     fn the_body_turns_after_the_walk_within_50_degrees_of_the_head() {
         use super::body_turn;
@@ -1324,10 +1382,14 @@ mod tests {
     fn sleeping_pos_moves_to_bed_and_keeps_the_fade_counter() {
         let mut player = LocalPlayer::new();
         let bed = crate::position::BlockPos::new(1, 64, 1);
+        let on = |bed: crate::position::BlockPos| {
+            let [x, y, z] = [bed.x, bed.y, bed.z].map(f64::from);
+            Position::new(x + 0.5, y + 0.6875, z + 0.5)
+        };
 
         player.position = Position::new(8.0, 70.0, -3.0);
         player.prev_position = Position::new(7.0, 70.0, -3.0);
-        player.set_sleeping_pos(Some(bed));
+        player.set_sleeping_pos(Some(bed), Some(on(bed)));
         assert_eq!(player.position, Position::new(1.5, 64.6875, 1.5));
         assert_eq!(
             player.prev_position,
@@ -1340,13 +1402,13 @@ mod tests {
         assert_eq!(player.sleep_counter, 40);
 
         // Repeated synced data while already asleep must not restart the fade.
-        player.set_sleeping_pos(Some(bed));
+        player.set_sleeping_pos(Some(bed), Some(on(bed)));
         assert_eq!(player.sleep_counter, 40);
 
         // A changed SLEEPING_POS still has Vanilla's synced-data repositioning
         // semantics even without an intervening wake.
         let other_bed = crate::position::BlockPos::new(-4, 72, 9);
-        player.set_sleeping_pos(Some(other_bed));
+        player.set_sleeping_pos(Some(other_bed), Some(on(other_bed)));
         assert_eq!(player.sleep_counter, 40);
         assert_eq!(player.position, Position::new(-3.5, 72.6875, 9.5));
 
@@ -1356,7 +1418,7 @@ mod tests {
 
         // Only the server zeroes the counter; back in bed mid-fade, the
         // client's `Player.tick` clamps it straight to fully dark.
-        player.set_sleeping_pos(Some(bed));
+        player.set_sleeping_pos(Some(bed), Some(on(bed)));
         player.tick_sleep();
         assert_eq!(player.sleep_counter, 100);
     }
@@ -1433,6 +1495,47 @@ mod tests {
             player.in_water,
             "feet below the level-7 surface must still register water contact"
         );
+    }
+
+    #[test]
+    fn eyes_count_as_under_water_by_version() {
+        let water = |amount, falling| Fluid {
+            kind: FluidKind::Water,
+            amount,
+            falling,
+        };
+        let none = Fluid {
+            kind: FluidKind::Empty,
+            amount: 0,
+            falling: false,
+        };
+        // One source at 64 with air over it.
+        let pool = |y| if y == 64 { water(8, false) } else { none };
+        let open = |_| false;
+        let eyes = |eye_y, protocol| eyes_in_fluid(pool, open, FluidKind::Water, eye_y, protocol);
+        for protocol in [774, 775, 776, 777] {
+            assert!(eyes(64.5, protocol), "{protocol}");
+            assert!(!eyes(64.95, protocol), "{protocol}");
+            assert!(!eyes(65.0, protocol), "{protocol}");
+            assert!(!eyes_in_fluid(pool, open, FluidKind::Lava, 64.5, protocol));
+        }
+        // Level with the surface: in it since 26.1.
+        let surface = 64.0 + f64::from(8.0_f32 / 9.0);
+        assert!(!eyes(f64::from(64.0_f32 + 8.0 / 9.0), 774));
+        assert!(eyes(surface, 775));
+        // Under a solid ceiling a source is full since 26.3; a flow never is.
+        let roofed = |_| true;
+        let under = |fluid: Fluid, protocol| {
+            let pool = |y| if y == 64 { fluid } else { none };
+            eyes_in_fluid(pool, roofed, FluidKind::Water, 64.95, protocol)
+        };
+        assert!(!under(water(8, false), 776));
+        assert!(under(water(8, false), 777));
+        assert!(!under(water(8, true), 777));
+        assert!(!under(water(7, false), 777));
+        // The top of a column's lower block is the bottom of the next.
+        let column = |y| if y <= 64 { water(8, false) } else { none };
+        assert!(eyes_in_fluid(column, open, FluidKind::Water, 64.0, 776));
     }
 
     #[test]

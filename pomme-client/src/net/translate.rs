@@ -33,19 +33,20 @@
 //! - `animate` lost its swing actions to `swing_animation` (`entityId, hand,
 //!   {type, duration}`, rewritten back onto `animate`) and renumbered the rest
 //!   (wake up 0, critical hit 1, magic critical hit 2)
-//! - `update_advancements` moved each advancement's screen position out of
-//!   `DisplayInfo` to a float pair after the entry
 //! - `explode` appended a `playSound` bool
-//! - `EntityDataSerializers` appended `dye_color` (43), used only by the
-//!   cushion, whose entity type (like the poplar boats) has no native id
+//! - `EntityDataSerializers` appended `dye_color` (43), the cushion's, which is
+//!   read as the plain number it is
 //! - item ids diverge from 72 and `data_component_type` from 40
 //!   (`swing_animation` and `map_color` removed, thirteen components added),
 //!   and `pot_decorations`, inline trim materials and instruments, and
-//!   `teleport_randomly` changed their value layout. Every item-carrying packet
-//!   (containers, cursor, inventory, equipment, merchant offers, entity data,
-//!   creative slots) goes through 26.3's item grammar (`pomme_protocol::item`),
-//!   which remaps the ids, converts the four changed layouts and drops
-//!   components 26.2 lacks
+//!   `teleport_randomly` changed their value layout. The stacks of entity data,
+//!   recipes and particles go through 26.3's item grammar
+//!   (`pomme_protocol::item`), which remaps the ids, converts the four changed
+//!   layouts and drops components 26.2 lacks. Those the player handles
+//!   (containers, cursor, inventory, equipment, merchant offers, creative
+//!   slots, clicks) stay as they are for `item_codec::WireItems`, which tells
+//!   the server of them the way it told us, and so does `update_advancements`
+//!   for `advancement_wire`
 //! - `ByteBufCodecs.BIT_SET` (a byte array) replaced the long-array bitset in
 //!   the light masks (`level_chunk_with_light`, `light_update`) and the
 //!   `player_chat` partial filter mask
@@ -79,9 +80,9 @@
 //! - the `color` argument type was renamed `team_color` at the same id;
 //!   `commands` remaps every parser id by name, so the rename is bridged
 //! - 26.1 alone: item and component layouts are 26.2's, but item ids shift and
-//!   components past `sulfur_cube_content` sit one lower, so its stacks go
-//!   through 26.2's item grammar, which builds its game translation although
-//!   its packet ids match
+//!   components past `sulfur_cube_content` sit one lower, so the stacks of its
+//!   entity data go through 26.2's item grammar, which builds its game
+//!   translation although its packet ids match
 //!
 //! 1.21.11 -> 26.2 wire changes (all of the above — 1.21.11 matches 26.1 on
 //! those three layouts — plus):
@@ -378,7 +379,6 @@ use std::sync::Mutex;
 use azalea_buf::AzBuf;
 use azalea_inventory::components::Profile;
 use azalea_inventory::{ItemStack, ItemStackData};
-use azalea_protocol::packets::game::s_container_click::HashedStack;
 use azalea_protocol::packets::game::{ClientboundGamePacket, ServerboundGamePacket};
 use azalea_registry::Registry;
 use azalea_registry::builtin::DataComponentKind;
@@ -794,7 +794,6 @@ struct Ids777 {
     respawn_id: u32,
     animate_id: u32,
     level_particles_id: u32,
-    update_advancements_id: u32,
     level_chunk_id: u32,
     light_update_id: u32,
     player_chat_id: u32,
@@ -1242,10 +1241,6 @@ impl Translation {
             let named_nbt = ids.v763.is_some();
             if id == ids.set_entity_data_id {
                 translate_entity_data(id, payload, ids, self.to_native)
-            } else if let Some((items, rewrite)) =
-                ids.items.as_ref().and_then(|v| Some((v, v.rewrite(id)?)))
-            {
-                rewrite(id, payload, items.items(self.to_native))
             } else if ids.v774.as_ref().is_some_and(|v| id == v.level_chunk_id) {
                 let padding = if named_nbt {
                     SectionPadding::EntrySized
@@ -1288,8 +1283,6 @@ impl Translation {
                         return None;
                     }
                 }
-            } else if v777.is_some_and(|v| id == v.update_advancements_id) {
-                translate_update_advancements_777(id, payload, self.to_native)
             } else if id == ids.commands_id {
                 translate_commands(id, payload, ids.wire_registries, self.to_native)
             } else if v777.is_some_and(|v| id == v.recipe_book_add_id) {
@@ -1359,11 +1352,6 @@ impl Translation {
             return Vec::new();
         };
         let old = ids.outbound.get(id as usize).copied().flatten();
-        if let (Some(items), Some(old)) = (&ids.items, old)
-            && id == items.set_creative_mode_slot_id
-        {
-            return translate_creative_slot(old, &frame[pos..], items.codec, self.from_native);
-        }
         if let Some(v777) = &ids.v777 {
             if id == v777.swing_id {
                 return translate_swing_777(v777.punch_old_id, &frame[pos..]);
@@ -1500,9 +1488,9 @@ impl Translation {
         self.to_native.remap(registry, id)
     }
 
-    /// Whether the item-carrying packets arrive already in native ids (the
-    /// wire version's item grammar rewrote them), so their items aren't
-    /// remapped again after decoding.
+    /// Whether the wire version's item grammar is ported: its entity data
+    /// arrives rewritten into native ids, and a creative slot goes out in the
+    /// version's own.
     pub fn translates_items(&self) -> bool {
         self.game_ids
             .as_ref()
@@ -1520,7 +1508,6 @@ impl Translation {
     /// version's id space; `false` drops the packet (its subject no longer
     /// exists, e.g. the bed block entity removed in 26.2).
     pub fn remap_inbound(&self, packet: &mut ClientboundGamePacket) -> bool {
-        use ClientRegistry as R;
         match packet {
             ClientboundGamePacket::SetEntityData(p) => {
                 // `translate_entity_data` already remaps item-stack values
@@ -1536,64 +1523,23 @@ impl Translation {
                 }
                 true
             }
-            ClientboundGamePacket::MerchantOffers(_) if self.translates_items() => true,
-            ClientboundGamePacket::MerchantOffers(p) => {
-                // An `ItemCost` has no empty form, so an untranslatable base
-                // cost drops the offer rather than the whole trade list.
-                p.offers.retain_mut(|offer| {
-                    remap_stack(self.to_native, &mut offer.result);
-                    if offer
-                        .cost_b
-                        .as_mut()
-                        .is_some_and(|c| !remap_with(self.to_native, R::Item, &mut c.item))
-                    {
-                        offer.cost_b = None;
-                    }
-                    remap_with(self.to_native, R::Item, &mut offer.base_cost_a.item)
-                });
-                true
-            }
             _ => true,
         }
     }
 
     /// Remaps an outbound packet's static-registry ids into the launched
-    /// version's id space. Never drops the packet; entries the older version
-    /// lacks degrade to empty (the server resyncs the slot).
+    /// version's id space. Never drops the packet; an entry the older version
+    /// lacks degrades to empty (the server resyncs the slot).
     /// TODO: delimit `set_creative_mode_slot` component values for 1.21.5
-    /// through 1.21.11, which have no item grammar yet (see the
+    /// through 1.21.10, which have no item grammar yet (see the
     /// azalea-divergence list).
     pub fn remap_outbound(&self, packet: &mut ServerboundGamePacket) {
-        match packet {
-            ServerboundGamePacket::ContainerClick(p) => {
-                for (_, stack) in p.changed_slots.iter_mut() {
-                    self.remap_hashed(stack);
-                }
-                self.remap_hashed(&mut p.carried_item);
+        if let ServerboundGamePacket::SetCreativeModeSlot(p) = packet {
+            remap_stack(self.from_native, &mut p.item_stack);
+            if let ItemStack::Present(data) = &mut p.item_stack {
+                strip_untranslatable_components(self.from_native, data);
             }
-            ServerboundGamePacket::SetCreativeModeSlot(p) => {
-                remap_stack(self.from_native, &mut p.item_stack);
-                if let ItemStack::Present(data) = &mut p.item_stack {
-                    strip_untranslatable_components(self.from_native, data);
-                }
-            }
-            _ => {}
         }
-    }
-
-    fn remap_hashed(&self, stack: &mut HashedStack) {
-        use ClientRegistry as R;
-        let Some(item) = &mut stack.0 else { return };
-        if !remap_with(self.from_native, R::Item, &mut item.kind) {
-            stack.0 = None;
-            return;
-        }
-        item.components
-            .added_components
-            .retain_mut(|(kind, _)| remap_with(self.from_native, R::DataComponentType, kind));
-        item.components
-            .removed_components
-            .retain_mut(|kind| remap_with(self.from_native, R::DataComponentType, kind));
     }
 }
 
@@ -1687,7 +1633,6 @@ impl GameIds {
                 respawn_id: id(Clientbound, "respawn"),
                 animate_id: id(Clientbound, "animate"),
                 level_particles_id: id(Clientbound, "level_particles"),
-                update_advancements_id: id(Clientbound, "update_advancements"),
                 level_chunk_id: id(Clientbound, "level_chunk_with_light"),
                 light_update_id: id(Clientbound, "light_update"),
                 player_chat_id: id(Clientbound, "player_chat"),
@@ -1716,18 +1661,7 @@ impl GameIds {
                 move_player_pos_rot_id: id(Serverbound, "move_player_pos_rot"),
                 pending_accept: Mutex::new(None),
             }),
-            items: ItemCodec::for_protocol(protocol).map(|codec| ItemIds {
-                codec,
-                container_set_content_id: id(Clientbound, "container_set_content"),
-                container_set_slot_id: id(Clientbound, "container_set_slot"),
-                set_cursor_item_id: id(Clientbound, "set_cursor_item"),
-                set_player_inventory_id: id(Clientbound, "set_player_inventory"),
-                set_equipment_id: id(Clientbound, "set_equipment"),
-                merchant_offers_id: id(Clientbound, "merchant_offers"),
-                set_creative_mode_slot_id: id(Serverbound, "set_creative_mode_slot"),
-                update_advancements_id: (protocol < 775)
-                    .then(|| id(Clientbound, "update_advancements")),
-            }),
+            items: ItemCodec::for_protocol(protocol).map(|codec| ItemIds { codec }),
             v772: (protocol <= 772).then(|| Ids772 {
                 add_entity_id: id(Clientbound, "add_entity"),
                 set_entity_motion_id: id(Clientbound, "set_entity_motion"),
@@ -2295,8 +2229,7 @@ fn translate_cooldown_767(remaps: &RegistryRemaps, id: u32, payload: &[u8]) -> O
 }
 
 /// Writes a 26.2 hashed or component stack as a bare 1.20.4 item
-/// (`bool + item + i8 count + empty NBT`); components were already
-/// stripped by `remap_outbound` (no 765 component registry exists), so
+/// (`bool + item + i8 count + empty NBT`): with no 765 component registry,
 /// only the presence, item and count survive.
 fn write_old_item(out: &mut Vec<u8>, stack: Option<(u32, u32)>) {
     match stack {
@@ -3321,7 +3254,7 @@ fn translate_projectile_power_766(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
 /// Packet` in both references). A hash can't be reversed, so each stack is
 /// reconstructed bare (item + count, no components); the server reconciles
 /// any component mismatch by resyncing the slot. Item ids are already in
-/// the wire version's space (`remap_hashed` runs before encoding).
+/// the wire version's space (`item_codec::WireItems` writes them so).
 fn translate_container_click(old_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
     let rewrite = || {
         let mut cur = Cursor::new(payload);
@@ -3446,12 +3379,17 @@ fn legacy_entity_click(interact_old_id: u32, click: &EntityClick) -> Vec<Vec<u8>
 
 /// 26.3's appended `dye_color` serializer, which no native entity uses.
 const DYE_COLOR_SERIALIZER: u32 = 43;
+const INT_SERIALIZER: u32 = 1;
 
 /// The native serializer id for a 26.3 or 26.1 `EntityDataSerializers` id:
-/// 26.3 appended `dye_color` and shifted nothing, and 26.1 matches 26.2
-/// (registration blocks line-checked).
+/// 26.3 appended `dye_color`, an int on the wire, and shifted nothing, and
+/// 26.1 matches 26.2 (registration blocks line-checked).
 fn remap_serializer_777(old: u32) -> Option<u32> {
-    (old < DYE_COLOR_SERIALIZER).then_some(old)
+    match old {
+        0..DYE_COLOR_SERIALIZER => Some(old),
+        DYE_COLOR_SERIALIZER => Some(INT_SERIALIZER),
+        _ => None,
+    }
 }
 
 /// The native serializer id for a 1.21.11 `EntityDataSerializers` id: 26.x
@@ -3569,11 +3507,6 @@ fn translate_entity_data(
             if ids.v772.is_some() && old == COMPOUND_TAG_SERIALIZER {
                 // compound_tag values are network NBT; drop the entry.
                 skip_nbt_root(&mut cur, ids.v763.is_some())?;
-                continue;
-            }
-            if ids.v777.is_some() && old == DYE_COLOR_SERIALIZER {
-                // Only the cushion sends one, and its add_entity is dropped.
-                varint_span(&mut cur)?;
                 continue;
             }
             return None;
@@ -4042,30 +3975,10 @@ fn copy_particle_payload(
     Some(())
 }
 
-/// Native-space ids of the packets carrying item stacks, rewritten through
-/// the wire version's item grammar for versions that have one ported.
+/// The wire version's item grammar, for versions that have one ported.
 struct ItemIds {
     codec: &'static ItemCodec,
-    container_set_content_id: u32,
-    container_set_slot_id: u32,
-    set_cursor_item_id: u32,
-    set_player_inventory_id: u32,
-    set_equipment_id: u32,
-    merchant_offers_id: u32,
-    set_creative_mode_slot_id: u32,
-    /// Wire versions before 26.1, whose advancement icons are item stacks
-    /// rather than templates.
-    update_advancements_id: Option<u32>,
 }
-
-/// Translates item stacks from the wire version's grammar into native ids.
-#[derive(Clone, Copy)]
-struct Items<'a> {
-    codec: &'static ItemCodec,
-    remaps: &'a RegistryRemaps,
-}
-
-type ItemRewrite = fn(u32, &[u8], Items<'_>) -> Option<Vec<u8>>;
 
 impl ItemIds {
     fn items<'a>(&self, remaps: &'a RegistryRemaps) -> Items<'a> {
@@ -4074,19 +3987,13 @@ impl ItemIds {
             remaps,
         }
     }
+}
 
-    fn rewrite(&self, id: u32) -> Option<ItemRewrite> {
-        Some(match id {
-            i if i == self.container_set_content_id => translate_container_set_content,
-            i if i == self.container_set_slot_id => translate_container_set_slot,
-            i if i == self.set_cursor_item_id => translate_set_cursor_item,
-            i if i == self.set_player_inventory_id => translate_set_player_inventory,
-            i if i == self.set_equipment_id => translate_set_equipment,
-            i if i == self.merchant_offers_id => translate_merchant_offers,
-            i if Some(i) == self.update_advancements_id => translate_update_advancements_stacks,
-            _ => return None,
-        })
-    }
+/// Translates item stacks from the wire version's grammar into native ids.
+#[derive(Clone, Copy)]
+struct Items<'a> {
+    codec: &'static ItemCodec,
+    remaps: &'a RegistryRemaps,
 }
 
 impl Items<'_> {
@@ -4106,14 +4013,6 @@ impl Items<'_> {
         })
     }
 
-    /// `ItemStack.STREAM_CODEC`, which has no empty form: `Some(false)` when
-    /// the native version lacks the item.
-    fn non_empty_stack(self, cur: &mut Cursor<&[u8]>, out: &mut Vec<u8>) -> Option<bool> {
-        let at = out.len();
-        self.stack(cur, out)?;
-        Some(out[at..] != [0])
-    }
-
     /// `DataComponentPatch.STREAM_CODEC`.
     fn patch(self, cur: &mut Cursor<&[u8]>, out: &mut Vec<u8>) -> Option<()> {
         Self::read(cur, |r| {
@@ -4121,162 +4020,6 @@ impl Items<'_> {
                 .translate_patch(r, out, ItemCodec::native(), self.remaps)
         })
     }
-
-    /// `ItemCost.STREAM_CODEC`: an item, a count and exact-component
-    /// predicates, read in full; `Some(false)` (nothing written) when the
-    /// native version lacks the item.
-    fn cost(self, cur: &mut Cursor<&[u8]>, out: &mut Vec<u8>) -> Option<bool> {
-        let item = var_u32(cur)?;
-        let mut cost = Vec::new();
-        copy_varint(cur, &mut cost)?; // count
-        let predicates = var_u32(cur)?;
-        let mut kept = (0, Vec::new());
-        for _ in 0..predicates {
-            let carried = Self::read(cur, |r| {
-                self.codec.translate_typed_component(
-                    r,
-                    &mut kept.1,
-                    ItemCodec::native(),
-                    self.remaps,
-                )
-            })?;
-            kept.0 += u32::from(carried);
-        }
-        let Some(item) = self.remaps.remap(ClientRegistry::Item, item) else {
-            return Some(false);
-        };
-        wire::write_varint(out, item);
-        out.extend_from_slice(&cost);
-        wire::write_varint(out, kept.0);
-        out.extend_from_slice(&kept.1);
-        Some(true)
-    }
-}
-
-/// Serverbound `set_creative_mode_slot` from pomme's native encoding (a
-/// short slot, then an untrusted stack) into the wire version's ids.
-fn translate_creative_slot(
-    old_id: u32,
-    payload: &[u8],
-    wire_codec: &'static ItemCodec,
-    from_native: &RegistryRemaps,
-) -> Vec<Vec<u8>> {
-    let mut r = Reader::new(payload);
-    let mut out = Vec::with_capacity(payload.len() + 4);
-    wire::write_varint(&mut out, old_id);
-    let translated = r.bytes(2).and_then(|slot| {
-        out.extend_from_slice(slot);
-        ItemCodec::native().translate_untrusted_stack(&mut r, &mut out, wire_codec, from_native)
-    });
-    match translated {
-        Ok(()) => vec![out],
-        Err(e) => {
-            tracing::warn!("Suppressing an untranslatable creative slot: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// The frame id, then `head` (bytes copied verbatim), then `body`.
-fn item_frame(
-    id: u32,
-    payload: &[u8],
-    head: usize,
-    body: impl FnOnce(&mut Cursor<&[u8]>, &mut Vec<u8>) -> Option<()>,
-) -> Option<Vec<u8>> {
-    let mut cur = Cursor::new(payload);
-    cur.set_position(head as u64);
-    let mut out = Vec::with_capacity(payload.len() + 8);
-    wire::write_varint(&mut out, id);
-    out.extend_from_slice(payload.get(..head)?);
-    body(&mut cur, &mut out)?;
-    out.extend_from_slice(&payload[cur.position() as usize..]);
-    Some(out)
-}
-
-/// The length of a leading run of `varints` varints.
-fn varint_run_len(payload: &[u8], varints: usize) -> Option<usize> {
-    let mut cur = Cursor::new(payload);
-    for _ in 0..varints {
-        varint_span(&mut cur)?;
-    }
-    Some(cur.position() as usize)
-}
-
-/// `container_set_content`: container id, state id, the slots, the carried
-/// stack.
-fn translate_container_set_content(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, varint_run_len(payload, 2)?, |cur, out| {
-        let slots = var_u32(cur)?;
-        wire::write_varint(out, slots);
-        for _ in 0..=slots {
-            items.stack(cur, out)?;
-        }
-        Some(())
-    })
-}
-
-/// `container_set_slot`: container id, state id, a short slot, the stack.
-fn translate_container_set_slot(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, varint_run_len(payload, 2)? + 2, |cur, out| {
-        items.stack(cur, out)
-    })
-}
-
-fn translate_set_cursor_item(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, 0, |cur, out| items.stack(cur, out))
-}
-
-/// `set_player_inventory`: a slot, the stack.
-fn translate_set_player_inventory(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, varint_run_len(payload, 1)?, |cur, out| {
-        items.stack(cur, out)
-    })
-}
-
-/// `set_equipment`: the entity, then slot/stack pairs whose slot byte's high
-/// bit continues the list.
-fn translate_set_equipment(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, varint_run_len(payload, 1)?, |cur, out| {
-        loop {
-            let slot = read_u8(cur)?;
-            out.push(slot);
-            items.stack(cur, out)?;
-            if slot & 0x80 == 0 {
-                return Some(());
-            }
-        }
-    })
-}
-
-/// `merchant_offers`: per offer a base cost, the result, an optional second
-/// cost and a numeric tail. An offer with an item the native version lacks
-/// is left out, rather than shown cheaper or as a different trade.
-/// TODO: leaving an offer out renumbers the ones after it; map the indices
-/// once pomme sends trade selections (`select_trade`).
-fn translate_merchant_offers(id: u32, payload: &[u8], items: Items<'_>) -> Option<Vec<u8>> {
-    item_frame(id, payload, varint_run_len(payload, 1)?, |cur, out| {
-        let offers = var_u32(cur)?;
-        let (mut kept, mut body) = (0, Vec::new());
-        for _ in 0..offers {
-            let mut offer = Vec::new();
-            let base = items.cost(cur, &mut offer)?;
-            let result = items.non_empty_stack(cur, &mut offer)?;
-            let has_second = read_u8(cur)? != 0;
-            offer.push(u8::from(has_second));
-            let second = !has_second || items.cost(cur, &mut offer)?;
-            let tail_at = cur.position() as usize;
-            advance(cur, 25)?; // outOfStock, 4 ints, multiplier, demand
-            offer.extend_from_slice(&cur.get_ref()[tail_at..cur.position() as usize]);
-            if base && result && second {
-                kept += 1;
-                body.extend_from_slice(&offer);
-            }
-        }
-        wire::write_varint(out, kept);
-        out.extend_from_slice(&body);
-        Some(())
-    })
 }
 
 /// Copies a 26.3 component patch into native ids through 26.3's item
@@ -5361,134 +5104,6 @@ fn translate_level_particles_777(
     out.extend_from_slice(&(count as i32).to_be_bytes());
     out.extend_from_slice(&payload[..particle_end]);
     Some(out)
-}
-
-/// Rewrites `update_advancements`: 26.3 moved an advancement's screen
-/// position (two floats) out of `DisplayInfo` to a pair after each entry,
-/// sent even without a display. 26.2 reads the pair at the end of the
-/// display, so each entry is walked to put it back or drop it; the rest of
-/// the packet copies verbatim. Item ids stay in wire space like every
-/// version's.
-/// TODO: remap advancement icon items in `remap_inbound`.
-fn translate_update_advancements_777(
-    id: u32,
-    payload: &[u8],
-    remaps: &RegistryRemaps,
-) -> Option<Vec<u8>> {
-    let mut cur = Cursor::new(payload);
-    advance(&mut cur, 1)?; // reset
-    let count = var_u32(&mut cur)?;
-    let mut out = Vec::with_capacity(payload.len() + 1);
-    wire::write_varint(&mut out, id);
-    out.extend_from_slice(&payload[..cur.position() as usize]);
-    for _ in 0..count {
-        let entry_at = cur.position() as usize;
-        skip_utf(&mut cur)?; // id
-        skip_optional(&mut cur, skip_utf)?; // parent
-        let display_end = if read_u8(&mut cur)? != 0 {
-            skip_display_info(&mut cur, remaps)?;
-            Some(cur.position() as usize)
-        } else {
-            None
-        };
-        for _ in 0..var_u32(&mut cur)? {
-            for _ in 0..var_u32(&mut cur)? {
-                skip_utf(&mut cur)?; // requirement
-            }
-        }
-        advance(&mut cur, 1)?; // sends telemetry
-        let entry_end = cur.position() as usize;
-        advance(&mut cur, 8)?; // x, y
-        match display_end {
-            Some(end) => {
-                out.extend_from_slice(&payload[entry_at..end]);
-                out.extend_from_slice(&payload[entry_end..entry_end + 8]);
-                out.extend_from_slice(&payload[end..entry_end]);
-            }
-            None => out.extend_from_slice(&payload[entry_at..entry_end]),
-        }
-    }
-    out.extend_from_slice(&payload[cur.position() as usize..]);
-    Some(out)
-}
-
-/// Rewrites `update_advancements` from a wire version before 26.1: each
-/// `DisplayInfo` icon is an `ItemStack` in the wire version's item and
-/// component ids, which are translated (pomme reads the icon as an
-/// `ItemStack` too); an advancement whose icon item 26.2 lacks loses its
-/// display (it still counts, unshown). The rest of each entry, and the
-/// removals, progress and `showAdvancements` after the list, copy verbatim.
-fn translate_update_advancements_stacks(
-    id: u32,
-    payload: &[u8],
-    items: Items<'_>,
-) -> Option<Vec<u8>> {
-    let mut cur = Cursor::new(payload);
-    let mut out = Vec::with_capacity(payload.len() + 8);
-    wire::write_varint(&mut out, id);
-    copy_bytes(&mut cur, &mut out, 1)?; // reset
-    let count = copy_varint(&mut cur, &mut out)?;
-    let span = |cur: &mut Cursor<&[u8]>, skip: fn(&mut Cursor<&[u8]>) -> Option<()>| {
-        let at = cur.position() as usize;
-        skip(cur)?;
-        Some(at..cur.position() as usize)
-    };
-    for _ in 0..count {
-        copy_utf(&mut cur, &mut out)?; // id
-        if copy_bytes(&mut cur, &mut out, 1).map(|()| out[out.len() - 1])? != 0 {
-            copy_utf(&mut cur, &mut out)?; // parent
-        }
-        if read_u8(&mut cur)? != 0 {
-            let title = span(&mut cur, skip_nbt)?;
-            let description = span(&mut cur, skip_nbt)?;
-            let mut stack = Vec::new();
-            let shown = items.non_empty_stack(&mut cur, &mut stack)?;
-            let mut rest = Vec::new();
-            copy_varint(&mut cur, &mut rest)?; // frame type
-            let flags = read_i32(&mut cur)?;
-            rest.extend_from_slice(&flags.to_be_bytes());
-            if flags & 1 != 0 {
-                copy_utf(&mut cur, &mut rest)?; // background
-            }
-            copy_bytes(&mut cur, &mut rest, 8)?; // x, y
-            if shown {
-                out.push(1);
-                out.extend_from_slice(&payload[title]);
-                out.extend_from_slice(&payload[description]);
-                out.extend_from_slice(&stack);
-                out.extend_from_slice(&rest);
-            } else {
-                out.push(0);
-            }
-        } else {
-            out.push(0);
-        }
-        for _ in 0..copy_varint(&mut cur, &mut out)? {
-            for _ in 0..copy_varint(&mut cur, &mut out)? {
-                copy_utf(&mut cur, &mut out)?; // requirement
-            }
-        }
-        copy_bytes(&mut cur, &mut out, 1)?; // sends telemetry
-    }
-    out.extend_from_slice(&payload[cur.position() as usize..]);
-    Some(out)
-}
-
-/// Advances past a `DisplayInfo` body: two NBT components, an
-/// `ItemStackTemplate` (item, count, component patch), a varint type, an
-/// i32 flag set and a background identifier when its bit 0 is set.
-fn skip_display_info(cur: &mut Cursor<&[u8]>, remaps: &RegistryRemaps) -> Option<()> {
-    skip_nbt(cur)?; // title
-    skip_nbt(cur)?; // description
-    varint_span(cur)?; // item
-    varint_span(cur)?; // count
-    copy_component_patch(cur, &mut Vec::new(), remaps)?;
-    varint_span(cur)?; // type
-    let flags = read_i32(cur)?;
-    if flags & 1 != 0 {
-        skip_utf(cur)?; // background
-    }
-    Some(())
 }
 
 fn read_f64s<const N: usize>(cur: &mut Cursor<&[u8]>) -> Option<[f64; N]> {

@@ -125,6 +125,16 @@ impl fmt::Display for ComponentError {
 impl std::error::Error for ComponentError {}
 
 impl Component {
+    /// The translated text `text` with the name of the key bound to `key`.
+    pub fn naming_key(text: &str, key: &str) -> Self {
+        let key = Self::new(Content::Keybind(key.to_owned()));
+        Self::new(Content::Translate {
+            key: text.to_owned(),
+            fallback: None,
+            args: vec![Argument::Component(Box::new(key))],
+        })
+    }
+
     fn new(content: Content) -> Self {
         Self {
             content,

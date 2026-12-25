@@ -342,6 +342,24 @@ pub fn bake_model(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32) -> BakedEntity
     BakedEntityModel::new(parts, vertices, part_ranges)
 }
 
+/// `CushionModel.createBodyLayer`.
+pub fn bake_cushion_model() -> BakedEntityModel {
+    let cushion = EntityPart {
+        name: "cushion".into(),
+        offset: Vec3::new(23.0, 4.0, -7.0),
+        default_rotation: Vec3::ZERO,
+        cubes: vec![ModelCube {
+            origin: Vec3::new(-31.0, -4.0, -1.0),
+            size: Vec3::new(16.0, 4.0, 16.0),
+            tex_offset: (0, 0),
+            deformation: -0.005,
+            mirror: false,
+        }],
+        parent: None,
+    };
+    bake_model(vec![cushion], 64, 64)
+}
+
 pub fn bake_pig_model() -> BakedEntityModel {
     let mut parts = vec![
         EntityPart {

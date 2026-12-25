@@ -19,6 +19,7 @@ pub mod model_entity;
 pub mod name_tags;
 pub mod painting;
 pub mod shadow;
+pub mod shulker;
 pub mod status;
 pub mod thrown_item;
 pub mod villager;
@@ -30,6 +31,7 @@ use azalea_inventory::components::EquipmentSlot;
 use azalea_registry::builtin::EntityKind;
 use dimensions::EntityDimensions;
 use glam::DVec3;
+use shulker::ShulkerLid;
 
 use crate::attribute::AttributeMap;
 use crate::entity::components::{LookDirection, Position};
@@ -41,6 +43,7 @@ use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::pipelines::entity_renderer::{
     ARMOR_SLOTS, ArmorRenderInfo, armor_render_info,
 };
+use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateTable, FluidKind};
 use crate::world::chunk::ChunkStore;
 
@@ -314,6 +317,8 @@ impl SnifferState {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AllayAnim {
     pub dancing: bool,
+    /// `!Allay.canDuplicate`: it did a while ago.
+    pub has_duplicated: bool,
     pub holding_ticks: f32,
     pub prev_holding_ticks: f32,
     dancing_ticks: f32,
@@ -1115,6 +1120,7 @@ pub struct LivingEntity {
     pub bat_anim_start: Option<u32>,
     /// A breeze's `AnimationState`s: the tick each started at.
     pub breeze: BreezeClocks,
+    pub shulker: ShulkerLid,
     /// The tick the current state's animation started at.
     pub sniffer_state: SnifferState,
     pub sniffer_anim_start: Option<u32>,
@@ -1354,13 +1360,14 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
     dims
 }
 
-fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
-    let dims = living_entity_dimensions(entity);
-    Aabb::from_center(
-        entity.position.into(),
-        f64::from(dims.width) * 0.5,
-        f64::from(dims.height) * 0.5,
-    )
+/// Vanilla `Entity.getBoundingBox`.
+pub(crate) fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
+    if entity.entity_type == EntityKind::Shulker {
+        return entity
+            .shulker
+            .bounding_box(entity_scale(entity), entity.position.into());
+    }
+    living_entity_dimensions(entity).make_bounding_box(*entity.position)
 }
 
 /// Per-kind `pushEntities` / `doPush` overrides. Team rules, spectators and
@@ -1527,6 +1534,7 @@ impl LivingEntity {
             sniffer_state: SnifferState::Idling,
             sniffer_anim_start: None,
             breeze: BreezeClocks::default(),
+            shulker: ShulkerLid::default(),
             bee: BeeSim::default(),
             party_parrot: false,
             jukebox: None,
@@ -2431,6 +2439,9 @@ pub struct EntityStore {
     pub living: HashMap<i32, LivingEntity>,
     /// Vanilla `Level.isThundering`, set by the caller before each tick.
     pub thundering: bool,
+    /// What the shulkers that opened further this tick pushed: where, and how
+    /// far.
+    pub lid_pushes: Vec<(Aabb, DVec3)>,
 }
 
 impl EntityStore {
@@ -2438,6 +2449,7 @@ impl EntityStore {
         Self {
             living: HashMap::new(),
             thundering: false,
+            lid_pushes: Vec::new(),
         }
     }
 
@@ -2468,15 +2480,16 @@ impl EntityStore {
         }
     }
 
-    /// Apply LivingEntity SLEEPING_POS; `setPosToBed` is a plain `setPos`, so
-    /// the previous position and any interpolation are left alone.
-    pub fn set_sleeping_pos(&mut self, id: i32, pos: Option<BlockPos>) {
+    /// Apply LivingEntity SLEEPING_POS and move the sleeper to where it
+    /// `lies_at`; `setPosToBed` is a plain `setPos`, so the previous position
+    /// and any interpolation are left alone.
+    pub fn set_sleeping_pos(&mut self, id: i32, pos: Option<BlockPos>, lies_at: Option<Position>) {
         let Some(entity) = self.living.get_mut(&id) else {
             return;
         };
         entity.sleeping_pos = pos;
-        if let Some(pos) = pos {
-            entity.position = crate::world::block::sleeping_position(pos).into();
+        if let Some(position) = lies_at {
+            entity.position = position;
         }
     }
 
@@ -2548,6 +2561,11 @@ impl EntityStore {
                 entity.charging_crossbow = b
             }
             (EntityKind::Allay, 16, Bool(b)) => entity.allay.dancing = b,
+            (EntityKind::Allay, 17, Bool(b)) => entity.allay.has_duplicated = !b,
+            (EntityKind::Shulker, 16, Int(side)) => {
+                entity.shulker.attached = Direction::VALUES[side.rem_euclid(6) as usize]
+            }
+            (EntityKind::Shulker, 17, Byte(peek)) => entity.shulker.peek = peek as i8,
             (EntityKind::EnderDragon, dragon::PHASE_DATA, Int(phase)) => {
                 entity.dragon.phase = phase
             }
@@ -2976,6 +2994,7 @@ impl EntityStore {
     ) -> DVec3 {
         let mut local_push = DVec3::ZERO;
         let thundering = self.thundering;
+        self.lid_pushes.clear();
         for (&id, entity) in &mut self.living {
             // The vehicle this client drives moved this tick already
             // (`physics::ridden`), from where it was.
@@ -3095,6 +3114,11 @@ impl EntityStore {
             entity.age_in_ticks = entity.age_in_ticks.wrapping_add(1);
             if entity.entity_type == EntityKind::Breeze {
                 entity.breeze.tick(entity.pose, entity.age_in_ticks);
+            }
+            if entity.entity_type == EntityKind::Shulker {
+                let scale = entity_scale(entity);
+                self.lid_pushes
+                    .extend(entity.shulker.tick(scale, entity.position.into()));
             }
 
             if let Some(local_box) = local_push_box
@@ -3845,14 +3869,14 @@ mod tests {
         );
 
         let bed = BlockPos::new(2, 64, -5);
-        store.set_sleeping_pos(1, Some(bed));
+        store.set_sleeping_pos(1, Some(bed), Some(Position::new(2.5, 64.6875, -4.5)));
         let entity = &store.living[&1];
         assert_eq!(entity.sleeping_pos, Some(bed));
         assert_eq!(entity.position, Position::new(2.5, 64.6875, -4.5));
         // `setPos` leaves the previous position, so the sleeper lerps in.
         assert_eq!(entity.prev_position, Position::new(10.0, 70.0, 10.0));
 
-        store.set_sleeping_pos(1, None);
+        store.set_sleeping_pos(1, None, None);
         assert_eq!(store.living[&1].sleeping_pos, None);
         assert_eq!(
             store.living[&1].position,

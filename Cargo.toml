@@ -15,8 +15,9 @@ members = [
     "tools/ingame-test",
     "tools/protogen"
 ]
-# Steel is its own workspace; pomme-singleplayer reaches into it by path.
-exclude = ["third_party/SteelMC"]
+# Steel is its own workspace; pomme-singleplayer reaches into it by path. The
+# azalea crates stand in for azalea's own below.
+exclude = ["third_party/SteelMC", "third_party/azalea"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -49,21 +50,27 @@ tracing-subscriber = "0.3"
 # (azalea-rs/azalea#332) from git, since that branch was deleted.
 # azalea-block is replaced by the pomme-block shim (pomme owns block data);
 # the second patch table substitutes it under the azalea git workspace's own
-# path dependencies too.
+# path dependencies too. So are the crates in third_party/azalea, which know
+# what 26.3 added.
 [patch.crates-io]
 azalea-buf = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
 azalea-protocol = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
 azalea-crypto = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
 azalea-auth = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
-azalea-entity = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
+azalea-entity = { path = "third_party/azalea/azalea-entity" }
 azalea-block = { path = "pomme-block" }
 azalea-chat = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
 azalea-core = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
-azalea-registry = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
-azalea-inventory = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
+azalea-registry = { path = "third_party/azalea/azalea-registry" }
+azalea-registry-macros = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
+azalea-inventory = { path = "third_party/azalea/azalea-inventory" }
+azalea-inventory-macros = { git = "https://github.com/azalea-rs/azalea", rev = "ffedf17c9b6ff9fbafbf7e0d14c8d2366b2d0a32" }
 
 [patch."https://github.com/azalea-rs/azalea"]
 azalea-block = { path = "pomme-block" }
+azalea-entity = { path = "third_party/azalea/azalea-entity" }
+azalea-registry = { path = "third_party/azalea/azalea-registry" }
+azalea-inventory = { path = "third_party/azalea/azalea-inventory" }
 
 [profile.dev]
 opt-level = 1
