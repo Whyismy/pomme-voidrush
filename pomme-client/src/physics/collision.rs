@@ -3,6 +3,7 @@ use glam::{DVec3, dvec3};
 
 use super::aabb::Aabb;
 use super::block_shape::{self, CollisionContext};
+use super::cells;
 use crate::entity::components::Velocity;
 use crate::position::BlockPos;
 use crate::world::block::model::Direction;
@@ -28,6 +29,8 @@ pub struct CollisionWorld<'a> {
     /// The boxes of the entities that stop movement like a block does:
     /// boats, shulkers, a happy ghast to stand on.
     pub entities: &'a [Aabb],
+    /// The box on its way, which may be inside a block already.
+    pub mover: Option<Aabb>,
 }
 
 impl<'a> CollisionWorld<'a> {
@@ -39,6 +42,7 @@ impl<'a> CollisionWorld<'a> {
             piston_noclip: None,
             border: None,
             entities: &[],
+            mover: None,
         }
     }
 
@@ -144,6 +148,22 @@ impl CollisionWorld<'_> {
         false
     }
 
+    /// `BlockState.getCollisionShape` for nobody in particular: the boxes of
+    /// `state` at `pos`.
+    pub(crate) fn shape_at(&self, state: BlockState, pos: BlockPos, boxes: &mut Vec<Aabb>) {
+        if !self.special_boxes(state, pos, boxes) {
+            let table = self.block_state_table;
+            state_boxes(
+                table,
+                state,
+                pos,
+                &CollisionContext::EMPTY,
+                DVec3::ZERO,
+                boxes,
+            );
+        }
+    }
+
     fn for_each_block_collision(
         &self,
         region: &Aabb,
@@ -156,6 +176,7 @@ impl CollisionWorld<'_> {
             ctx,
             |x, y, z| self.chunks.get_block_state(x, y, z),
             |state, pos, boxes| self.special_boxes(state, pos, boxes),
+            self.mover.as_ref(),
             visit,
         );
     }
@@ -183,13 +204,14 @@ pub(crate) fn state_boxes(
 /// Vanilla `BlockCollisions`: scans one cell past the region so shapes that
 /// leave their cell (fences, walls) are found, keeping only those from the
 /// padding shell, and visits each block whose shape intersects the region
-/// with that whole shape.
+/// with that whole shape, and with its cells if the `mover` is inside.
 fn for_each_block_collision(
     block_state_table: BlockStateTable,
     region: &Aabb,
     ctx: &CollisionContext,
     state_at: impl Fn(i32, i32, i32) -> BlockState,
     special_boxes: impl Fn(BlockState, BlockPos, &mut Vec<Aabb>) -> bool,
+    mover: Option<&Aabb>,
     mut visit: impl FnMut(BlockPos, &[Aabb]),
 ) {
     let lo = |v: f64| (v - 1.0e-7).floor() as i32 - 1;
@@ -218,8 +240,13 @@ fn for_each_block_collision(
                 }
                 let pos = BlockPos::new(bx, by, bz);
                 boxes.clear();
+                let mut origin = Aabb::block(bx, by, bz).min;
                 if !special_boxes(state, pos, &mut boxes) {
                     state_boxes(block_state_table, state, pos, ctx, DVec3::ZERO, &mut boxes);
+                    origin = block_state_data.collision_shape_position(bx, by, bz);
+                }
+                if mover.is_some_and(|mover| boxes.iter().any(|b| b.intersects(mover))) {
+                    cells::add_cells(&mut boxes, origin);
                 }
                 if boxes.iter().any(|b| b.intersects(region)) {
                     visit(pos, &boxes);
@@ -362,6 +389,10 @@ pub fn resolve_collision(
     was_on_ground: bool,
     ctx: &CollisionContext,
 ) -> (DVec3, bool) {
+    let world = CollisionWorld {
+        mover: Some(player_aabb),
+        ..world
+    };
     let expanded = player_aabb.expand(*velocity);
     // `Entity.collide` looks for entities once, for the step up as well: only
     // along the move until 26.3, from then on as high as a step too.
@@ -453,6 +484,7 @@ mod tests {
                 }
             },
             |_, _, _| false,
+            None,
             |_, boxes| aabbs.extend_from_slice(boxes),
         );
         aabbs

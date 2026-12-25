@@ -164,6 +164,7 @@ pub(super) struct Rides<'a> {
     pub hands: [Option<ItemKind>; 2],
     pub living: &'a HashMap<i32, LivingEntity>,
     pub models: &'a ModelEntityStore,
+    pub protocol: i32,
 }
 
 impl<'a> Rides<'a> {
@@ -231,10 +232,11 @@ impl<'a> Rides<'a> {
             let led = is_mob(mount.entity_type) && !mount.no_ai;
             return led && mob.is_some_and(|mob| leads(mob.entity_type));
         }
-        // `AbstractBoat.getControllingPassenger`: whoever lives.
+        // `AbstractBoat.getControllingPassenger`: whoever lives, from 26.3 on
+        // only a player.
         let vehicle = self.models.entities.get(&vehicle);
         vehicle.is_some_and(|vehicle| model_entity::boat(vehicle.kind).is_some())
-            && (rider == self.player || mob.is_some())
+            && (self.is_player(rider) || mob.is_some() && self.protocol < PROTOCOL_26_3)
     }
 
     /// The vehicles under the player that this client moves
@@ -348,6 +350,7 @@ impl GameState {
             hands: hands.map(|stack| stack.map(|stack| stack.kind)),
             living: &self.entity_store.living,
             models: &self.model_entities,
+            protocol: session_protocol(),
         }
     }
 
@@ -695,6 +698,9 @@ impl GameState {
     pub fn board(&mut self, vehicle: i32, riders: &[i32]) {
         self.entity_store.set_passengers(vehicle, riders);
         self.model_entities.set_passengers(vehicle, riders);
+        if riders.contains(&self.player.entity_id) {
+            self.player.stand_up();
+        }
         if vehicle == self.player.entity_id {
             self.riding.carried = riders.to_vec();
         } else {
@@ -928,13 +934,20 @@ impl GameState {
             let turned = from + boat.drive.delta_rotation;
             RiderTurn::new(from, boat::rider_look(boat.y_rot, turned))
         });
+        if let Some(turn) = &self.rider_turn {
+            self.player.head_y_rot = turn.end;
+        }
     }
 
     /// `AbstractBoat.onPassengerTurned`: where the player ends up facing when
     /// the mouse turns them to `facing`.
     pub fn turn_rider(&mut self, facing: f32) -> f32 {
         let boat = self.riding_vehicle_id.and_then(|id| self.boat(id));
-        let end = boat.map_or(facing, |boat| boat::rider_look(boat.y_rot, facing));
+        let mut end = facing;
+        if let Some(boat) = boat {
+            end = boat::rider_look(boat.y_rot, facing);
+            self.player.head_y_rot = end;
+        }
         if let Some(turn) = &mut self.rider_turn {
             turn.end = end;
         }
@@ -974,7 +987,8 @@ mod tests {
     }
 
     /// This client moves the mount that obeys the player, the boat that is in
-    /// and what else follows from there, but not what only carries them.
+    /// (up to 26.2) and what else follows from there, but not what only
+    /// carries them.
     #[test]
     fn whoever_steers_moves_all_that_is_under_them() {
         let saddled = |vehicle: Option<i32>, passengers: &[i32]| {
@@ -987,7 +1001,7 @@ mod tests {
         let at = Position::default();
         models.spawn(3, EntityKind::OakBoat, at, DVec3::ZERO, 0.0, 0.0);
         models.set_passengers(3, &[2]);
-        let driven = |living: &HashMap<i32, LivingEntity>, player: i32| {
+        let driven_in = |protocol: i32, living: &HashMap<i32, LivingEntity>, player: i32| {
             let rides = Rides {
                 player,
                 vehicle: Some(2),
@@ -995,12 +1009,15 @@ mod tests {
                 hands: [None; 2],
                 living,
                 models: &models,
+                protocol,
             };
             rides.driven().collect::<Vec<_>>()
         };
+        let driven = |living: &HashMap<_, _>, player| driven_in(PROTOCOL_26_3, living, player);
         // The player, 1, on a horse, 2, in a boat, 3.
         let on_horse = HashMap::from([(2, saddled(Some(3), &[1, 4]))]);
-        assert_eq!(driven(&on_horse, 1), [2, 3]);
+        assert_eq!(driven_in(PROTOCOL_26_3 - 1, &on_horse, 1), [2, 3]);
+        assert_eq!(driven(&on_horse, 1), [2]);
         // Behind somebody else they move nothing.
         assert!(driven(&on_horse, 4).is_empty());
         // A horse on a pig leads it, but not one on an armor stand, or a slime.

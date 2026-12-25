@@ -485,7 +485,7 @@ impl ItemClick<'_> {
             return UseResult::Pass;
         };
         // The player looks out from inside something.
-        let ahead = by.aabb.expand(by.look.view_vector() * 5.0).deflate(-1.0);
+        let ahead = by.aabb.expand(by.view.view_vector() * 5.0).deflate(-1.0);
         let within = by.entities.iter().any(|entity| {
             entity.pick_radius.is_some_and(|radius| {
                 entity.aabb.intersects(&ahead) && entity.aabb.deflate(-radius).contains(by.eye)

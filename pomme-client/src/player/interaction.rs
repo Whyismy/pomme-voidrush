@@ -117,6 +117,8 @@ pub struct UseWorld<'a> {
     /// `isInWaterOrRain`.
     pub wet: bool,
     pub food: u32,
+    /// [`super::LocalPlayer::view_dir`].
+    pub view: LookDirection,
 }
 
 /// The clicks a tick has to answer, and the player's state as of the last
@@ -612,14 +614,16 @@ impl InteractionState {
     /// truncated at the block hit, the entity wins only if strictly closer.
     /// An entity hit beyond entity reach is a miss, not a block fallback.
     /// The active item's own `attack_range` (a spear's) is tried first, as
-    /// `LocalPlayer.raycastHitResult` does; `movement` is the player's
-    /// velocity, which carries that reach further ahead.
+    /// `LocalPlayer.raycastHitResult` does, the way the `head` faces;
+    /// `movement` is the player's velocity, which carries that reach further
+    /// ahead.
     #[allow(clippy::too_many_arguments)]
     pub fn update_target(
         &mut self,
         block_registry: &BlockRegistry,
         eye_pos: Position,
-        look_dir: LookDirection,
+        view: LookDirection,
+        head: LookDirection,
         chunks: &ChunkStore,
         entities: &EntityStore,
         pickables: &Pickables,
@@ -635,7 +639,7 @@ impl InteractionState {
                     range,
                     block_registry,
                     eye_pos,
-                    look_dir,
+                    head,
                     chunks,
                     entities,
                     pickables,
@@ -649,7 +653,7 @@ impl InteractionState {
                 pick_in_reach(
                     block_registry,
                     eye_pos,
-                    look_dir,
+                    view,
                     chunks,
                     entities,
                     pickables,
@@ -1202,6 +1206,7 @@ impl InteractionState {
             item_tags: world.item_tags,
             campfire_inputs: &world.campfire_inputs,
             look,
+            view: world.view,
             eye: eye_pos,
             aabb: player_aabb,
             sneaking: keys.sneaking,

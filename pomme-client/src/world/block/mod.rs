@@ -856,15 +856,17 @@ fn build_table(data: &EmbeddedBlocks) -> Vec<BlockStateData> {
                 replaceable: flag(&state_entry.v),
                 is_default: block.first_id + offset == block.default_id,
                 full_face_sturdy: state_entry.t.as_ref().map(|t| t.get(i)),
-                // Dynamic-shape blocks have no shape cache, which vanilla
-                // reports as large.
-                // TODO: dump `hasDynamicShape` for the other dynamic blocks.
-                large_collision_shape: special_collision == SpecialCollision::ShulkerBox
-                    || shape.is_some_and(|boxes| {
-                        boxes.iter().any(|b| {
-                            b[..3].iter().any(|&v| v < 0.0) || b[3..].iter().any(|&v| v > 1.0)
-                        })
-                    }),
+                // `hasLargeCollisionShape` holds for every block of a dynamic
+                // shape (`Properties.dynamicShape`), which isn't cached. Only
+                // these two of them leave their cell.
+                large_collision_shape: matches!(
+                    special_collision,
+                    SpecialCollision::ShulkerBox | SpecialCollision::MovingPiston
+                ) || shape.is_some_and(|boxes| {
+                    boxes
+                        .iter()
+                        .any(|b| b[..3].iter().any(|&v| v < 0.0) || b[3..].iter().any(|&v| v > 1.0))
+                }),
                 collision_shape_uses_offset: generated.collision_offset.get(i) != 0,
                 outline_shape_uses_offset: generated.outline_offset.get(i) != 0,
                 position_offset,
@@ -1998,6 +2000,8 @@ mod tests {
         for (name, large) in [
             ("oak_fence", true),
             ("cobblestone_wall", true),
+            ("shulker_box", true),
+            ("moving_piston", true),
             ("stone", false),
             ("oak_slab", false),
         ] {

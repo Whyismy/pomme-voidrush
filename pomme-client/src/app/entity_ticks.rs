@@ -200,12 +200,14 @@ impl GameState {
                 &[],
             ));
         }
+        let game_time = self.game_time();
         self.entity_store.tick_living(
             id,
             &self.chunk_store,
             self.block_registry.block_state_table(),
             self.player.position,
             self.server_simulation_distance,
+            game_time,
         );
     }
 
@@ -289,6 +291,7 @@ mod tests {
             hands: [None; 2],
             living: &living,
             models: &models,
+            protocol: crate::physics::vehicle::PROTOCOL_26_3,
         };
         Turns::new(rides, order, frozen, |id| idle.contains(&id))
     }

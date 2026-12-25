@@ -306,6 +306,13 @@ impl AttributeMap {
         self.instance(attribute).map(AttributeInstance::value)
     }
 
+    /// `attribute` starts from `base` if the server hasn't said otherwise.
+    pub fn start_from(&mut self, attribute: AttributeKind, base: f64) {
+        self.instances
+            .entry(attribute)
+            .or_insert_with(|| AttributeInstance::new(attribute, base));
+    }
+
     /// Puts `modifier` on `attribute`, or takes the one of its id off.
     pub fn set_modifier(
         &mut self,

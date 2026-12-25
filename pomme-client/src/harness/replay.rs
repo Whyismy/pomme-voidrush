@@ -130,6 +130,16 @@ pub fn before_tick(
             Ok(())
         }
         "E" => trace::end(core, connection),
+        // A frame, in which the mouse turns whoever sits in a boat, if by
+        // nothing.
+        "F" => {
+            if let Some(turn) = &game.rider_turn {
+                gfx.renderer.turn_camera_to(turn.end);
+            }
+            let facing = gfx.renderer.camera_look_dir().y_rot_deg();
+            gfx.renderer.turn_camera_to(game.turn_rider(facing));
+            Ok(())
+        }
         "Z" => {
             REPLAY.set(None);
             println!("[replay] over");

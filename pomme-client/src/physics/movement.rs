@@ -235,6 +235,8 @@ pub fn tick(
         player, input, world, tags, forward, strafe, sin_y_rot, cos_y_rot,
     );
     apply_effects_from_blocks(player, input, world);
+    // `Player.aiStep`, for what is aimed at next tick.
+    player.head_y_rot = player.look_dir.y_rot_deg();
 
     player.tick_air_supply();
     stop_flying_on_ground(player);

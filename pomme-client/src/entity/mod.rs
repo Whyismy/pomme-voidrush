@@ -1,4 +1,5 @@
 pub mod arrow;
+pub mod body_control;
 pub mod components;
 pub mod dimensions;
 pub mod display;
@@ -1052,6 +1053,7 @@ pub struct LivingEntity {
     pub passengers: Vec<i32>,
     /// What it keeps for being ridden, if it can be.
     pub mount: crate::physics::ridden::Mount,
+    body_control: body_control::BodyControl,
     /// Vanilla `DATA_LIVING_ENTITY_FLAGS`: the hand whose item is in use
     /// (0 main, 1 off), if any.
     pub using_hand: Option<u8>,
@@ -1598,6 +1600,7 @@ impl LivingEntity {
             vehicle: None,
             passengers: Vec::new(),
             mount: Default::default(),
+            body_control: Default::default(),
             using_hand: None,
             use_ticks: 0,
             kinetic_hit_ticks: None,
@@ -1814,15 +1817,6 @@ impl LivingEntity {
             self.head_y_rot_deg = (from + 1.0 / f64::from(self.head_steps) * left) as f32;
             self.head_steps -= 1;
         }
-    }
-
-    /// `LivingEntity.tick` keeps last tick's angles within half a turn of
-    /// this one's.
-    fn turn_old_angles(&mut self) {
-        let y_rot = near_angle(self.prev_look_dir.y_rot_deg(), self.look_dir.y_rot_deg());
-        self.prev_look_dir = LookDirection::new(y_rot, self.prev_look_dir.x_rot_deg());
-        self.prev_body_y_rot_deg = near_angle(self.prev_body_y_rot_deg, self.body_y_rot_deg);
-        self.prev_head_y_rot_deg = near_angle(self.prev_head_y_rot_deg, self.head_y_rot_deg);
     }
 
     /// Arm-swing progress 0..1 for the current frame. `swing_time` counts down,
@@ -2205,34 +2199,6 @@ impl LivingEntity {
                 self.golem_offer_flower_ticks = self.golem_offer_flower_ticks.saturating_sub(1);
             }
             _ => {}
-        }
-    }
-
-    /// Vanilla `LivingEntity.tickHeadTurn`.
-    // TODO: a `Mob` turns its body through `BodyRotationControl.clientTick`
-    // instead: the body snaps to its yaw while moving, follows the head past
-    // `getMaxHeadYRot` (75 by default, 15 for a goat, 1 for an axolotl), and
-    // turns to face the head after it holds still for 10 ticks.
-    pub fn tick_body_rotation(&mut self) {
-        let dx = self.position.x - self.prev_position.x;
-        let dz = self.position.z - self.prev_position.z;
-        let dist_sq = (dx * dx + dz * dz) as f32;
-
-        if dist_sq > 0.0025 {
-            let walk_dir = -(dx as f32).atan2(dz as f32).to_degrees();
-            let diff_from_look = wrap_degrees(self.look_dir.y_rot_deg() - walk_dir).abs();
-            let body_target = if diff_from_look > 95.0 && diff_from_look < 265.0 {
-                walk_dir - 180.0
-            } else {
-                walk_dir
-            };
-            let diff = wrap_degrees(body_target - self.body_y_rot_deg);
-            self.body_y_rot_deg += diff * 0.3;
-        }
-
-        let head_diff = wrap_degrees(self.head_y_rot_deg - self.body_y_rot_deg);
-        if head_diff.abs() > 50.0 {
-            self.body_y_rot_deg += head_diff - head_diff.signum() * 50.0;
         }
     }
 }
@@ -3086,8 +3052,13 @@ impl EntityStore {
         block_state_table: BlockStateTable,
         player_position: Position,
         simulation_distance: u32,
+        game_time: i64,
     ) {
         let thundering = self.thundering;
+        let first_rider = (self.living.get(&id)).and_then(|entity| entity.passengers.first());
+        let carries_mob = first_rider
+            .and_then(|rider| self.living.get(rider))
+            .is_some_and(|rider| body_control::is_mob(rider.entity_type));
         if let Some(entity) = self.living.get_mut(&id) {
             // `Creeper.tick` (the client's half): the fuse runs while the
             // creeper's swelling, the server ignites it.
@@ -3099,11 +3070,7 @@ impl EntityStore {
                 entity.creeper_swell =
                     (entity.creeper_swell + entity.creeper_swell_dir).clamp(0, CREEPER_MAX_SWELL);
             }
-            // A scared armadillo's body control skips its client tick.
-            if !(entity.entity_type == EntityKind::Armadillo && entity.armadillo.is_scared()) {
-                entity.tick_body_rotation();
-            }
-            entity.turn_old_angles();
+            entity.turn_body(carries_mob, game_time);
             // `LivingEntity.tick`: an elytra's wings ease toward their pose.
             let gliding = entity.is_fall_flying.then(|| {
                 let moved = DVec3::new(
@@ -3249,7 +3216,7 @@ pub fn update_walk_animation(
     walk_speed: &mut f32,
     prev_walk_speed: &mut f32,
 ) {
-    let distance = ((dx * dx + dy * dy + dz * dz) as f32).sqrt();
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
     let target_speed = (distance * 4.0).min(1.0);
     *prev_walk_speed = *walk_speed;
     *walk_speed += (target_speed - *walk_speed) * 0.4;
@@ -3924,7 +3891,7 @@ mod tests {
         for id in ids {
             let entity = store.living.get_mut(&id).unwrap();
             entity.tick_moved(CollisionWorld::new(&chunks, table));
-            store.tick_living(id, &chunks, table, Position::default(), 10);
+            store.tick_living(id, &chunks, table, Position::default(), 10, 0);
         }
     }
 

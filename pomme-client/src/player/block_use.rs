@@ -54,6 +54,8 @@ pub struct Clicker<'a> {
     /// `RecipePropertySet.CAMPFIRE_INPUT`, as item ids.
     pub campfire_inputs: &'a HashSet<u32>,
     pub look: LookDirection,
+    /// [`super::LocalPlayer::view_dir`].
+    pub view: LookDirection,
     pub eye: DVec3,
     pub aabb: Aabb,
     /// `isSecondaryUseActive`.

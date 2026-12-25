@@ -2896,8 +2896,13 @@ pub fn update_game(
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
         );
-        // `MouseHandler.turnPlayer` turns the player every frame, moved or not.
-        if core.input.is_cursor_captured() {
+        // `MouseHandler.turnPlayer` turns the player every frame, moved or not:
+        // in a session played back, the frames vanilla had.
+        #[cfg(feature = "test-harness")]
+        let own_frames = !crate::harness::replay::on();
+        #[cfg(not(feature = "test-harness"))]
+        let own_frames = true;
+        if own_frames && core.input.is_cursor_captured() {
             let facing = gfx.renderer.camera_look_dir().y_rot_deg();
             gfx.renderer.turn_camera_to(game.turn_rider(facing));
         }

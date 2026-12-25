@@ -15,7 +15,7 @@ use crate::entity::components::Position;
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::glide::{Gait, Glide, Guided, Pose};
 use crate::physics::boat::Boat;
-use crate::physics::vehicle::Place;
+use crate::physics::vehicle::{Body, Place};
 use crate::player::entity_use::Thing;
 
 /// How far a paddle's stroke moves on a tick (`AbstractBoat.tick`).
@@ -37,6 +37,9 @@ pub struct ModelEntity {
     /// A vehicle's way to where the server put it.
     pub glide: Glide,
     pub velocity: DVec3,
+    /// The speed the server last gave it
+    /// (`OldMinecartBehavior.targetDeltaMovement`).
+    sent_velocity: DVec3,
     pub y_rot: f32,
     pub x_rot: f32,
     pub prev_y_rot: f32,
@@ -264,6 +267,16 @@ impl Guided for ModelEntity {
             Gait::Jump
         }
     }
+
+    /// `OldMinecartBehavior.onInterpolationStart`: a cart is as fast again as
+    /// the server last said.
+    // TODO: not with the minecart improvements experiment on, where it doesn't
+    // glide this way at all (`NewMinecartBehavior`).
+    fn sent_on(&mut self) {
+        if minecart(self.kind).is_some() {
+            self.velocity = self.sent_velocity;
+        }
+    }
 }
 
 impl ModelEntity {
@@ -340,8 +353,6 @@ impl ModelEntity {
 
     /// `AbstractBoat.tick` and `AbstractMinecart.tick`: the paddles that row,
     /// left then right, if this is a boat and `rowed` by this client.
-    // TODO: up to 26.2 a minecart takes the speed the server last gave it
-    // when it starts to glide, and currents push one.
     pub fn tick_vehicle(&mut self, place: Place<'_>, rowed: bool) -> Option<[bool; 2]> {
         self.set_was_at(self.at());
         self.age = self.age.saturating_add(1);
@@ -349,9 +360,13 @@ impl ModelEntity {
         self.hurt_time = (self.hurt_time - 1).max(0);
         self.damage = (self.damage - 1.0).max(0.0);
         if boat(self.kind).is_none() {
-            let dims = || EntityDimensions::of(self.kind);
-            let at = self.glide.step(self.at(), dims, place.world);
+            let dims = EntityDimensions::of(self.kind);
+            let at = self.glide.step(self.at(), || dims, place.world);
             self.set_at(at);
+            // Only the server moves a cart, but a current here speeds it up.
+            let (at, speed) = (*self.position, self.velocity);
+            let drift = |body: &mut Body| body.base_tick(place);
+            (_, self.velocity) = self.drive.moved_by(dims, at, speed, drift);
             return None;
         }
         let mut boat = Boat {
@@ -524,6 +539,7 @@ impl ModelEntityStore {
                 prev_position: position,
                 glide,
                 velocity,
+                sent_velocity: velocity,
                 y_rot,
                 x_rot,
                 prev_y_rot: y_rot,
@@ -611,9 +627,11 @@ impl ModelEntityStore {
         Some(*vehicle.position + crate::physics::vehicle::turned(seat, vehicle.y_rot))
     }
 
+    /// `Entity.lerpMotion`.
     pub fn set_motion(&mut self, id: i32, velocity: DVec3) {
         if let Some(entity) = self.entities.get_mut(&id) {
             entity.velocity = velocity;
+            entity.sent_velocity = velocity;
         }
     }
 
@@ -955,6 +973,30 @@ mod tests {
         let bullet = store.entities.get_mut(&1).unwrap();
         bullet.moved(Some(DVec3::X), Some((90.0, 0.0)), &[], false, false);
         assert_eq!((bullet.position.x, bullet.y_rot), (1.0, 90.0));
+    }
+
+    /// A cart takes up the speed it was last told whenever it is sent on, but
+    /// not when it is sent where it is going, and a teleport gives it another
+    /// for once.
+    #[test]
+    fn a_cart_sent_on_is_as_fast_as_it_was_told() {
+        let mut store = store_with(EntityKind::Minecart, DVec3::X);
+        store.set_motion(1, DVec3::Z);
+        let cart = store.entities.get_mut(&1).unwrap();
+        cart.velocity = DVec3::ZERO;
+        cart.moved(Some(DVec3::X), None, &[], true, false);
+        assert_eq!(cart.velocity, DVec3::Z);
+        cart.velocity = DVec3::ZERO;
+        cart.moved(Some(DVec3::ZERO), None, &[], true, false);
+        assert_eq!(cart.velocity, DVec3::ZERO);
+        let (at, to) = (cart.at(), cart.goal());
+        cart.teleported(at, DVec3::Y, at, true);
+        assert_eq!(cart.velocity, DVec3::Y);
+        cart.teleported(to, DVec3::Y, at, true);
+        cart.moved(Some(DVec3::X), None, &[], true, false);
+        assert_eq!(cart.velocity, DVec3::Z);
+        tick_boat(&mut store);
+        assert_eq!(store.entities[&1].velocity, DVec3::Z);
     }
 
     #[test]

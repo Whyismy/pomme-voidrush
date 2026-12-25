@@ -356,6 +356,7 @@ impl Oracle {
             item_tags: &self.item_tags,
             campfire_inputs: &self.campfire_inputs,
             look: LookDirection::new(look[0], look[1]),
+            view: LookDirection::new(look[0], look[1]),
             eye: feet + DVec3::Y * f64::from(1.62_f32),
             aabb: Aabb::new(
                 feet - DVec3::new(half, 0.0, half),

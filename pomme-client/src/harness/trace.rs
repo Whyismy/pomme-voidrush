@@ -398,6 +398,9 @@ impl Trace {
 pub(super) fn player_state(game: &GameState) -> String {
     let p = &game.player;
     let v = *p.velocity;
+    // A boat has turned its rider by now, though the view is still about to.
+    let y_rot = p.look_dir.y_rot_deg();
+    let y_rot = (game.rider_turn.as_ref()).map_or(y_rot, |turn| turn.end);
     format!(
         "S {:?} {:?} {:?} v {:?} {:?} {:?} look {:?} {:?} ground {} sprint {} crouch {} swim {} glide {} fly {}",
         p.position.x,
@@ -406,7 +409,7 @@ pub(super) fn player_state(game: &GameState) -> String {
         v.x,
         v.y,
         v.z,
-        p.look_dir.y_rot_deg(),
+        y_rot,
         p.look_dir.x_rot_deg(),
         p.on_ground,
         p.sprinting,

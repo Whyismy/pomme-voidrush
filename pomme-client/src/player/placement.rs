@@ -163,8 +163,8 @@ impl<'a> PlaceContext<'a> {
     /// `Direction.orderedByNearest`.
     fn ordered_by_nearest(&self) -> [Direction; 6] {
         const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
-        let pitch = self.by.look.x_rot_deg() * DEG_TO_RAD;
-        let yaw = -self.by.look.y_rot_deg() * DEG_TO_RAD;
+        let pitch = self.by.view.x_rot_deg() * DEG_TO_RAD;
+        let yaw = -self.by.view.y_rot_deg() * DEG_TO_RAD;
         let (sin_x, cos_x) = (mth_sin(pitch), mth_cos(pitch));
         let (sin_y, cos_y) = (mth_sin(yaw), mth_cos(yaw));
         let east = if sin_y > 0.0 {

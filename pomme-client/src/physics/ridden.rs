@@ -211,7 +211,7 @@ impl Mount {
     }
 
     /// `Camel.refuseToMove`.
-    fn refuses(&self, game_time: i64) -> bool {
+    pub fn refuses(&self, game_time: i64) -> bool {
         self.sits() || self.changes_pose(game_time)
     }
 
@@ -291,9 +291,9 @@ pub fn on_player_jump(mount: &mut LivingEntity, amount: i32) {
     state.jump_pending = jump_pending_scale(amount);
 }
 
-/// An attribute's value, or what the mount's kind starts with.
-fn attribute(mount: &LivingEntity, kind: AttributeKind) -> f64 {
-    let default = match (kind, mount.entity_type) {
+/// What an attribute of a mount of the kind `mount` starts with.
+fn base_value(mount: EntityKind, kind: AttributeKind) -> f64 {
+    match (kind, mount) {
         (AttributeKind::MovementSpeed, EntityKind::Pig) => 0.25,
         (AttributeKind::MovementSpeed, EntityKind::Strider) => f64::from(0.175_f32),
         (AttributeKind::MovementSpeed, EntityKind::Nautilus) => 1.0,
@@ -310,8 +310,13 @@ fn attribute(mount: &LivingEntity, kind: AttributeKind) -> f64 {
         (AttributeKind::Gravity, _) => 0.08,
         (AttributeKind::FrictionModifier | AttributeKind::AirDragModifier, _) => 1.0,
         _ => 0.0,
-    };
-    mount.attributes.value(kind).unwrap_or(default)
+    }
+}
+
+/// An attribute's value.
+fn attribute(mount: &LivingEntity, kind: AttributeKind) -> f64 {
+    let value = mount.attributes.value(kind);
+    value.unwrap_or_else(|| base_value(mount.entity_type, kind))
 }
 
 /// `friction` under the mount's attribute `modifier`, which came with 26.2.
@@ -465,10 +470,17 @@ fn warm_up(mount: &mut LivingEntity, body: &Body, ride: Ride<'_>) {
     let warm = warm(world.chunks.get_block_state(at.x, at.y, at.z))
         || warm(body.block_stood_on(world))
         || body.in_lava();
-    let cold = shivers(warm, ride.strider, session_protocol());
+    set_cold(mount, shivers(warm, ride.strider, session_protocol()));
+}
+
+/// `Strider.setSuffocating`.
+fn set_cold(mount: &mut LivingEntity, cold: bool) {
     mount.mount.cold = cold;
+    let speed = AttributeKind::MovementSpeed;
+    let base = base_value(mount.entity_type, speed);
+    mount.attributes.start_from(speed, base);
     mount.attributes.set_modifier(
-        AttributeKind::MovementSpeed,
+        speed,
         crate::attribute::AttributeModifier {
             id: "minecraft:suffocating".to_owned(),
             amount: f64::from(-0.34_f32),
@@ -1075,6 +1087,19 @@ mod tests {
         assert!((ghast.head_y_rot_deg - 361.4).abs() < 1.0e-3);
         assert!((ghast.look_dir.y_rot_deg() - 1.4).abs() < 1.0e-3);
         assert_eq!(ghast.prev_look_dir.y_rot_deg(), ghast.body_y_rot_deg);
+    }
+
+    /// A strider that catches a cold is a third slower at once, whether or not
+    /// the server has said how fast it is.
+    #[test]
+    fn a_cold_strider_is_slower_at_once() {
+        let mut strider = mount(EntityKind::Strider);
+        let speed = |strider: &LivingEntity| attribute(strider, AttributeKind::MovementSpeed);
+        let warm = f64::from(0.175_f32);
+        set_cold(&mut strider, true);
+        assert_eq!(speed(&strider), warm + warm * f64::from(-0.34_f32));
+        set_cold(&mut strider, false);
+        assert_eq!(speed(&strider), warm);
     }
 
     #[test]

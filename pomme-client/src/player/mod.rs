@@ -24,6 +24,7 @@ use crate::entity::HURT_DURATION;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::physics::aabb::Aabb;
 use crate::physics::movement::SPRINT_SPEED_MODIFIER;
+use crate::physics::vehicle::PROTOCOL_26_3;
 use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateTable, Fluid, FluidKind};
 
@@ -202,6 +203,9 @@ pub struct LocalPlayer {
     pub velocity: Velocity,
     pub look_dir: LookDirection,
     pub prev_look_dir: LookDirection,
+    /// `yHeadRot`: where the last tick turned the head to, or a boat since.
+    /// The mouse turns only the rest of the player.
+    pub head_y_rot: f32,
     pub on_ground: bool,
     /// Vanilla `Entity.fallDistance`.
     pub fall_distance: f64,
@@ -384,6 +388,7 @@ impl LocalPlayer {
             velocity: Velocity::default(),
             look_dir: LookDirection::default(),
             prev_look_dir: LookDirection::default(),
+            head_y_rot: 0.0,
             on_ground: false,
             fall_distance: 0.0,
             health: 20.0,
@@ -702,6 +707,14 @@ impl LocalPlayer {
         }
     }
 
+    /// `Entity.startRiding`: the player stands up in whatever they board, room
+    /// for it or not.
+    pub fn stand_up(&mut self) {
+        self.swimming_pose = false;
+        self.flat_pose = false;
+        self.crouching = false;
+    }
+
     pub fn bounding_box(&self) -> Aabb {
         Aabb::from_center(self.position.into(), self.half_width(), self.height() / 2.0)
     }
@@ -763,6 +776,23 @@ impl LocalPlayer {
 
     pub fn eye_pos(&self) -> Position {
         self.position + dvec3(0.0, f64::from(self.eye_height), 0.0)
+    }
+
+    /// `Entity.getHeadLookAngle`'s way: that of a weapon with an
+    /// `attack_range`.
+    pub fn head_dir(&self) -> LookDirection {
+        LookDirection::new(self.head_y_rot, self.look_dir.x_rot_deg())
+    }
+
+    /// `Entity.getViewVector`'s way at the end of a tick, the crosshair's:
+    /// up to 26.2 a rider's follows their head (`LocalPlayer.getViewYRot`), a
+    /// tick behind the mouse.
+    pub fn view_dir(&self, rides: bool, protocol: i32) -> LookDirection {
+        if rides && protocol < PROTOCOL_26_3 {
+            self.head_dir()
+        } else {
+            self.look_dir
+        }
     }
 
     // TODO: OXYGEN_BONUS attribute - chance to skip air loss per tick
@@ -1407,6 +1437,20 @@ mod tests {
         assert_eq!(player.eye_height, 0.3);
     }
 
+    /// The mouse doesn't turn the head before the next tick, and up to 26.2 a
+    /// rider's crosshair is with it.
+    #[test]
+    fn a_riders_crosshair_follows_their_head() {
+        let mut player = LocalPlayer::new();
+        player.look_dir = LookDirection::new(35.0, -12.0);
+        player.head_y_rot = 20.0;
+        let head = LookDirection::new(20.0, -12.0);
+        assert_eq!(player.head_dir(), head);
+        assert_eq!(player.view_dir(true, PROTOCOL_26_3 - 1), head);
+        assert_eq!(player.view_dir(true, PROTOCOL_26_3), player.look_dir);
+        assert_eq!(player.view_dir(false, 774), player.look_dir);
+    }
+
     #[test]
     fn snapshot_render_state_clears_stale_interpolation_endpoints() {
         let mut player = LocalPlayer::new();
@@ -1572,6 +1616,20 @@ mod tests {
             SWIMMING_HEIGHT
         );
         assert_eq!(player.target_eye_height(), SWIMMING_EYE_HEIGHT);
+    }
+
+    /// Boarding ends a swim or a crouch even where there is no room to stand,
+    /// which would keep the pose as it was until they are off again.
+    #[test]
+    fn whoever_boards_something_stands_up() {
+        let mut player = LocalPlayer::new();
+        for pose in 0..3 {
+            player.swimming_pose = pose == 0;
+            player.flat_pose = pose == 1;
+            player.crouching = pose == 2;
+            player.stand_up();
+            assert_eq!(player.height(), STANDING_HEIGHT);
+        }
     }
 
     #[test]

@@ -2132,6 +2132,7 @@ impl AppCore {
                     let look = crate::entity::components::LookDirection::toward(from, target);
                     game.player.look_dir = look;
                     game.player.prev_look_dir = look;
+                    game.player.head_y_rot = look.y_rot_deg();
                     renderer.reset_camera(game.player.eye_pos(), look);
                 }
                 NetworkEvent::PlayerRotation {
@@ -2221,6 +2222,7 @@ impl AppCore {
                                 LookDirection::new(boat.y_rot, game.player.look_dir.x_rot_deg());
                             game.player.look_dir = look;
                             game.player.prev_look_dir = look;
+                            game.player.head_y_rot = boat.y_rot;
                             renderer.reset_camera(game.player.eye_pos(), look);
                         }
                         // `AbstractHorse.addPassenger`: a mount of that family
@@ -2230,7 +2232,7 @@ impl AppCore {
                             && crate::entity::is_abstract_horse(horse.entity_type)
                         {
                             let look = LookDirection::new(
-                                horse.prev_head_y_rot_deg,
+                                horse.prev_head_y_rot_deg % 360.0,
                                 horse.prev_look_dir.x_rot_deg(),
                             );
                             game.player.look_dir = look;
@@ -4610,10 +4612,13 @@ impl AppCore {
         // `LivingEntity.getActiveItem`: what is in use, or else in hand.
         let attack_range = hand_stacks[game.interaction.using_hand().map_or(0, |h| h as usize)]
             .and_then(crate::player::interaction::attack_range);
+        let rides = game.riding_vehicle_id.is_some();
+        let view = game.player.view_dir(rides, game.block_registry.protocol());
         game.interaction.update_target(
             &game.block_registry,
             game.player.aim_pos(),
-            game.player.look_dir,
+            view,
+            game.player.head_dir(),
             &game.chunk_store,
             &game.entity_store,
             &pickables(game),
@@ -4745,6 +4750,7 @@ impl AppCore {
             climbing,
             wet,
             food: game.player.food,
+            view,
         };
         let dirty = game.interaction.tick_actions(
             &game.block_registry,

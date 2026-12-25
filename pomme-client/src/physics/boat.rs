@@ -10,7 +10,7 @@ use crate::entity::dimensions::EntityDimensions;
 use crate::entity::glide::{Glide, Pose};
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
-use crate::physics::collision::{CollisionWorld, no_collision, state_boxes};
+use crate::physics::collision::{CollisionWorld, no_collision};
 use crate::physics::movement::{DEG_TO_RAD, mth_cos, mth_sin};
 use crate::physics::vehicle::{
     Body, Contact, Falls, PROTOCOL_26_1, PROTOCOL_26_3, Place, Traits, cells, fluid_height,
@@ -196,7 +196,6 @@ fn ground_friction(world: CollisionWorld<'_>, aabb: &Aabb) -> f32 {
         floor.min.z.floor() as i32 - 1,
         floor.max.z.ceil() as i32 + 1,
     );
-    let ctx = CollisionContext::entity(aabb.min.y, false, false);
     let mut boxes = Vec::new();
     let mut friction = 0.0_f32;
     let mut count = 0_u32;
@@ -218,14 +217,7 @@ fn ground_friction(world: CollisionWorld<'_>, aabb: &Aabb) -> f32 {
                     continue;
                 }
                 boxes.clear();
-                state_boxes(
-                    world.block_state_table,
-                    state,
-                    BlockPos::new(x, y, z),
-                    &ctx,
-                    DVec3::ZERO,
-                    &mut boxes,
-                );
+                world.shape_at(state, BlockPos::new(x, y, z), &mut boxes);
                 if boxes.iter().any(|b| b.intersects(&floor)) {
                     friction += data.movement_friction();
                     count += 1;
@@ -585,9 +577,11 @@ mod tests {
             x_rot: 0.0,
         };
 
-        let mut drive = Drive::default();
-        drive.water_level = 64.0;
-        drive.delta_rotation = 10.0;
+        let mut drive = Drive {
+            water_level: 64.0,
+            delta_rotation: 10.0,
+            ..Drive::default()
+        };
         let mut boat = moving;
         world_free(Status::InWater, &mut drive, &mut boat);
         let lift = (64.0 - 63.5) / HEIGHT * (GRAVITY / 0.65);
@@ -595,8 +589,10 @@ mod tests {
         assert!((boat.velocity.x - f64::from(0.9_f32)).abs() < 1.0e-9);
         assert_eq!(drive.delta_rotation, 9.0);
 
-        let mut drive = Drive::default();
-        drive.land_friction = 0.6;
+        let mut drive = Drive {
+            land_friction: 0.6,
+            ..Drive::default()
+        };
         let mut boat = moving;
         world_free(Status::OnLand, &mut drive, &mut boat);
         assert_eq!(boat.velocity.y, -GRAVITY);
@@ -634,6 +630,31 @@ mod tests {
         };
         assert_eq!(push(1).0, at);
         assert!((push(2).0.y - at.y - 0.3).abs() < 1.0e-9);
+    }
+
+    /// A piston on its way in is ground to stand on like any other, its head
+    /// two cells above where it is.
+    #[test]
+    fn a_boat_stands_on_a_moving_piston() {
+        let chunks = crate::world::chunk::ChunkStore::with_origin_chunk();
+        let table = crate::world::block::BlockStateTable::native();
+        let moving = table.find_state("moving_piston", &[("facing", "up"), ("type", "normal")]);
+        chunks.set_block_state(8, 62, 8, moving, table);
+        let base = table.find_state("piston", &[("facing", "up"), ("extended", "false")]);
+        let mut anim = crate::world::block_entity_anim::BlockEntityAnimStore::default();
+        let piston = MovingPiston::new(base, Direction::Up, false, true);
+        anim.pistons.insert(BlockPos::new(8, 62, 8), piston);
+        let place = Place {
+            world: CollisionWorld::with_block_entities(&chunks, table, &anim),
+            fast_lava: false,
+        };
+        let at = DVec3::new(8.5, 64.0, 8.5);
+        assert_eq!(ground_friction(place.world, &bounding_box(at)), 0.6);
+        let falls = DVec3::Y * -0.04;
+        let (after, _) = (Drive::default()).moved_by(DIMENSIONS, at, falls, |boat| {
+            boat.move_by_speed(place);
+        });
+        assert_eq!(after, at);
     }
 
     /// A boat rowed at another's box stops against it; one it is already

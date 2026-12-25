@@ -134,6 +134,17 @@ impl Gait {
     }
 }
 
+/// What came of sending an entity somewhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// It is there at once.
+    There(Pose),
+    /// It is off to there now (`Entity.onInterpolationStart`).
+    New,
+    /// It was going there already.
+    Same,
+}
+
 /// `InterpolationHandler`: an entity's way to where the server put it, what
 /// moves it meanwhile added to the way.
 #[derive(Clone, Debug, Default)]
@@ -268,9 +279,8 @@ impl Glide {
         self.base
     }
 
-    /// `Entity.moveOrInterpolateTo`: sends what is `at` some place to another,
-    /// or tells where it is at once if its kind doesn't glide.
-    fn send(&mut self, at: Pose, sent: Sent<'_>, gait: Gait) -> Option<Pose> {
+    /// `Entity.moveOrInterpolateTo`: sends what is `at` some place to another.
+    fn send(&mut self, at: Pose, sent: Sent<'_>, gait: Gait) -> Way {
         let goal = self.goal();
         let was = goal.unwrap_or(at);
         let (y_rot, x_rot) = sent.rotation.unwrap_or((was.y_rot, was.x_rot));
@@ -280,8 +290,8 @@ impl Glide {
             x_rot,
         };
         match gait {
-            Gait::Jump => return Some(to.settled()),
-            _ if goal == Some(to) => return None,
+            Gait::Jump => return Way::There(to.settled()),
+            _ if goal == Some(to) => return Way::Same,
             Gait::Even => self.pace = Pace::Even(GLIDE_STEPS),
             Gait::Stops(interval) => {
                 let mut stops = match std::mem::take(&mut self.pace) {
@@ -303,7 +313,7 @@ impl Glide {
         }
         self.to = to;
         self.left = at;
-        None
+        Way::New
     }
 
     pub fn cancel(&mut self) {
@@ -425,6 +435,9 @@ pub trait Guided {
     fn glide_mut(&mut self) -> &mut Glide;
     fn gait(&self) -> Gait;
 
+    /// `Entity.onInterpolationStart`: the server sent it somewhere new.
+    fn sent_on(&mut self) {}
+
     /// Where it is going, or is (`PositionMoveRotation.of`).
     fn goal(&self) -> Pose {
         self.glide().goal().unwrap_or_else(|| self.at())
@@ -432,8 +445,10 @@ pub trait Guided {
 
     fn send(&mut self, sent: Sent<'_>) {
         let (at, gait) = (self.at(), self.gait());
-        if let Some(there) = self.glide_mut().send(at, sent, gait) {
-            self.set_at(there);
+        match self.glide_mut().send(at, sent, gait) {
+            Way::There(there) => self.set_at(there),
+            Way::New => self.sent_on(),
+            Way::Same => {}
         }
     }
 
@@ -667,7 +682,7 @@ mod tests {
         assert_eq!((goal.position.x, goal.y_rot), (3.0, 40.0));
         let shulker = Gait::of_living_in(EntityKind::Shulker, PROTOCOL_26_3);
         let there = Glide::default().send(at(0.0), to(3.0), shulker);
-        assert_eq!(there, Some(at(3.0)));
+        assert_eq!(there, Way::There(at(3.0)));
     }
 
     /// Only from 26.3 on do the living glide by stops, a player's as often as

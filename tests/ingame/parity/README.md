@@ -68,8 +68,19 @@ session is one of
 - `T`, a tick of the client's, `A` and what the script did in it, `B` and `E`
   with a scenario's name before and after it, `J` once the loading screen is
   gone and `Z` at the end;
+- `F`, a frame drawn while the player sat in a boat: the mouse turns them in
+  each, if by nothing, and keeps them within the boat's reach;
 - `S` and `e`, where the player and everybody else were after that tick, and
   `#`, a command of the server's: for whoever compares.
+
+`compare.py <session.log> <out>` does: it shows where a scenario's packets, or
+the way of anybody in it, first part from vanilla's.
+
+Scripts written by hand only ask about the rules one thought of. `wild.py
+<folder> 3` writes three random rides for each mount: rough ground with
+pistons, slime and water in it, every key at any time, and a server that
+teleports the mount, slows it or takes the player off it. Recorded in one
+session and played back they find what was forgotten.
 
 ## The one deliberate difference
 
