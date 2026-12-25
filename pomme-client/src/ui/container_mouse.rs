@@ -57,7 +57,7 @@ pub enum Widget {
 pub struct SlotLayout {
     /// The panel. What is off it is outside the screen.
     pub panel: [f32; 4],
-    /// What else isn't outside: an open recipe book.
+    /// What else isn't outside, such as an open recipe book.
     pub beside: Vec<[f32; 4]>,
     pub slots: Vec<(u16, [f32; 4])>,
     pub widgets: Vec<([f32; 4], Widget)>,
@@ -95,7 +95,7 @@ impl SlotLayout {
     }
 }
 
-fn holds([x, y, w, h]: &[f32; 4], (at_x, at_y): (f32, f32)) -> bool {
+pub(super) fn holds([x, y, w, h]: &[f32; 4], (at_x, at_y): (f32, f32)) -> bool {
     at_x >= *x && at_x < x + w && at_y >= *y && at_y < y + h
 }
 
@@ -249,6 +249,32 @@ impl ContainerMouse {
 
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// The slots on the screen make way for others before it is drawn again.
+    /// The one the cursor was on.
+    pub fn lose_slots(&mut self) -> Option<u16> {
+        // A press on another is no second one on the last.
+        self.last_slot = Some(u16::MAX);
+        self.hovered.take()
+    }
+
+    /// Leaves a drag without the slots it went over.
+    pub fn restart_drag(&mut self) {
+        if let Some(drag) = &mut self.drag {
+            drag.slots.clear();
+        }
+    }
+
+    /// The button that is down, by the press last seen.
+    pub fn held(&self) -> Option<MouseButton> {
+        self.held
+    }
+
+    /// The button was let go over something that has nothing to do with the
+    /// slots.
+    pub fn let_go(&mut self) {
+        self.held = None;
     }
 
     /// The recipe book had the press, or on a screen too narrow for both all
@@ -468,6 +494,30 @@ impl ContainerMouse {
         }
     }
 
+    /// `checkHotbarKeyPressed`: a key for a hotbar slot or the offhand swaps
+    /// what is under the cursor with that, with nothing in hand. Whether it
+    /// was one.
+    pub fn swap_key(
+        &self,
+        menu: &mut Menu<'_>,
+        bindings: &KeyBindings,
+        input: InputKey,
+        actions: &mut dyn Actions,
+    ) -> bool {
+        let Some(slot) = self.hovered.filter(|_| menu.carried.is_empty()) else {
+            return false;
+        };
+        let is = |action: Action| bindings.matches(action, &input);
+        let to = if is(Action::SwapOffhand) {
+            Some(OFFHAND)
+        } else {
+            HOTBAR_SLOTS.into_iter().position(is)
+        };
+        let Some(to) = to else { return false };
+        click_slot(menu, MenuClick::swap(slot, to), actions);
+        true
+    }
+
     /// `keyPressed`, for a key no text field took.
     pub fn key(
         &self,
@@ -477,22 +527,12 @@ impl ContainerMouse {
         ctrl: bool,
         actions: &mut dyn Actions,
     ) {
+        self.swap_key(menu, bindings, input, actions);
         let Some(slot) = self.hovered else { return };
-        let is = |action: Action| bindings.matches(action, &input);
-        if menu.carried.is_empty() {
-            // `checkHotbarKeyPressed` takes the first.
-            let to = if is(Action::SwapOffhand) {
-                Some(OFFHAND)
-            } else {
-                HOTBAR_SLOTS.into_iter().position(is)
-            };
-            if let Some(to) = to {
-                click_slot(menu, MenuClick::swap(slot, to), actions);
-            }
-        }
-        if menu.item(usize::from(slot)).is_empty() {
+        if menu.stack_at(slot as i16).is_empty() {
             return;
         }
+        let is = |action: Action| bindings.matches(action, &input);
         if is(Action::PickBlock) {
             let clone = MenuClick::new(slot as i16, 0, ClickType::Clone);
             click_slot(menu, clone, actions);

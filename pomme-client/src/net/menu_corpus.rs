@@ -16,10 +16,13 @@
 //! mouse and the keys: `place N X Y` is where a slot is on its panel and
 //! `bind ACTION BUTTON` a mouse button bound to a key's action. `press BUTTON
 //! X Y SHIFT MS`, `release BUTTON X Y SHIFT`, `drag X Y`, `scroll X Y` and
-//! `key ACTION CTRL` came in, a frame being drawn after each `drag`.
+//! `key ACTION CTRL` came in, a frame being drawn after each `drag`. The menu
+//! `creative` has the creative inventory on screen ([`creative`]).
 //!
 //! `POMME_MENU_CLICKS=<file>`, made by a client of `POMME_PROTOCOL`, is a
 //! whole recording (`tools/menu-oracle`) to play in place of the samples.
+
+mod creative;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -193,6 +196,9 @@ impl Server {
             })
             .collect();
         let value = |key: &str| values.get(key).copied().unwrap_or(0);
+        if name == "creative" {
+            return creative::play(self, value("selected") as usize, lines);
+        }
 
         let kind = kind(name, value("columns") as u8);
         let mut state = MenuState::new(kind);
@@ -384,7 +390,7 @@ impl Actions for Wire<'_> {
         let frame = self.items.container_click_frame(&click, registries);
         let outcome = std::mem::take(&mut menu.outcome);
         self.told
-            .push(Told::Click(Click::read(&frame), outcome.drops));
+            .push(Told::Click(Click::read(&frame), outcome.drops.len() as u32));
     }
 
     fn press(&mut self, _: &mut Menu<'_>, widget: Widget) -> bool {
@@ -426,15 +432,7 @@ impl Hands {
                 let [slot, x, y] = numbers(rest);
                 self.layout.add_slot(slot as u16, x as f32, y as f32, 1.0);
             }
-            _ => {
-                let (name, button) = rest.split_once(' ').expect("a button");
-                let action = action(name);
-                let input = match button {
-                    "key" => key(action),
-                    _ => InputKey::Mouse(mouse_button(button)),
-                };
-                self.bindings.set(action, vec![input]);
-            }
+            _ => bind(&mut self.bindings, rest),
         }
     }
 
@@ -481,6 +479,17 @@ impl Hands {
             _ => panic!("{word}"),
         }
     }
+}
+
+/// Puts an action on a mouse button, or on its key.
+fn bind(bindings: &mut KeyBindings, line: &str) {
+    let (name, button) = line.split_once(' ').expect("a button");
+    let action = action(name);
+    let input = match button {
+        "key" => key(action),
+        _ => InputKey::Mouse(mouse_button(button)),
+    };
+    bindings.set(action, vec![input]);
 }
 
 fn action(name: &str) -> Action {

@@ -168,8 +168,8 @@ pub struct Bind {
     pub keys: Option<Vec<String>>,
 }
 
-/// A creative item-tab cell: one of `slot` (hotbar, 36-44) or `catalog`,
-/// optionally `offset` GUI pixels from its centre.
+/// A slot of the creative inventory: one of `slot` (the player's, 36-44 on an
+/// item tab) or `catalog`, optionally `offset` GUI pixels from its centre.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hover {

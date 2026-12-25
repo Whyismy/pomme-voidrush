@@ -9,7 +9,7 @@ use super::common::{
     push_item_icon,
 };
 use super::container_mouse::{DragPreview, SlotLayout, Widget};
-use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
+use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
 
 /// Where a container screen's frame put things.
 #[derive(Default)]
@@ -58,6 +58,7 @@ pub struct ContainerInput {
 }
 
 /// The centered container panel's placement on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panel {
     pub scale: f32,
     pub ox: f32,
@@ -70,7 +71,22 @@ pub struct Panel {
 }
 
 impl Panel {
-    fn rect(&self) -> [f32; 4] {
+    /// A panel of `w` by `h` GUI units in the middle of the screen.
+    pub fn centered(screen: (f32, f32), gs: f32, (w, h): (f32, f32)) -> Self {
+        let scale = panel_scale(screen.0, screen.1, gs, w, h);
+        let (w, h) = (w * scale, h * scale);
+        Self {
+            scale,
+            ox: (screen.0 - w) / 2.0,
+            oy: (screen.1 - h) / 2.0,
+            w,
+            h,
+            screen,
+            gs,
+        }
+    }
+
+    pub(super) fn rect(&self) -> [f32; 4] {
         [self.ox, self.oy, self.w, self.h]
     }
 
@@ -143,23 +159,15 @@ pub fn push_backdrop(
     panel_w: f32,
     panel_h: f32,
 ) -> Panel {
-    let scale = panel_scale(screen_w, screen_h, gs, panel_w, panel_h);
-    let w = panel_w * scale;
-    let h = panel_h * scale;
-    let ox = (screen_w - w) / 2.0;
-    let oy = (screen_h - h) / 2.0;
-
     push_transparent_background(elements, screen_w, screen_h);
+    Panel::centered((screen_w, screen_h), gs, (panel_w, panel_h))
+}
 
-    Panel {
-        scale,
-        ox,
-        oy,
-        w,
-        h,
-        screen: (screen_w, screen_h),
-        gs,
-    }
+/// The tooltip of a stack, whatever screen it is on.
+pub fn stack_tooltip(stack: &ItemStack, advanced: bool) -> Vec<TooltipLine> {
+    use crate::ui::chat::{item_tooltip_lines, stack_tooltip_value};
+    stack_tooltip_value(stack)
+        .map_or_else(Vec::new, |value| item_tooltip_lines(&value, None, advanced))
 }
 
 /// The dimmed backdrop and the centered 176 x `panel_h` container background
@@ -348,13 +356,23 @@ impl<'e> SlotCtx<'e> {
     /// Vanilla `AbstractContainerScreen.renderTooltip`: with nothing carried,
     /// the hovered slot's stack shows its tooltip at the cursor.
     pub fn finish(self, cursor_item: &ItemStack) -> (ContainerResult, ItemStack) {
+        self.finish_with(cursor_item, |_, stack| stack_tooltip(stack, false))
+    }
+
+    /// As [`Self::finish`], with `tooltip` for what is said of the stack in a
+    /// slot. A bundle has a tooltip of its own (`bundle::push_hovered`).
+    pub fn finish_with(
+        self,
+        cursor_item: &ItemStack,
+        tooltip: impl FnOnce(u16, &ItemStack) -> Vec<TooltipLine>,
+    ) -> (ContainerResult, ItemStack) {
         if cursor_item.is_empty()
-            && let Some(item @ ItemStack::Present(_)) = &self.hovered_item
+            && let (Some(slot), Some(item)) = (self.hovered, &self.hovered_item)
+            && item
+                .as_present()
+                .is_some_and(|data| !super::bundle::is_bundle(data))
         {
-            let lines = match crate::ui::chat::stack_tooltip_value(item) {
-                Some(value) => crate::ui::chat::item_tooltip_lines(&value, None, false),
-                None => Vec::new(),
-            };
+            let lines = tooltip(slot, item);
             if !lines.is_empty() {
                 super::common::push_tooltip_lines(
                     self.elements,

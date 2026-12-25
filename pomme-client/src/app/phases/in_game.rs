@@ -27,7 +27,7 @@ use crate::entity::{EntityStore, ItemEntityStore, lerp_angle};
 use crate::net::connection::ConnectionHandle;
 use crate::player::LocalPlayer;
 use crate::player::enchantments::EnchantmentRules;
-use crate::player::interaction::{HANDS, HitResult, InteractionHand, InteractionState};
+use crate::player::interaction::{HANDS, HitResult, InteractionState};
 use crate::player::menu_click::{ContainerKind, MenuState};
 use crate::player::tab_list::TabList;
 use crate::position::{BlockPos, ChunkPos};
@@ -1086,14 +1086,25 @@ impl GameState {
         }
     }
 
+    /// Shows the player's own menu, with what the creative inventory left in
+    /// its hand.
     pub fn open_survival_inventory(&mut self) {
         self.inventory_open = true;
         self.menu_mouse = ContainerMouse::default();
+        let carried = std::mem::take(&mut self.creative_state.cursor_item);
+        if carried.is_present() {
+            self.cursor_item = carried;
+        }
     }
 
     pub fn open_creative_inventory(&mut self) {
         self.creative_inventory_open = true;
         self.creative_state.reopen();
+        self.menu_mouse = ContainerMouse::default();
+        let carried = std::mem::take(&mut self.cursor_item);
+        if carried.is_present() {
+            self.creative_state.cursor_item = carried;
+        }
         // Its screen has a menu of its own, by the player's menu's number.
         self.other_menu = Some(OtherMenu {
             id: 0,
@@ -1189,7 +1200,7 @@ impl GameState {
 
     pub fn close_creative_inventory(&mut self) {
         self.creative_inventory_open = false;
-        self.creative_state.reset_interaction();
+        self.creative_state.close();
     }
 
     /// Takes down the screen of whichever menu is open. Clears the carried
@@ -2440,61 +2451,6 @@ fn end_chunk_load(core: &mut AppCore, game: &mut GameState, connection: &Connect
     }
 }
 
-/// Vanilla `MultiPlayerGameMode.handleCreativeModeItemAdd`: the creative
-/// screen sets an inventory slot directly. Returns whether it was sent, which
-/// it never is outside creative.
-pub(crate) fn set_creative_slot(
-    game: &mut GameState,
-    connection: &ConnectionHandle,
-    slot_num: u16,
-    item: azalea_inventory::ItemStack,
-) -> bool {
-    if !send_creative_slot(game, connection, slot_num, item.clone()) {
-        return false;
-    }
-    // Optimistic local update; the server echoes via ContainerSetSlot.
-    game.player.inventory.set_slot(slot_num as usize, item);
-    true
-}
-
-/// Vanilla `MultiPlayerGameMode.handleCreativeModeItemDrop`: the creative
-/// screen drops a stack into the world through slot -1.
-pub(crate) fn drop_creative_item(
-    game: &mut GameState,
-    connection: &ConnectionHandle,
-    item: azalea_inventory::ItemStack,
-) -> bool {
-    let sent = send_creative_slot(game, connection, u16::MAX, item);
-    if sent {
-        game.player.drop_spam.increment();
-    }
-    sent
-}
-
-/// `ServerboundSetCreativeModeSlotPacket` for `slot_num`, only in creative;
-/// the slot is a short on the wire, so `u16::MAX` is vanilla's -1.
-fn send_creative_slot(
-    game: &GameState,
-    connection: &ConnectionHandle,
-    slot_num: u16,
-    item: azalea_inventory::ItemStack,
-) -> bool {
-    use azalea_protocol::packets::game::s_set_creative_mode_slot::ServerboundSetCreativeModeSlot;
-
-    if !crate::player::is_creative(game.player.game_mode) {
-        return false;
-    }
-    connection
-        .packet_tx
-        .send(ServerboundGamePacket::SetCreativeModeSlot(
-            ServerboundSetCreativeModeSlot {
-                slot_num,
-                item_stack: item,
-            },
-        ));
-    true
-}
-
 fn sleeping_head_pitch_deg(is_sleeping: bool, head_x_rot_deg: f32) -> f32 {
     if is_sleeping { 0.0 } else { head_x_rot_deg }
 }
@@ -2889,6 +2845,9 @@ pub fn update_game(
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
         game.tell_left_menu(connection);
+        if game.creative_state.is_new {
+            game.tell_creative_slots(connection);
+        }
         game.tick_rate.tick();
         game.tick_count = game.tick_count.wrapping_add(1);
         // `LivingEntity.tick`: an elytra's wings ease toward their pose.
@@ -3241,7 +3200,9 @@ pub fn update_game(
     let page_down = core.input.page_down_pressed();
     // The ordered key/char stream goes to whichever text consumer owns this
     // frame; menus (in-game options) drain it themselves in build_menu_input.
-    let text_events = if game.chat.is_open() || game.wants_text_input() {
+    // The creative inventory's go by each key, on the search tab or not.
+    let is_typed = game.chat.is_open() || game.wants_text_input() || game.creative_inventory_open;
+    let text_events = if is_typed {
         core.input.drain_text_events()
     } else {
         Vec::new()
@@ -4405,7 +4366,7 @@ pub fn update_game(
     let mut player_preview = None;
     let mut book_preview = None;
     // What came in while no menu was up is for none.
-    let menu_events = core.input.take_menu_events();
+    let mut menu_events = core.input.take_menu_events();
     if (game.inventory_open || game.open_container.is_some()) && !dialog_open {
         let cursor = core.input.cursor_pos();
         let raw_left = core.input.left_just_pressed();
@@ -4475,7 +4436,7 @@ pub fn update_game(
             core.menu_ctx(connection),
             &core.input,
             MenuInput {
-                events: menu_events,
+                events: std::mem::take(&mut menu_events),
                 typed: &text_events,
                 is_searching,
                 book_takes: &|button| {
@@ -4957,102 +4918,45 @@ pub fn update_game(
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
 
-        if let Some(slot) = hovered.filter(|slot| game.is_bundle_slot(*slot)) {
-            let data = game.menu_slots()[usize::from(slot)]
-                .as_present()
-                .cloned()
-                .expect("a bundle slot holds a stack");
-            crate::ui::bundle::push_selected_icon(&mut elements, &data);
-            crate::ui::bundle::push_tooltip(
-                &mut elements,
-                &data,
-                core.input.cursor_pos(),
-                sw,
-                sh,
-                gs,
-            );
+        let hovered = hovered.and_then(|slot| game.menu_slots().get(usize::from(slot)));
+        if let Some(data) = hovered.and_then(|stack| stack.as_present()) {
+            crate::ui::bundle::push_hovered(&mut elements, data, cursor, (sw, sh), gs);
         }
         core.input.clear_just_pressed_actions();
     }
 
-    // TODO: vanilla's creative screen inherits `BundleMouseActions` (scroll
-    // selection, the bundle tooltip); only survival containers have them here.
     if game.creative_inventory_open && !dialog_open {
+        use crate::ui::creative_inventory;
+        // The events tell of the wheel one by one.
+        core.input.consume_menu_scroll();
+        let ctx = core.menu_ctx(connection);
         let cursor = core.input.cursor_pos();
-        let clicked = core.input.left_just_pressed();
-        let middle_clicked = core
-            .input
-            .key_bindings
-            .inputs_for_action(Action::PickBlock)
-            .any(|key| {
-                (!game.wants_text_input() || !matches!(key, InputKey::Keyboard(_)))
-                    && core.input.input_just_pressed(key)
-            });
-        let right_clicked = core.input.right_just_pressed();
-        let scroll_delta = core.input.consume_menu_scroll();
-        // `typed`/`backspace` come from the frame's single drain up top; a
-        // second drain here would always read empty.
-        // Vanilla's focused search box takes every key, the drop key included.
-        let drop = (!game.wants_text_input() && core.input.drop_key_just_pressed())
-            .then(|| core.input.ctrl_held());
-        let action = crate::ui::creative_inventory::build_creative_inventory(
+        let panel = creative_inventory::panel(sw, sh, gs);
+        let text_width = |text: &str, size: f32| gfx.renderer.menu_text_width(text, size);
+        let preview = game.play_creative_input(
+            ctx,
+            &core.input,
+            panel,
+            (&menu_events, &text_events),
+            &text_width,
+        );
+        let drawn = creative_inventory::draw(
             &mut elements,
             &mut game.creative_state,
-            sw,
-            sh,
+            panel,
             cursor,
-            clicked,
-            middle_clicked,
-            right_clicked,
-            scroll_delta,
-            &text_events,
-            core.input.action_input_just_pressed(Action::OpenChat),
-            core.input.hotbar_key_just_pressed(),
-            core.input.action_input_just_pressed(Action::SwapOffhand),
-            drop,
-            game.player.drop_spam.can_drop(),
+            preview,
             &game.player.inventory,
-            gs,
             game.advanced_item_tooltips,
-            core.input.left_held(),
-            core.input.right_held(),
-            &|t, s| gfx.renderer.menu_text_width(t, s),
+            &text_width,
         );
-        player_preview = crate::ui::creative_inventory::player_preview(
+        game.creative_drawn(ctx, drawn);
+        player_preview = creative_inventory::player_preview(
             &game.creative_state,
-            sw,
-            sh,
+            &panel,
             cursor,
             &game.player.inventory,
-            gs,
         );
-        match action {
-            crate::ui::creative_inventory::CreativeAction::SetSlot(slot_num, item) => {
-                set_creative_slot(game, connection, slot_num, item);
-            }
-            crate::ui::creative_inventory::CreativeAction::SetSlots(items) => {
-                for (slot_num, item) in items {
-                    set_creative_slot(game, connection, slot_num, item);
-                }
-            }
-            // `LivingEntity.drop` swings, before the server hears of the stack.
-            crate::ui::creative_inventory::CreativeAction::DropItem(item) => {
-                game.interaction
-                    .swing_use(&connection.packet_tx, InteractionHand::MainHand);
-                drop_creative_item(game, connection, item);
-            }
-            crate::ui::creative_inventory::CreativeAction::DropSlot {
-                slot,
-                dropped,
-                remaining,
-            } => {
-                game.interaction
-                    .swing_use(&connection.packet_tx, InteractionHand::MainHand);
-                drop_creative_item(game, connection, dropped);
-                set_creative_slot(game, connection, slot, remaining);
-            }
-            crate::ui::creative_inventory::CreativeAction::None => {}
-        }
         core.input.clear_just_pressed_actions();
     }
 

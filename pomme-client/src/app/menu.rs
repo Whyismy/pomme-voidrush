@@ -13,6 +13,7 @@ use azalea_protocol::packets::game::s_container_close::ServerboundContainerClose
 use azalea_protocol::packets::game::s_container_slot_state_changed::ServerboundContainerSlotStateChanged;
 use azalea_protocol::packets::game::s_rename_item::ServerboundRenameItem;
 use azalea_protocol::packets::game::s_select_trade::ServerboundSelectTrade;
+use azalea_protocol::packets::game::s_set_creative_mode_slot::ServerboundSetCreativeModeSlot;
 use winit::event::MouseButton;
 
 use super::core::AppCore;
@@ -23,11 +24,20 @@ use crate::entity::components::Position;
 use crate::net::connection::ConnectionHandle;
 use crate::net::item_codec::{ContainerClick, WireItems};
 use crate::net::sender::PacketSender;
+use crate::player::creative_click::Told;
+use crate::player::enchantments::EnchantmentRules;
 use crate::player::interaction::{InteractionHand, send_use_swing};
 use crate::player::menu_click::{ContainerKind, Menu, MenuClick, Place, Rules};
-use crate::player::{is_creative, is_spectator};
+use crate::player::{LocalPlayer, is_creative, is_spectator};
+use crate::recipe::RecipeBookState;
 use crate::ui::bundle::{self, NO_SELECTION};
-use crate::ui::container_mouse::{Actions, DragPreview, MenuEvent, Screen, Widget, stop_hovering};
+use crate::ui::container::{ContainerResult, Panel};
+use crate::ui::container_mouse::{
+    Actions, ContainerMouse, DragPreview, MenuEvent, Screen, Widget, stop_hovering,
+};
+use crate::ui::creative_inventory::{
+    CreativeInput, CreativeOutcome, CreativePlayer, CreativeState, TextWidth,
+};
 use crate::ui::text_edit::TextInputEvent;
 use crate::version::session_protocol;
 
@@ -89,6 +99,32 @@ pub(crate) struct Played {
     pub wheel: f32,
 }
 
+/// What decides a click of `player`'s besides the menu, with the hotbar slot
+/// `selected` in hand.
+fn rules<'a>(
+    player: &LocalPlayer,
+    selected: u8,
+    recipe_book: &'a RecipeBookState,
+    enchantments: &'a EnchantmentRules,
+) -> Rules<'a> {
+    Rules {
+        protocol: session_protocol(),
+        infinite: is_creative(player.game_mode),
+        selected: usize::from(selected),
+        can_drop: player.drop_spam.can_drop(),
+        tags: recipe_book.item_tags(),
+        recipes: &recipe_book.data,
+        enchantments,
+        patterns: &loom_patterns,
+    }
+}
+
+/// The patterns a loom offers for a pattern item.
+fn loom_patterns(item: Option<&ItemStackData>) -> Vec<i32> {
+    let patterns = crate::banner::selectable_patterns(item).into_iter();
+    patterns.map(|(id, _)| id as i32).collect()
+}
+
 impl GameState {
     /// The screen of a menu is up, the creative inventory's too.
     pub fn menu_is_up(&self) -> bool {
@@ -99,20 +135,32 @@ impl GameState {
     /// (`AbstractContainerScreen.onClose`).
     pub fn leave_menu(&mut self) {
         let hovered = self.menu_mouse.hovered();
-        let bundle = hovered.filter(|slot| self.is_bundle_slot(*slot));
-        if let Some(slot) = bundle.map(usize::from) {
-            let mut stack = self.menu_slots()[slot].clone();
-            bundle::toggle(&mut stack, NO_SELECTION);
-            self.set_menu_slot(slot, stack);
-        }
+        let bundle = hovered.and_then(|slot| self.leave_bundle(slot));
         self.close_container();
         if let Some(left) = &mut self.left_menu {
             left.bundle = bundle;
         }
     }
 
-    /// There is a bundle in `slot` of the menu on screen.
-    pub(crate) fn is_bundle_slot(&self, slot: u16) -> bool {
+    /// The bundle in `slot` of the menu on screen has nothing picked any more.
+    /// What the server knows the slot as, if there is one.
+    fn leave_bundle(&mut self, slot: u16) -> Option<u16> {
+        if self.creative_inventory_open {
+            let inventory = &mut self.player.inventory;
+            return self.creative_state.leave_bundle(slot, inventory);
+        }
+        if !self.is_bundle_slot(slot) {
+            return None;
+        }
+        let mut stack = self.menu_slots()[usize::from(slot)].clone();
+        bundle::toggle(&mut stack, NO_SELECTION);
+        self.set_menu_slot(usize::from(slot), stack);
+        Some(slot)
+    }
+
+    /// There is a bundle in `slot` of the container on screen, or of the
+    /// survival inventory.
+    fn is_bundle_slot(&self, slot: u16) -> bool {
         let stack = self.menu_slots().get(usize::from(slot));
         let stack = stack.and_then(ItemStack::as_present);
         stack.is_some_and(bundle::is_bundle)
@@ -153,6 +201,110 @@ impl GameState {
         }
     }
 
+    /// Tells the server of what changed in the player's slots since, if the
+    /// creative inventory is up. It does so for each slot the server sets,
+    /// too (`handleContainerSetSlot`).
+    pub fn tell_creative_slots(&mut self, connection: &ConnectionHandle) {
+        if self.creative_inventory_open {
+            let told = self.creative_state.tell_slots(&self.player.inventory);
+            self.tell_creative(&connection.packet_tx, told);
+        }
+    }
+
+    /// Tells the server of what was done in the creative inventory.
+    fn tell_creative(&mut self, sender: &PacketSender, told: Vec<Told>) {
+        let is_creative = is_creative(self.player.game_mode);
+        for told in told {
+            match told {
+                Told::Swing => self
+                    .interaction
+                    .swing_use(sender, InteractionHand::MainHand),
+                Told::Bundle(slot, entry) => send_bundle_selection(sender, slot, entry),
+                Told::Slot(slot, stack) if is_creative => {
+                    send_creative_slot(sender, slot, stack);
+                }
+                // What goes in slot -1 goes into the world.
+                Told::Drop(stack) if is_creative => send_creative_slot(sender, u16::MAX, stack),
+                Told::Slot(..) | Told::Drop(_) => {}
+            }
+        }
+    }
+
+    /// Puts `stack` in one of the player's slots the way the creative
+    /// inventory does. Whether the player may.
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn set_creative_slot(
+        &mut self,
+        connection: &ConnectionHandle,
+        slot: u16,
+        stack: ItemStack,
+    ) -> bool {
+        let may = is_creative(self.player.game_mode);
+        if may {
+            self.tell_creative(&connection.packet_tx, vec![Told::Slot(slot, stack.clone())]);
+            self.player.inventory.set_slot(usize::from(slot), stack);
+        }
+        may
+    }
+
+    /// Does what came in for the creative inventory, as it was last drawn; it
+    /// is on `panel` from now on. What a drag shows in it.
+    pub(crate) fn play_creative_input(
+        &mut self,
+        ctx: MenuCtx<'_>,
+        input: &InputState,
+        panel: Panel,
+        (events, typed): (&[MenuEvent], &[TextInputEvent]),
+        text_width: TextWidth<'_>,
+    ) -> Option<DragPreview> {
+        let came = CreativeInput {
+            events,
+            typed,
+            moved_to: input.cursor_moved_this_frame().then(|| input.cursor_pos()),
+            bindings: &input.key_bindings,
+            text_width,
+        };
+        self.act_on_creative(ctx, |state, mouse, player| {
+            state.play(mouse, player, panel, &came)
+        })
+    }
+
+    /// The creative inventory was drawn as `drawn` says.
+    pub(crate) fn creative_drawn(&mut self, ctx: MenuCtx<'_>, drawn: ContainerResult) {
+        self.act_on_creative(ctx, |state, mouse, player| {
+            state.drawn(mouse, player, drawn)
+        });
+    }
+
+    fn act_on_creative(
+        &mut self,
+        ctx: MenuCtx<'_>,
+        act: impl FnOnce(
+            &mut CreativeState,
+            &mut ContainerMouse,
+            &mut CreativePlayer<'_>,
+        ) -> CreativeOutcome,
+    ) -> Option<DragPreview> {
+        let rules = rules(
+            &self.player,
+            ctx.selected,
+            &self.recipe_book,
+            &self.enchantments,
+        );
+        let mut player = CreativePlayer {
+            rules,
+            menu: &mut self.inventory_menu,
+            inventory: &mut self.player.inventory,
+            throttle: &mut self.player.drop_spam,
+        };
+        let outcome = act(&mut self.creative_state, &mut self.menu_mouse, &mut player);
+        self.tell_creative(ctx.sender, outcome.told);
+        for sound in outcome.sounds {
+            sound.play(ctx.audio, self.player.position);
+        }
+        outcome.preview
+    }
+
     /// `handleRespawn` for a menu that is still open.
     pub fn close_other_menu(&mut self, connection: &ConnectionHandle) {
         if let Some(menu) = self.other_menu.take() {
@@ -182,20 +334,12 @@ impl GameState {
             clicked: Vec::new(),
             swung: false,
         };
-        let patterns = |item: Option<&ItemStackData>| {
-            let patterns = crate::banner::selectable_patterns(item).into_iter();
-            patterns.map(|(id, _)| id as i32).collect()
-        };
-        let rules = Rules {
-            protocol: session_protocol(),
-            infinite: is_creative(self.player.game_mode),
-            selected: usize::from(ctx.selected),
-            can_drop: self.player.drop_spam.can_drop(),
-            tags: self.recipe_book.item_tags(),
-            recipes: &self.recipe_book.data,
-            enchantments: &self.enchantments,
-            patterns: &patterns,
-        };
+        let rules = rules(
+            &self.player,
+            ctx.selected,
+            &self.recipe_book,
+            &self.enchantments,
+        );
         let inventory = self.player.inventory.by_index();
         let carried = std::mem::take(&mut self.cursor_item);
         let level = self.player.experience_level;
@@ -387,7 +531,7 @@ impl MenuWire<'_> {
                 name,
             }));
         }
-        for _ in 0..std::mem::take(&mut outcome.drops) {
+        for _ in outcome.drops.drain(..) {
             send_use_swing(sender, InteractionHand::MainHand);
             self.swung = true;
         }
@@ -483,6 +627,16 @@ pub(crate) fn send_menu_button(sender: &PacketSender, container_id: i32, button_
 fn send_close(sender: &PacketSender, container_id: i32) {
     sender.send(ServerboundGamePacket::ContainerClose(
         ServerboundContainerClose { container_id },
+    ));
+}
+
+/// `handleCreativeModeItemAdd`.
+fn send_creative_slot(sender: &PacketSender, slot_num: u16, item_stack: ItemStack) {
+    sender.send(ServerboundGamePacket::SetCreativeModeSlot(
+        ServerboundSetCreativeModeSlot {
+            slot_num,
+            item_stack,
+        },
     ));
 }
 

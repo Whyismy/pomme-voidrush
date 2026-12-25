@@ -2391,7 +2391,12 @@ impl AppCore {
                         game.player.inventory.set_contents(items);
                         game.sync_container_from_inventory();
                         game.inventory_state_id = state_id;
-                        if game.open_container.is_none() {
+                        // The creative inventory shows what the player's own
+                        // menu has in hand.
+                        game.creative_state.cursor_item = azalea_inventory::ItemStack::Empty;
+                        if game.creative_inventory_open {
+                            game.creative_state.cursor_item = carried;
+                        } else if game.open_container.is_none() {
                             game.cursor_item = carried;
                         }
                     } else {
@@ -2404,7 +2409,13 @@ impl AppCore {
                     }
                 }
                 NetworkEvent::CursorItem { item } => {
-                    game.cursor_item = item;
+                    // The server knows nothing of the creative one's.
+                    if !game.creative_inventory_open {
+                        if game.open_container.is_none() {
+                            game.creative_state.cursor_item = azalea_inventory::ItemStack::Empty;
+                        }
+                        game.cursor_item = item;
+                    }
                 }
                 NetworkEvent::Registries(registries) => {
                     crate::trim::set_from_registries(&registries);
@@ -2445,6 +2456,7 @@ impl AppCore {
                         let stack = [(usize::from(index), item)];
                         game.fill_menu(self.menu_ctx(connection), menu, stack);
                     }
+                    game.tell_creative_slots(connection);
                 }
                 NetworkEvent::PlayerInventorySlot { index, item } => {
                     if let Some(slot) =
@@ -4013,6 +4025,7 @@ impl AppCore {
                     game.close_screens(Some(connection));
                     game.start_level_load();
                     game.player.reset_for_respawn(keep_entity_data);
+                    game.creative_state.forget_player();
                     sync_respawn_attributes(&mut game.player, keep_attribute_modifiers);
                     game.interaction.reset_player_transients_for_respawn();
                     // A fresh LocalPlayer gets a fresh KeyboardInput and packet

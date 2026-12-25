@@ -63,7 +63,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         }
         Command::CreativeSetSlot(CreativeSetSlot { slot, from }) => {
             let stack = game.player.inventory.slot(usize::from(*from)).clone();
-            if crate::app::phases::in_game::set_creative_slot(game, connection, *slot, stack) {
+            if game.set_creative_slot(connection, *slot, stack) {
                 Ok(Value::Null)
             } else {
                 Err("not in creative mode".into())
@@ -254,33 +254,27 @@ fn set_options(core: &mut AppCore, options: &protocol::OptionSet) -> Result<Valu
     Ok(Value::Null)
 }
 
-/// The cursor over a creative item-tab cell, where the screen hit-tests it.
+/// The cursor over a slot of the creative inventory.
 fn hover(
     core: &mut AppCore,
     gfx: &crate::app::phases::Gfx,
     game: &crate::app::phases::in_game::GameState,
     target: &protocol::Hover,
 ) -> Result<Value, String> {
-    use crate::ui::creative_inventory::{HoverTarget, slot_center};
+    use crate::ui::creative_inventory::{HoverTarget, panel, slot_center};
 
     if !game.creative_inventory_open {
         return Err("hover needs the creative inventory open".into());
     }
     let cell = match (target.slot, target.catalog) {
-        (Some(slot), None) => HoverTarget::Hotbar(slot),
+        (Some(slot), None) => HoverTarget::Slot(slot),
         (None, Some(cell)) => HoverTarget::Catalog(cell),
         _ => return Err("hover takes one of slot or catalog".into()),
     };
     let w = gfx.renderer.screen_width() as f32;
     let h = gfx.renderer.screen_height() as f32;
-    let (x, y) = slot_center(
-        &game.creative_state,
-        cell,
-        target.offset,
-        w,
-        h,
-        gui_scale(core, gfx),
-    )?;
+    let panel = panel(w, h, gui_scale(core, gfx));
+    let (x, y) = slot_center(&game.creative_state, cell, target.offset, &panel)?;
     core.input.on_cursor_moved(x, y);
     Ok(Value::Null)
 }

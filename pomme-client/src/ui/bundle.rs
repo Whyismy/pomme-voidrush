@@ -257,13 +257,28 @@ impl Sound {
     }
 }
 
+/// What a bundle shows with the cursor on its slot: its picked entry, and its
+/// tooltip, with something in hand too (`showTooltipWithItemInHand`).
+pub fn push_hovered(
+    elements: &mut Vec<MenuElement>,
+    data: &ItemStackData,
+    cursor: (f32, f32),
+    (screen_w, screen_h): (f32, f32),
+    gui_scale: f32,
+) {
+    if is_bundle(data) {
+        push_selected_icon(elements, data);
+        push_tooltip(elements, data, cursor, screen_w, screen_h, gui_scale);
+    }
+}
+
 /// Vanilla's selected-bundle GUI model in place of the hovered slot's closed
 /// icon: the definition's back layers, the selected stack, its front layers.
 /// `push_slot` draws the hovered slot's back highlight right before its icon,
 /// and the icon's decorations and front highlight stay drawn after it.
 // TODO: a pack definition without the `has_selected_item` condition keeps the
 // closed icon in vanilla; here its missing layers draw nothing.
-pub fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData) {
+fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData) {
     use crate::player::inventory::item_resource_name;
     use crate::world::block::model::selected_bundle_layer_key;
     let selected = contents(data).and_then(|contents| {
@@ -325,7 +340,7 @@ pub fn push_selected_icon(elements: &mut Vec<MenuElement>, data: &ItemStackData)
 /// or just the name when `TooltipDisplay` hides the contents.
 // TODO: the name's lore and advanced lines, once containers show item
 // tooltips; and `TOOLTIP_STYLE`'s custom sprites.
-pub fn push_tooltip(
+fn push_tooltip(
     elements: &mut Vec<MenuElement>,
     data: &ItemStackData,
     cursor: (f32, f32),

@@ -285,6 +285,12 @@ impl TextFieldState {
         self.move_cursor_to(self.value.len(), extend, inner_w, width_fn);
     }
 
+    /// Selects all of the text, as Ctrl+A does.
+    pub fn select_all(&mut self, inner_w: f32, width_fn: &dyn Fn(&str) -> f32) {
+        self.move_cursor_to_end(false, inner_w, width_fn);
+        self.set_highlight_pos(0, inner_w, width_fn);
+    }
+
     fn set_cursor_position(&mut self, pos: usize, inner_w: f32, width_fn: &dyn Fn(&str) -> f32) {
         self.cursor_pos = pos.min(self.value.len());
         self.scroll_to(self.cursor_pos, inner_w, width_fn);
@@ -366,8 +372,7 @@ impl TextFieldState {
                 // Clipboard shortcuts require the edit modifier and no shift/alt.
                 let clean = mods.edit_shortcut() && !mods.shift && !mods.alt;
                 if clean && code == KeyCode::KeyA {
-                    self.move_cursor_to_end(false, inner_w, width_fn);
-                    self.set_highlight_pos(0, inner_w, width_fn);
+                    self.select_all(inner_w, width_fn);
                     true
                 } else if clean && code == KeyCode::KeyC {
                     clipboard.set(self.get_highlighted());

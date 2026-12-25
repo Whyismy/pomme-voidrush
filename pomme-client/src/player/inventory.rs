@@ -6,7 +6,6 @@ pub const PLAYER_SLOTS: usize = 46;
 pub const HOTBAR_START: usize = 36;
 const HOTBAR_END: usize = 45;
 pub const MAIN_START: usize = 9;
-const MAIN_END: usize = 36;
 pub const ARMOR_START: usize = 5;
 const ARMOR_END: usize = 9;
 /// The equipment the armor slots hold, in slot order.
@@ -83,10 +82,6 @@ impl Inventory {
 
     pub fn slots(&self) -> &[ItemStack] {
         &self.slots
-    }
-
-    pub fn main_slots(&self) -> &[ItemStack] {
-        &self.slots[MAIN_START..MAIN_END]
     }
 
     pub fn hotbar_slots(&self) -> &[ItemStack] {
@@ -277,7 +272,7 @@ mod tests {
         assert_eq!(mapped(0), Some(HOTBAR_START));
         assert_eq!(mapped(8), Some(HOTBAR_END - 1));
         assert_eq!(mapped(9), Some(MAIN_START));
-        assert_eq!(mapped(35), Some(MAIN_END - 1));
+        assert_eq!(mapped(35), Some(HOTBAR_START - 1));
         assert_eq!(mapped(36), Some(ARMOR_END - 1));
         assert_eq!(mapped(39), Some(ARMOR_START));
         assert_eq!(mapped(40), Some(OFFHAND));

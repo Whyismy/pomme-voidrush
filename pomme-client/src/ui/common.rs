@@ -428,30 +428,6 @@ pub fn hit_test(cursor: (f32, f32), rect: [f32; 4]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn push_slot(
-    elements: &mut Vec<MenuElement>,
-    x: f32,
-    y: f32,
-    size: f32,
-    scale: f32,
-    cursor: (f32, f32),
-    item: &ItemStack,
-    empty_sprite: Option<SpriteId>,
-) -> bool {
-    push_slot_with_owner(
-        elements,
-        x,
-        y,
-        size,
-        scale,
-        cursor,
-        item,
-        empty_sprite,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_slot_with_owner(
     elements: &mut Vec<MenuElement>,
     x: f32,

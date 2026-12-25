@@ -367,7 +367,7 @@ fn act(
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {
-                if game.inventory_open {
+                if game.menu_is_up() {
                     game.leave_menu();
                 } else {
                     game.open_inventory();

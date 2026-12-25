@@ -4,6 +4,7 @@ pub mod block_use;
 #[cfg(test)]
 mod click_tests;
 pub mod cooldowns;
+pub mod creative_click;
 mod cushion;
 pub mod enchantments;
 pub mod entity_use;

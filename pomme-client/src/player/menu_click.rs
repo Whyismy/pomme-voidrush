@@ -78,6 +78,9 @@ pub enum ContainerKind {
     Anvil,
     /// Vanilla `EnchantmentMenu`: the item and the lapis lazuli.
     Enchantment,
+    /// Vanilla `CreativeModeInventoryScreen.ItemPickerMenu`: what an item tab
+    /// shows of its catalog, and the hotbar.
+    Catalog,
 }
 
 /// Where a menu slot's stack is kept.
@@ -90,6 +93,8 @@ pub enum Place {
     Inventory(usize),
 }
 
+/// The cells of the creative catalog on the screen at once.
+pub const CATALOG_SLOTS: usize = 45;
 /// The slots of the player's `Inventory`.
 const INVENTORY_SLOTS: usize = 41;
 /// `Inventory.SLOT_OFFHAND`, which is also what a swap's button calls it.
@@ -105,6 +110,7 @@ impl ContainerKind {
             // The crafter's result comes after the inventory, and so does
             // the offhand of the player's own menu.
             Self::Player | Self::Crafter => self.inv_start() + 37,
+            Self::Catalog => CATALOG_SLOTS + 9,
             _ => self.inv_start() + 36,
         }
     }
@@ -128,6 +134,7 @@ impl ContainerKind {
             Self::Lectern | Self::Beacon => 1,
             Self::Mount { columns, .. } => 2 + 3 * usize::from(columns),
             Self::Enchantment | Self::Stonecutter => 2,
+            Self::Catalog => CATALOG_SLOTS,
         }
     }
 
@@ -209,6 +216,7 @@ impl ContainerKind {
         let start = self.inv_start();
         match self {
             Self::Player if (5..9).contains(&slot) => Place::Inventory(44 - slot),
+            Self::Catalog if slot >= start => Place::Inventory(slot - start),
             _ if slot < start => Place::Own(slot),
             _ if slot < start + 27 => Place::Inventory(slot - start + 9),
             _ if slot < start + 36 => Place::Inventory(slot - start - 27),
@@ -516,8 +524,8 @@ const BREWING_INGREDIENTS: [ItemKind; 21] = [
 /// What a click did that the menu's stacks don't show.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// How many stacks were dropped, each of which swings the arm.
-    pub drops: u32,
+    /// The stacks that were dropped, each of which swings the arm.
+    pub drops: Vec<ItemStack>,
     /// What an anvil's item is renamed to, which the server is told of as it
     /// happens.
     pub renames: Vec<String>,
@@ -536,7 +544,7 @@ pub struct Menu<'a> {
     /// The menu's own stacks.
     pub(super) own: Vec<ItemStack>,
     /// The player's, by vanilla's index.
-    inventory: Vec<ItemStack>,
+    pub(super) inventory: Vec<ItemStack>,
     pub carried: ItemStack,
     /// `Player.experienceLevel`.
     pub(super) level: i32,
@@ -670,7 +678,7 @@ impl<'a> Menu<'a> {
         }
     }
 
-    fn item_mut(&mut self, slot: usize) -> &mut ItemStack {
+    pub(super) fn item_mut(&mut self, slot: usize) -> &mut ItemStack {
         match self.kind.place(slot) {
             Place::Own(own) => &mut self.own[own],
             Place::Inventory(index) => &mut self.inventory[index],
@@ -678,7 +686,7 @@ impl<'a> Menu<'a> {
     }
 
     /// `AbstractContainerMenu.doClick`.
-    fn do_click(&mut self, click: MenuClick) {
+    pub(super) fn do_click(&mut self, click: MenuClick) {
         if click.input == ClickType::QuickCraft {
             self.drag(click);
             return;
@@ -766,7 +774,16 @@ impl<'a> Menu<'a> {
 
     /// Whether a drag of `carried` takes in `slot`, as far as the slot goes.
     pub fn may_drag_to(&self, slot: usize, carried: &ItemStackData) -> bool {
-        takes_more(self.item(slot), carried) && self.may_place(slot, carried)
+        self.keeps_stacks(slot)
+            && takes_more(self.item(slot), carried)
+            && self.may_place(slot, carried)
+    }
+
+    /// Whether `slot` keeps what is put in it, as the creative inventory's
+    /// catalog and its trash don't (`ItemPickerMenu.canDragTo`).
+    fn keeps_stacks(&self, slot: usize) -> bool {
+        let is_shown = self.kind == ContainerKind::Catalog && slot < CATALOG_SLOTS;
+        slot < self.kind.slot_count() && !is_shown
     }
 
     fn end_drag(&mut self, drag: Drag, carried: &ItemStackData) {
@@ -953,6 +970,7 @@ impl<'a> Menu<'a> {
     /// `AbstractContainerMenu.canTakeItemForPickAll`.
     pub fn gives_to_all(&self, slot: usize) -> bool {
         match self.kind {
+            _ if !self.keeps_stacks(slot) => false,
             ContainerKind::Merchant => false,
             ContainerKind::Player
             | ContainerKind::CraftingTable
@@ -966,7 +984,7 @@ impl<'a> Menu<'a> {
     /// `Player.drop`, whose client side is the swing of an arm.
     pub(super) fn drop(&mut self, stack: &ItemStack) {
         if stack.is_present() {
-            self.outcome.drops += 1;
+            self.outcome.drops.push(stack.clone());
         }
     }
 
@@ -1360,6 +1378,11 @@ impl<'a> Menu<'a> {
                 } else {
                     self.move_to(stack, across, false)
                 }
+            }
+            // `ItemPickerMenu.quickMoveStack` does away with it.
+            ContainerKind::Catalog => {
+                *stack = ItemStack::Empty;
+                return End::Stop;
             }
             ContainerKind::Chest { .. } | ContainerKind::ShulkerBox | ContainerKind::Hopper => {
                 let moved = if is_own {

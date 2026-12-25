@@ -741,27 +741,15 @@ impl InputState {
         }
     }
 
-    /// Pressed since the last `end_frame`, OS key repeats included (vanilla
-    /// screens and debug chords receive GLFW repeat events).
-    /// The drop key this frame, for screens that throw items themselves
-    /// (vanilla `AbstractContainerScreen.keyPressed`'s `keyDrop`).
-    pub fn drop_key_just_pressed(&self) -> bool {
-        self.action_input_just_pressed(Action::DropItem)
-    }
-
     /// Ctrl+M pressed since the last `end_frame`: mute or unmute.
     pub fn mute_toggle_pressed(&self) -> bool {
         self.ctrl_held() && self.just_pressed.contains(&KeyCode::KeyM)
     }
 
+    /// Pressed since the last `end_frame`, OS key repeats included (vanilla
+    /// screens and debug chords receive GLFW repeat events).
     pub fn key_just_pressed(&self, key: KeyCode) -> bool {
         self.just_pressed.contains(&key)
-    }
-
-    /// Hotbar digit pressed since the last `end_frame`, for container swaps.
-    pub fn hotbar_key_just_pressed(&self) -> Option<u8> {
-        // `AbstractContainerScreen.checkHotbarKeyPressed` takes the first.
-        (0..9).find(|&slot| self.action_input_just_pressed(HOTBAR_SLOTS[slot as usize]))
     }
 
     /// Consume one queued press of `action`, vanilla `KeyMapping.consumeClick`.
@@ -1300,10 +1288,6 @@ impl InputState {
         self.left_click.held
     }
 
-    pub fn right_held(&self) -> bool {
-        self.right_click.held
-    }
-
     pub fn middle_just_pressed(&self) -> bool {
         self.middle_click.just_pressed
     }
@@ -1592,12 +1576,12 @@ mod binding_lookup_tests {
         input.end_frame();
 
         input.menu_capture = true;
-        assert_eq!(input.hotbar_key_just_pressed(), None);
+        assert!(!input.action_input_just_pressed(HOTBAR_SLOTS[2]));
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
         assert!(input.take_spectator_slot_presses().is_empty());
         input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 0);
-        assert_eq!(input.hotbar_key_just_pressed(), Some(2));
+        assert!(input.action_input_just_pressed(HOTBAR_SLOTS[2]));
     }
 
     #[test]
@@ -1635,15 +1619,15 @@ mod binding_lookup_tests {
             .key_bindings
             .set(Action::DropItem, vec![InputKey::Keyboard(KeyCode::KeyJ)]);
         input.on_key(KeyCode::KeyQ, ElementState::Pressed, false);
-        assert!(!input.drop_key_just_pressed());
+        assert!(!input.action_input_just_pressed(Action::DropItem));
         assert!(!input.consume_click(Action::DropItem));
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);
-        assert!(input.drop_key_just_pressed());
+        assert!(input.action_input_just_pressed(Action::DropItem));
         assert!(input.consume_click(Action::DropItem));
         input.end_frame();
         input.menu_capture = true;
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, true);
-        assert!(input.drop_key_just_pressed());
+        assert!(input.action_input_just_pressed(Action::DropItem));
         assert!(!input.consume_click(Action::DropItem));
     }
 
