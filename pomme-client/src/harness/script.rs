@@ -44,6 +44,7 @@ struct StepFile {
     look_at: Option<[f64; 3]>,
     mouse_down: Option<Mouse>,
     mouse_up: Option<Mouse>,
+    mouse_click: Option<Mouse>,
     press: Option<protocol::Press>,
     bind: Option<protocol::Bind>,
     option: Option<protocol::OptionSet>,
@@ -316,6 +317,9 @@ impl StepFile {
         if let Some(button) = self.mouse_up {
             steps.push(Step::Run(Command::MouseUp { button }));
         }
+        if let Some(button) = self.mouse_click {
+            steps.push(Step::Run(Command::MouseClick { button }));
+        }
         if let Some(press) = self.press {
             steps.push(Step::Run(Command::Press(press)));
         }
@@ -393,6 +397,8 @@ struct StepReport {
     ok: bool,
     error: Option<String>,
     elapsed_ms: u128,
+    /// The client tick it ended in. A slow frame runs several at once.
+    tick: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -505,7 +511,12 @@ impl Script {
             },
         };
         let result = result?;
+        let tick = match phase {
+            AppPhase::InGame { game, .. } => Some(game.tick_count),
+            _ => None,
+        };
         self.reports.push(StepReport {
+            tick,
             step: self.next + 1,
             action: format!("{step:?}"),
             ok: result.is_ok(),
@@ -555,6 +566,7 @@ impl Script {
 
     fn fail(&mut self, error: String) -> i32 {
         self.reports.push(StepReport {
+            tick: None,
             step: self.next + 1,
             action: "connection".into(),
             ok: false,

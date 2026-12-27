@@ -427,6 +427,16 @@ impl LocalPlayer {
         self.permission_level >= 2
     }
 
+    /// The player of a server joined just now (`handleLogin`).
+    pub fn joining() -> Self {
+        let look = LookDirection::new(-180.0, 0.0);
+        Self {
+            look_dir: look,
+            prev_look_dir: look,
+            ..Self::new()
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             position: Position::default(),

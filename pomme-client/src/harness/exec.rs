@@ -118,6 +118,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Cursor { .. }
         | Command::MouseDown { .. }
+        | Command::MouseClick { .. }
         | Command::MouseUp { .. }
         | Command::Screenshot { .. } => unreachable!("run on any screen"),
         Command::Text { text } => {
@@ -156,6 +157,14 @@ fn run_on_any_screen(
         Command::Cursor { at } => {
             let gs = gui_scale(core, gfx);
             core.input.on_cursor_moved(at[0] * gs, at[1] * gs);
+        }
+        Command::MouseClick { button } => {
+            for state in [
+                winit::event::ElementState::Pressed,
+                winit::event::ElementState::Released,
+            ] {
+                core.input.on_mouse_button((*button).into(), state);
+            }
         }
         Command::MouseDown { button } | Command::MouseUp { button } => {
             let state = if matches!(command, Command::MouseDown { .. }) {

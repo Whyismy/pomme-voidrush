@@ -72,6 +72,11 @@ pub enum Command {
     MouseUp {
         button: Mouse,
     },
+    /// Down and up again before the next tick: one use, however slow the
+    /// frame, where a button held through five ticks makes another.
+    MouseClick {
+        button: Mouse,
+    },
     ChatLog,
     /// A PNG of the next presented frame, written to `path`.
     Screenshot {

@@ -698,7 +698,7 @@ impl GameState {
             },
             block_entity_anim: BlockEntityAnimStore::default(),
             level_runtime: crate::world::level::LevelRuntime::new(),
-            player: LocalPlayer::new(),
+            player: LocalPlayer::joining(),
             last_bubble_pop_sound_played: 0,
             biome_climate: Arc::new(HashMap::new()),
             pack_biome_names: Arc::default(),
@@ -1276,9 +1276,16 @@ impl GameState {
         self.respawn_sent = false;
     }
 
+    /// Between levels, where vanilla has a screen up (`ServerReconfigScreen`,
+    /// `LevelLoadingScreen`) and hears no keys.
+    pub fn between_levels(&self) -> bool {
+        !self.client_loaded
+    }
+
     /// No menu (pause, inventory, chat) is capturing input.
     pub fn input_live(&self) -> bool {
-        !self.paused
+        !self.between_levels()
+            && !self.paused
             && !self.death_screen_open
             && !self.gui_open()
             && !self.chat.is_open()
@@ -1570,15 +1577,31 @@ impl GameState {
     }
 
     /// Vanilla `clearClientLevel`: what belonged to the connection's last
-    /// level and player goes without a word to the server.
+    /// level goes, and the player with it. The next login makes a new one.
     pub fn leave_level(&mut self) {
         self.other_menu = None;
         self.left_menu = None;
+        self.inventory_menu = MenuState::new(ContainerKind::Player);
+        self.inventory_state_id = 0;
+        self.creative_state.forget_player();
         self.remote_client_information = None;
         self.code_of_conduct = false;
         self.dead = false;
         self.reset_death_screen();
+        self.client_loaded = false;
+        self.level_load = None;
+        self.player = LocalPlayer::joining();
+        self.pending_sync = None;
         self.reset_sent_state(false);
+        self.interaction = InteractionState::new();
+        self.hand_equip = Default::default();
+        self.riding = Default::default();
+        self.rider_turn = None;
+        self.riding_vehicle_id = None;
+        self.previous_game_mode = None;
+        self.camera_entity = None;
+        self.stats = Default::default();
+        self.maps.clear();
     }
 
     /// Marks a whole column for remeshing as new content.
@@ -2834,6 +2857,13 @@ pub fn update_game(
                 }
             }
         }
+        // Without a level nobody ticks, and the server hears of no tick
+        // (`Minecraft.tick`).
+        if game.configuring {
+            game.tick_count = game.tick_count.wrapping_add(1);
+            core.input.clear_click_counts();
+            continue;
+        }
         // `AbstractContainerScreen.tick`: a dead player's closes.
         let is_dead = game.player.health <= 0.0 && game.menu_is_up();
         if is_dead {
@@ -2879,10 +2909,16 @@ pub fn update_game(
         if !game.deterministic {
             game.block_light_flicker = tick_block_light_flicker(game.block_light_flicker);
         }
+        let was_between_levels = game.between_levels();
         // Vanilla `Minecraft.tick` order: `gameMode.tick` drives the connection
         // tick (and so the level load tracker) before the level's entities,
         // i.e. before the local player moves or sends anything.
+        core.tell_carried_item(connection, game);
         AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+        if was_between_levels && !game.between_levels() {
+            // `LevelLoadingScreen.onClose`.
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
         // Vanilla Gui.tick falls back from dead health alone when no screen is
         // open, so death UI/auto-respawn must not depend on PlayerCombatKill.
         let has_screen = game.death_screen_open
@@ -3261,7 +3297,7 @@ pub fn update_game(
     // Chat counts as text capture too, so digits/E/Q/F type instead of acting
     // as game keys (vanilla suppresses KeyMappings while any screen is open).
     core.input.text_capture = game.wants_text_input() || game.chat.is_open();
-    core.input.menu_capture = game.gui_open() || game.death_screen_open;
+    core.input.menu_capture = game.gui_open() || game.death_screen_open || game.between_levels();
     if core.input.menu_capture || core.input.text_capture {
         core.input.let_go_of_mouse();
     }

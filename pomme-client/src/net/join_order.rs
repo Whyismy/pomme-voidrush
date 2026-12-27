@@ -201,9 +201,8 @@ async fn join() {
         .expect(Configuration, "finish_configuration", &[])
         .await;
 
-    // A reconfiguration is acknowledged, and repeats neither brand nor
-    // settings. What the game still queues for the level it is leaving stays
-    // unsent, in the configuration and after it.
+    // A reconfiguration is acknowledged once the game has left its level, and
+    // repeats neither brand nor settings.
     let tick_end = || {
         use azalea_protocol::packets::game::{ServerboundGamePacket, s_client_tick_end};
         game.send(ServerboundGamePacket::ClientTickEnd(
@@ -211,19 +210,27 @@ async fn join() {
         ));
     };
     server.send(Game, "start_configuration", &[]).await;
-    server.expect(Game, "configuration_acknowledged", &[]).await;
+    let left = std::time::Instant::now();
+    let mut heard = crate::net::OneByOne::new(|| event_rx.try_recv().ok());
+    while !heard.any(|e| matches!(e, NetworkEvent::Reconfiguring)) {
+        assert!(left.elapsed().as_secs() < 10, "never told to reconfigure");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     tick_end();
+    game.level_left();
+    server.expect(Game, "client_tick_end", &[]).await;
+    server.expect(Game, "configuration_acknowledged", &[]).await;
+    // There is no level to say anything of.
+    tick_end();
+    let loaded = joined(&[pack.as_bytes(), &[0]]);
+    game.pack_status(pack, PackStatus::SuccessfullyLoaded);
+    server.expect(Configuration, "resource_pack", &loaded).await;
     server
         .send(Configuration, "finish_configuration", &[])
         .await;
     server
         .expect(Configuration, "finish_configuration", &[])
         .await;
-    tick_end();
-    game.level_left();
-    game.pack_status(pack, PackStatus::SuccessfullyLoaded);
-    let loaded = joined(&[pack.as_bytes(), &[0]]);
-    server.expect(Game, "resource_pack", &loaded).await;
     tick_end();
     server.expect(Game, "client_tick_end", &[]).await;
 

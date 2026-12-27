@@ -277,6 +277,18 @@ impl InputState {
                 ..
             } = &mut app
             {
+                // The pause menu stays within reach, or there would be no way
+                // out of a server that never sends its level.
+                if game.between_levels() {
+                    for action in [
+                        Action::ToggleInventory,
+                        Action::Advancements,
+                        Action::OpenChat,
+                        Action::OpenCommands,
+                    ] {
+                        self.recent_actions.remove(&action);
+                    }
+                }
                 // A dialog (or the confirm screen over it) is a screen, and
                 // vanilla runs no key mapping while one is up.
                 if self.action_just_pressed(Action::ToggleInventory) && !game.dialog_open() {

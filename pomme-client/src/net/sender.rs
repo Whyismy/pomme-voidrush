@@ -32,8 +32,9 @@ pub enum Outbound {
     },
     /// The player accepted the server's code of conduct.
     AcceptCodeOfConduct,
-    /// The game has let go of its level for a reconfiguration: what was queued
-    /// before this was meant for that level and isn't sent any more.
+    /// Tells the server of the chat read so far.
+    ChatAck,
+    /// The game has let go of its level, for the server to configure it anew.
     LevelLeft,
     /// Starts or stops the harness recording what is written.
     #[cfg(feature = "test-harness")]
@@ -161,6 +162,10 @@ impl PacketSender {
 
     pub fn accept_code_of_conduct(&self) {
         self.queue(Outbound::AcceptCodeOfConduct);
+    }
+
+    pub fn chat_ack(&self) {
+        self.queue(Outbound::ChatAck);
     }
 
     pub fn level_left(&self) {

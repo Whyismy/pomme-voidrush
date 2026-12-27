@@ -533,7 +533,7 @@ pub(super) fn act(
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {
-                if game.paused {
+                if game.paused || game.between_levels() {
                 } else if game.menu_is_up() {
                     game.leave_menu();
                 } else if game.rides_inventory_holder() {
@@ -546,7 +546,12 @@ pub(super) fn act(
             Ok(())
         }
         ["key", name @ ("chat" | "command"), state] => {
-            if state == "down" && !game.chat.is_open() && !game.menu_is_up() && !game.paused {
+            if state == "down"
+                && !game.between_levels()
+                && !game.chat.is_open()
+                && !game.menu_is_up()
+                && !game.paused
+            {
                 game.key_opened_screen = true;
                 game.open_chat(match name {
                     "chat" => ChatMethod::Message,

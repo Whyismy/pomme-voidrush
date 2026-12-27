@@ -630,9 +630,8 @@ async fn config_sequence(
     outbound_rx: &mut mpsc::UnboundedReceiver<Outbound>,
     // `Some` on a mid-session reconfiguration: the previous registries,
     // kept when the server re-sends nothing (vanilla's RegistryDataCollector
-    // returns the original registries unchanged in that case), and whether
-    // what the game queues is still for the level it left.
-    previous: Option<(&Configured, &mut bool)>,
+    // returns the original registries unchanged in that case).
+    previous: Option<&Configured>,
 ) -> Result<Configured, ConnectionError> {
     use azalea_core::registry_holder::RegistryHolder;
     use azalea_protocol::packets::config::*;
@@ -644,12 +643,6 @@ async fn config_sequence(
     let mut received_timeline_tags = None;
     let own_words = previous.is_none().then(read_own_words);
     let mut sent_words = SentWords::default();
-
-    let mut level_queued = None;
-    let previous = previous.map(|(configured, queued)| {
-        level_queued = Some(queued);
-        configured
-    });
 
     // Vanilla sends brand and client information once, from the login
     // listener; a reconfiguration sends neither.
@@ -726,20 +719,13 @@ async fn config_sequence(
                                 s_accept_code_of_conduct::ServerboundAcceptCodeOfConduct,
                             ),
                         )?),
-                        Outbound::LevelLeft => {
-                            if let Some(queued) = &mut level_queued {
-                                **queued = false;
-                            }
-                            None
-                        }
                         _ => None,
                     };
                     if let Some(frame) = frame {
                         write_config_frame(conn, frame).await?;
                     }
-                    // Anything else is discarded: vanilla defers its outbound
-                    // queue, but pomme's game keeps ticking through a
-                    // reconfiguration, so stale movement/actions are best dropped.
+                    // Anything else would be for a level, which there is none
+                    // of now.
                     continue;
                 }
             }
@@ -1178,9 +1164,6 @@ async fn game_loop(
     let (answer_tx, mut answers) = mpsc::unbounded_channel();
     let bundled_sender = PacketSender::new(answer_tx);
 
-    // Set through a reconfiguration, until the game has let go of the level:
-    // what it queued before that isn't for the next one.
-    let mut level_queued = false;
     let translation = super::translate::active();
     let mut inbound_chat =
         super::chat::InboundChat::for_protocol(crate::version::session_protocol());
@@ -1219,12 +1202,6 @@ async fn game_loop(
             // server on a bounded pipe can deadlock; split the writer out.
             tokio::select! {
                 Some(out) = outbound_rx.recv() => {
-                    match out {
-                        Outbound::LevelLeft => level_queued = false,
-                        Outbound::ResourcePack { .. } | Outbound::CustomClick { .. } => {}
-                        _ if level_queued => continue,
-                        _ => {}
-                    }
                     write_outbound(&mut conn.writer, out, translation, &mut chat).await?;
                     continue;
                 }
@@ -1332,34 +1309,29 @@ async fn game_loop(
         match deserialize_packet::<ClientboundGamePacket>(&mut std::io::Cursor::new(&raw)) {
             Ok(mut packet) => {
                 if matches!(packet, ClientboundGamePacket::StartConfiguration(_)) {
-                    // Vanilla clears the client level before acknowledging
-                    // (ClientPacketListener.handleConfigurationStart); chat
-                    // survives the transition, block tags don't. Whatever the
-                    // game queued goes first, then the pending chat
-                    // acknowledgement.
-                    // TODO: chat events still in flight to the game thread
-                    // miss this ack; the next login resets the tracker anyway.
+                    // `ClientPacketListener.handleConfigurationStart`: the game
+                    // leaves its level, with whatever that has it send, and
+                    // only then does the server hear that it may go on.
                     send_ordered(event_tx, NetworkEvent::Reconfiguring);
                     bundle = None;
                     hand_over(&made, game_tx);
-                    while let Ok(out) = outbound_rx.try_recv() {
+                    while let Some(out) = outbound_rx.recv().await {
+                        if matches!(out, Outbound::LevelLeft) {
+                            break;
+                        }
                         write_outbound(&mut conn.writer, out, translation, &mut chat).await?;
-                    }
-                    if let Some(frame) = chat.flush_ack() {
-                        write_game_frame(&mut conn.writer, translation, frame).await?;
                     }
                     let ack = ServerboundGamePacket::ConfigurationAcknowledged(
                         azalea_protocol::packets::game::s_configuration_acknowledged::ServerboundConfigurationAcknowledged,
                     );
                     write_game_frame(&mut conn.writer, translation, serialize_frame(&ack)?).await?;
-                    level_queued = true;
                     let next = config_sequence(
                         conn,
                         view_distance,
                         &options,
                         game_tx,
                         &mut outbound_rx,
-                        Some((&configured, &mut level_queued)),
+                        Some(&configured),
                     )
                     .await?;
                     if !std::sync::Arc::ptr_eq(&next.registries, &configured.registries) {
@@ -1376,6 +1348,8 @@ async fn game_loop(
                         send_ordered(event_tx, NetworkEvent::DialogRegistry(next.dialogs.clone()));
                     }
                     configured = next;
+                    // It belongs to the `ClientPacketListener`, a new one now.
+                    batch_size_calculator = Default::default();
                     continue;
                 }
                 if let Some(t) = translation
@@ -1471,6 +1445,7 @@ pub(super) fn outbound_frame(
             None
         }
         Outbound::ChatMark(mark) => chat.mark(*mark),
+        Outbound::ChatAck => chat.flush_ack(),
         Outbound::CustomClick { id, payload } => {
             custom_click_frame(Phase::Game, &id, payload.as_ref())
         }

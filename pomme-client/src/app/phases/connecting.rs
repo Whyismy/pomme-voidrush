@@ -75,6 +75,7 @@ pub fn update_connecting(
         if game.level_load.is_some() {
             core.tick_accumulator += dt;
             while core.tick_accumulator >= TICK_RATE {
+                core.tell_carried_item(connection, game);
                 AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
                 if game.client_loaded {
                     // Vanilla closes `LevelLoadingScreen` on the same tick that

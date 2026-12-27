@@ -549,8 +549,6 @@ impl GameState {
         // The old level's block entities, moving blocks among them.
         self.block_entity_anim = Default::default();
         self.end_portals.clear();
-        // `ClientLevel.mapData` goes with the level.
-        self.maps.clear();
         self.position_set = false;
         // Login/respawn recreate vanilla's LocalPlayer, resetting
         // the XP display sentinel; waypoints persist.
@@ -4077,6 +4075,9 @@ impl AppCore {
                     // The game mode is new too, and with it the slot the
                     // server was last told of and the block sequence.
                     game.interaction = crate::player::interaction::InteractionState::new();
+                    // A respawn hands the maps on to the next level
+                    // (`ClientLevel.addMapData`), a login has none.
+                    game.maps.clear();
                     game.start_level_load();
                     self.input.let_go_of_mouse();
                     // `startWaitingForNewLevel` swaps in the level-loading
@@ -4200,6 +4201,17 @@ impl AppCore {
                 }
                 NetworkEvent::Reconfiguring => {
                     tracing::info!("Server re-entered configuration");
+                    // `handleConfigurationStart`: the chat read so far is
+                    // acknowledged, and `ServerReconfigScreen` replaces any
+                    // other, which may have a last word.
+                    game.tell_left_menu(connection);
+                    for mark in game.chat.take_chat_marks() {
+                        connection.packet_tx.mark_chat(mark);
+                    }
+                    connection.packet_tx.chat_ack();
+                    self.replace_screen(connection, game);
+                    connection.packet_tx.level_left();
+                    self.input.let_go_of_mouse();
                     game.block_registry.clear_tags();
                     game.commands.tree = Default::default();
                     game.chat.forget_completions();
@@ -4212,11 +4224,8 @@ impl AppCore {
                     game.pot_wobbles.clear();
                     game.action_bar = None;
                     game.waypoints = crate::world::waypoints::WaypointMap::default();
-                    // `ServerReconfigScreen` replaces any screen; the server
-                    // links carry over.
-                    self.replace_screen(connection, game);
+                    // The server links carry over.
                     game.leave_level();
-                    connection.packet_tx.level_left();
                     game.configuring = true;
                     game.reset_sleep_for_level_teardown();
                     self.clear_server_ui(game, renderer);
@@ -4363,6 +4372,13 @@ impl AppCore {
             ));
     }
 
+    /// `MultiPlayerGameMode.tick` tells the server of the slot in hand before
+    /// the keys can change it, whether the player lives or their level is in.
+    pub fn tell_carried_item(&self, connection: &ConnectionHandle, game: &mut GameState) {
+        game.interaction
+            .ensure_has_sent_carried_item(&connection.packet_tx, self.input.selected_slot());
+    }
+
     pub fn tick_physics(
         &mut self,
         renderer: &mut Renderer,
@@ -4451,6 +4467,7 @@ impl AppCore {
         // loaded: no physics, no interaction, and no input, sprint or movement
         // packets while the level is still coming in.
         if !game.client_loaded {
+            self.input.let_go_of_mouse();
             self.input.clear_click_counts();
             self.input.clear_just_pressed_actions();
             game.tick_entities_before(turns, &connection.packet_tx, &self.user.username);
@@ -4559,11 +4576,6 @@ impl AppCore {
         // chunk-load benchmark also freezes the player so every run measures the
         // same fixed origin.
         let input_live = game.input_live() && game.chunk_load_bench.is_none();
-
-        // Vanilla `Minecraft.tick`: `gameMode.tick` tells the server of the
-        // slot before the keys can change it, screen or no screen.
-        game.interaction
-            .ensure_has_sent_carried_item(&connection.packet_tx, self.input.selected_slot());
 
         // Vanilla Minecraft.handleKeybinds: the spectator-effect toggle,
         // offhand-swap then drop consume the queued key presses each tick;

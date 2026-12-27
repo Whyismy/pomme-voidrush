@@ -35,15 +35,9 @@ chat = "/tp @s 0.5 -60 0.5 0 0"
 [[step]]
 look_at = [0.5, -60.0, 2.5]
 
+# Not held, or the 4-tick repeat could place a second block.
 [[step]]
-mouse_down = "right"
-
-# Released before the 4-tick repeat could place a second block.
-[[step]]
-wait_ms = 30
-
-[[step]]
-mouse_up = "right"
+mouse_click = "right"
 
 [[step]]
 screenshot = "offhand_swing"
@@ -90,13 +84,7 @@ chat = "/give @s minecraft:iron_helmet"
 expect = { slot = 36, item = "iron_helmet" }
 
 [[step]]
-mouse_down = "right"
-
-[[step]]
-wait_ms = 30
-
-[[step]]
-mouse_up = "right"
+mouse_click = "right"
 
 [[step]]
 expect = { block = "dirt", at = [0, -60, 2] }
