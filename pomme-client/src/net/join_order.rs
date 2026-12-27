@@ -29,7 +29,9 @@ impl Server {
 
     /// The next packet from the client: its name and body.
     async fn next(&mut self, phase: Phase) -> (&'static str, Vec<u8>) {
-        let raw = self.conn.reader.read().await.unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let read = tokio::time::timeout(limit, self.conn.reader.read()).await;
+        let raw = read.expect("the client says nothing").unwrap();
         let mut pos = 0;
         let id = read_varint(&raw, &mut pos).unwrap();
         let name = self.wire.name_of(phase, Direction::Serverbound, id);
@@ -71,7 +73,13 @@ const CHILD: &str = "POMME_JOIN_ORDER_TEST";
 #[test]
 fn a_join_answers_as_vanilla_does() {
     if std::env::var_os(CHILD).is_some() {
-        tokio::runtime::Runtime::new().unwrap().block_on(join());
+        // On one thread: under test the protocol spoken is each thread's own,
+        // and a connection moved to another would forget its version.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(join());
         return;
     }
     let test = concat!(module_path!(), "::a_join_answers_as_vanilla_does");
@@ -213,6 +221,9 @@ async fn join() {
     let left = std::time::Instant::now();
     let mut heard = crate::net::OneByOne::new(|| event_rx.try_recv().ok());
     while !heard.any(|e| matches!(e, NetworkEvent::Reconfiguring)) {
+        if client.is_finished() {
+            panic!("the client left: {:?}", client.await.unwrap());
+        }
         assert!(left.elapsed().as_secs() < 10, "never told to reconfigure");
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
