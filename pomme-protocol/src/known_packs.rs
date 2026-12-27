@@ -90,11 +90,16 @@ impl KnownPackTable {
     }
 
     /// Whether an offered pack is one of them, as
-    /// `KnownPacksManager.trySelectingPacks` looks its request up.
+    /// `KnownPacksManager.trySelectingPacks` looks its request up. A patch
+    /// release that shares the protocol carries the same elements under its
+    /// own version, so its packs are this table's too.
     pub fn knows(&self, namespace: &str, id: &str, version: &str) -> bool {
-        self.packs
-            .iter()
-            .any(|p| p.namespace == namespace && p.id == id && p.version == version)
+        let protocol = |name: &str| ProtocolVersion::from_name(name).map(|v| v.protocol);
+        self.packs.iter().any(|p| {
+            p.namespace == namespace
+                && p.id == id
+                && protocol(version).is_some_and(|v| protocol(&p.version) == Some(v))
+        })
     }
 
     /// The element a known pack carries for `<registry>/<id>`, as vanilla reads
@@ -157,6 +162,23 @@ mod tests {
         assert!(!table.knows("minecraft", "core", "1.21.4"));
         assert!(!table.knows("pomme", "core", NATIVE.name));
         assert!(!table.knows("minecraft", "mystery_pack", NATIVE.name));
+    }
+
+    /// The versions servers run most, which would otherwise see the client
+    /// claim to have no packs at all.
+    #[test]
+    fn the_newest_versions_claim_their_core() {
+        for (protocol, version) in [
+            (777, "26.3"),
+            (776, "26.2"),
+            (775, "26.1"),
+            (775, "26.1.2"),
+            (774, "1.21.11"),
+        ] {
+            let table = KnownPackTable::for_protocol(protocol).unwrap();
+            assert!(table.knows("minecraft", "core", version), "{version}");
+            assert!(!table.knows("minecraft", "core", "1.21.10"), "{version}");
+        }
     }
 
     #[test]

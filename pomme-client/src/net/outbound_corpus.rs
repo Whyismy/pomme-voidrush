@@ -278,7 +278,11 @@ fn information() -> ClientInformation {
         cape: false,
         ..Default::default()
     };
-    super::client_information(12, crate::ui::chat::ChatOptions::default(), skin)
+    let options = super::ClientOptions {
+        skin,
+        ..Default::default()
+    };
+    super::client_information(12, &options)
 }
 
 fn moves(sent: &mut Sent) {

@@ -1,5 +1,5 @@
 use azalea_core::registry_holder::RegistryHolder;
-use azalea_protocol::packets::game::{ClientboundGamePacket, ServerboundGamePacket};
+use azalea_protocol::packets::game::ClientboundGamePacket;
 use azalea_registry::Registry;
 use azalea_registry::builtin::EntityKind;
 use crossbeam_channel::{Sender, TrySendError};
@@ -43,7 +43,6 @@ pub(super) fn send_ordered(event_tx: &Sender<NetworkEvent>, event: NetworkEvent)
 
 pub fn handle_game_packet(
     packet: &ClientboundGamePacket,
-    sender: &PacketSender,
     event_tx: &Sender<NetworkEvent>,
     registry_holder: &RegistryHolder,
 ) {
@@ -75,12 +74,6 @@ pub fn handle_game_packet(
                     required: p.required,
                 },
             );
-            sender.send(ServerboundGamePacket::ResourcePack(
-                azalea_protocol::packets::game::s_resource_pack::ServerboundResourcePack {
-                    id: p.id,
-                    action: azalea_protocol::packets::game::s_resource_pack::Action::Accepted,
-                },
-            ));
         }
         ClientboundGamePacket::ResourcePackPop(p) => {
             tracing::info!("Server popping resource pack {:?}", p.id);
@@ -838,7 +831,10 @@ mod tests {
         assert!(matches!(
             out_rx.try_recv(),
             Ok(crate::net::sender::Outbound::Packet(packet))
-                if matches!(*packet, ServerboundGamePacket::ChunkBatchReceived(_))
+                if matches!(
+                    *packet,
+                    azalea_protocol::packets::game::ServerboundGamePacket::ChunkBatchReceived(_)
+                )
         ));
     }
 

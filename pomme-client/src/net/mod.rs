@@ -20,6 +20,8 @@ pub mod handler;
 pub(crate) mod http;
 mod hud_wire;
 pub mod item_codec;
+#[cfg(test)]
+mod join_order;
 pub mod known_packs;
 mod lifecycle_wire;
 mod map_wire;
@@ -189,6 +191,8 @@ pub enum NetworkEvent {
     },
     /// `LEVEL_CHUNKS_LOAD_START`: the server has started sending the level.
     LevelChunksLoadStart,
+    /// The way out of the End was taken; the server waits for a respawn.
+    WinGame,
     /// The `immediate_respawn` game rule changed: whether dying shows a screen.
     ShowDeathScreen(bool),
     DimensionInfo(DimensionInfo),
@@ -390,6 +394,10 @@ pub enum NetworkEvent {
         dialog: crate::ui::server_dialog::DialogReference,
     },
     ClearDialog,
+    /// The configuration phase's code of conduct, waiting to be accepted.
+    CodeOfConduct {
+        text: String,
+    },
     BossBarUpdate {
         id: uuid::Uuid,
         op: crate::ui::boss_bar::BossBarOp,
@@ -916,27 +924,49 @@ pub enum NetworkEvent {
     },
 }
 
+/// The settings a server is told of, besides the render distance.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientOptions {
+    pub chat: crate::ui::chat::ChatOptions,
+    pub skin: crate::ui::menu::SkinOptions,
+    /// Whether the server list may name this player.
+    pub allow_listing: bool,
+    pub particles: crate::particle::ParticleLevel,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            chat: Default::default(),
+            skin: Default::default(),
+            allow_listing: true,
+            particles: Default::default(),
+        }
+    }
+}
+
 /// The client information pomme reports. The configuration and game phase
 /// packets wrap the same struct under different field names, and 1.20.1 sends
 /// it in the game phase only, so all three sites share this.
 /// Vanilla `Options.buildPlayerInformation`.
 pub fn client_information(
     view_distance: u8,
-    chat_options: crate::ui::chat::ChatOptions,
-    skin: crate::ui::menu::SkinOptions,
+    options: &ClientOptions,
 ) -> azalea_protocol::common::client_information::ClientInformation {
     use azalea_entity::HumanoidArm;
     use azalea_protocol::common::client_information::*;
-    let chat_visibility = match chat_options.visibility {
+    let skin = &options.skin;
+    let chat_visibility = match options.chat.visibility {
         crate::ui::chat::ChatVisibilitySetting::Full => ChatVisibility::Full,
         crate::ui::chat::ChatVisibilitySetting::System => ChatVisibility::System,
         crate::ui::chat::ChatVisibilitySetting::Hidden => ChatVisibility::Hidden,
     };
     ClientInformation {
+        // The only language Pomme has.
         language: "en_us".into(),
         view_distance,
         chat_visibility,
-        chat_colors: chat_options.colors,
+        chat_colors: options.chat.colors,
         model_customization: ModelCustomization {
             cape: skin.cape,
             jacket: skin.jacket,
@@ -951,9 +981,15 @@ pub fn client_information(
         } else {
             HumanoidArm::Left
         },
+        // On only for an account Mojang filters text for.
+        // TODO: read the account's `player/attributes`.
         text_filtering_enabled: false,
-        allows_listing: true,
-        particle_status: ParticleStatus::All,
+        allows_listing: options.allow_listing,
+        particle_status: match options.particles {
+            crate::particle::ParticleLevel::All => ParticleStatus::All,
+            crate::particle::ParticleLevel::Decreased => ParticleStatus::Decreased,
+            crate::particle::ParticleLevel::Minimal => ParticleStatus::Minimal,
+        },
     }
 }
 

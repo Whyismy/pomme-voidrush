@@ -91,6 +91,8 @@ pub enum Command {
         url: String,
         sha1: String,
     },
+    /// Leaves the server or world for the title screen.
+    Quit,
     /// Holds what varies frame to frame still for the rest of the session:
     /// block light flicker, particles, animated textures, clouds, view
     /// bobbing and the autosave indicator, so two runs of a script draw the
@@ -123,7 +125,7 @@ pub struct Click {
 }
 
 /// Client options to change; fields left out keep their value.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionSet {
     pub main_hand: Option<Hand>,
@@ -135,6 +137,14 @@ pub struct OptionSet {
     pub shader_pack: Option<String>,
     /// Chunk Builders: Low (`true`) or Max.
     pub low_chunk_builders: Option<bool>,
+    /// The settings a server is told of.
+    pub render_distance: Option<u32>,
+    pub cape: Option<bool>,
+    pub hat: Option<bool>,
+    pub chat_visibility: Option<crate::ui::chat::ChatVisibilitySetting>,
+    pub chat_colors: Option<bool>,
+    pub allow_listing: Option<bool>,
+    pub particles: Option<crate::particle::ParticleLevel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]

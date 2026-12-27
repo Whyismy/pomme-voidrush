@@ -19,7 +19,7 @@ use super::chat_security::{ChatSender, ProfileKeyPair};
 use super::commands::{CommandTree, FixedWords, SentWords, Words};
 use super::conn::{Conn, MemoryEnd, RawReader, RawWriter};
 use super::handler::{handle_game_packet, handle_raw_game_packet, send_ordered};
-use super::sender::{Outbound, PacketSender};
+use super::sender::{Outbound, PackStatus, PacketSender};
 use crate::ui::server_dialog::DialogRegistry;
 use crate::world::block::BlockStateTable;
 
@@ -85,8 +85,7 @@ pub struct ConnectArgs {
     pub uuid: uuid::Uuid,
     pub access_token: Option<String>,
     pub view_distance: u8,
-    pub chat_options: crate::ui::chat::ChatOptions,
-    pub skin_options: crate::ui::menu::SkinOptions,
+    pub options: super::ClientOptions,
     /// Another server handed the client on to this one: the handshake says
     /// so, and the cookies that server gave are kept for this one to ask for.
     pub transferred: bool,
@@ -178,8 +177,7 @@ pub async fn connect_to_server(
         uuid,
         access_token,
         view_distance,
-        chat_options,
-        skin_options,
+        options,
         transferred,
         account_store,
     } = args;
@@ -279,8 +277,7 @@ pub async fn connect_to_server(
             configured: config_sequence(
                 &mut conn,
                 view_distance,
-                chat_options,
-                skin_options,
+                &options,
                 &event_tx,
                 &mut game_packet_rx,
                 None,
@@ -310,8 +307,7 @@ pub async fn connect_to_server(
             outbound_rx: game_packet_rx,
             joined,
             view_distance,
-            chat_options,
-            skin_options,
+            options,
             chat: ChatSender::new(profile_id, uuid, access_token, key_pair_tx),
             key_pair_rx,
         },
@@ -565,8 +561,16 @@ async fn login_sequence(
                 )
                 .await?;
             }
-            _ => {
-                tracing::debug!("Login packet: {:?}", std::mem::discriminant(&packet));
+            // Vanilla knows none of these questions and says so, whatever
+            // was asked (`handleCustomQuery`).
+            ClientboundLoginPacket::CustomQuery(p) => {
+                conn.write_packet(
+                    azalea_protocol::packets::login::s_custom_query_answer::ServerboundCustomQueryAnswer {
+                        transaction_id: p.transaction_id,
+                        data: None,
+                    },
+                )
+                .await?;
             }
         }
     }
@@ -621,14 +625,14 @@ async fn handle_encryption(
 async fn config_sequence(
     conn: &mut Conn,
     view_distance: u8,
-    chat_options: crate::ui::chat::ChatOptions,
-    skin_options: crate::ui::menu::SkinOptions,
+    options: &super::ClientOptions,
     event_tx: &Sender<NetworkEvent>,
     outbound_rx: &mut mpsc::UnboundedReceiver<Outbound>,
     // `Some` on a mid-session reconfiguration: the previous registries,
     // kept when the server re-sends nothing (vanilla's RegistryDataCollector
-    // returns the original registries unchanged in that case).
-    previous: Option<&Configured>,
+    // returns the original registries unchanged in that case), and whether
+    // what the game queues is still for the level it left.
+    previous: Option<(&Configured, &mut bool)>,
 ) -> Result<Configured, ConnectionError> {
     use azalea_core::registry_holder::RegistryHolder;
     use azalea_protocol::packets::config::*;
@@ -640,6 +644,12 @@ async fn config_sequence(
     let mut received_timeline_tags = None;
     let own_words = previous.is_none().then(read_own_words);
     let mut sent_words = SentWords::default();
+
+    let mut level_queued = None;
+    let previous = previous.map(|(configured, queued)| {
+        level_queued = Some(queued);
+        configured
+    });
 
     // Vanilla sends brand and client information once, from the login
     // listener; a reconfiguration sends neither.
@@ -658,11 +668,7 @@ async fn config_sequence(
             conn,
             ServerboundConfigPacket::ClientInformation(
                 s_client_information::ServerboundClientInformation {
-                    information: super::client_information(
-                        view_distance,
-                        chat_options,
-                        skin_options,
-                    ),
+                    information: super::client_information(view_distance, options),
                 },
             ),
         )
@@ -708,29 +714,28 @@ async fn config_sequence(
                 // `Some(..)` disables the branch when the channel closes instead
                 // of busy-looping on a closed receiver.
                 Some(outbound) = outbound_rx.recv() => {
-                    if let Outbound::CustomClick { id, payload } = &outbound {
-                        if let Some(frame) =
+                    let frame = match &outbound {
+                        Outbound::CustomClick { id, payload } => {
                             custom_click_frame(Phase::Configuration, id, payload.as_ref())
-                        {
-                            write_config_frame(conn, frame).await?;
                         }
-                    } else if let Outbound::Packet(packet) = outbound
-                        && let ServerboundGamePacket::ResourcePack(p) = *packet
-                    {
-                        use azalea_protocol::packets::config::s_resource_pack as config_pack;
-                        use azalea_protocol::packets::game::s_resource_pack as game_pack;
-                        let action = match p.action {
-                            game_pack::Action::SuccessfullyLoaded => config_pack::Action::SuccessfullyLoaded,
-                            game_pack::Action::Declined => config_pack::Action::Declined,
-                            game_pack::Action::FailedDownload => config_pack::Action::FailedDownload,
-                            game_pack::Action::Accepted => config_pack::Action::Accepted,
-                            game_pack::Action::InvalidUrl => config_pack::Action::InvalidUrl,
-                            game_pack::Action::FailedReload => config_pack::Action::FailedReload,
-                            game_pack::Action::Discarded => config_pack::Action::Discarded,
-                        };
-                        write_config_packet(conn, ServerboundConfigPacket::ResourcePack(
-                            config_pack::ServerboundResourcePack { id: p.id, action },
-                        )).await?;
+                        Outbound::ResourcePack { id, status } => {
+                            Some(resource_pack_frame(Phase::Configuration, *id, *status))
+                        }
+                        Outbound::AcceptCodeOfConduct => Some(serialize_frame(
+                            &ServerboundConfigPacket::AcceptCodeOfConduct(
+                                s_accept_code_of_conduct::ServerboundAcceptCodeOfConduct,
+                            ),
+                        )?),
+                        Outbound::LevelLeft => {
+                            if let Some(queued) = &mut level_queued {
+                                **queued = false;
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(frame) = frame {
+                        write_config_frame(conn, frame).await?;
                     }
                     // Anything else is discarded: vanilla defers its outbound
                     // queue, but pomme's game keeps ticking through a
@@ -890,16 +895,16 @@ async fn config_sequence(
                         required: p.required,
                     },
                 );
-                write_config_packet(
-                    conn,
-                    ServerboundConfigPacket::ResourcePack(
-                        s_resource_pack::ServerboundResourcePack {
-                            id: p.id,
-                            action: s_resource_pack::Action::Accepted,
-                        },
-                    ),
-                )
-                .await?;
+            }
+            // The game shows it, and answers once it is accepted; the server
+            // sends nothing more until then.
+            ClientboundConfigPacket::CodeOfConduct(p) => {
+                send_ordered(
+                    event_tx,
+                    NetworkEvent::CodeOfConduct {
+                        text: p.code_of_conduct,
+                    },
+                );
             }
             ClientboundConfigPacket::ResourcePackPop(p) => {
                 tracing::info!("Server popping resource pack {:?}", p.id);
@@ -1110,8 +1115,7 @@ struct GameLoopArgs {
     outbound_rx: mpsc::UnboundedReceiver<Outbound>,
     joined: Joined,
     view_distance: u8,
-    chat_options: crate::ui::chat::ChatOptions,
-    skin_options: crate::ui::menu::SkinOptions,
+    options: super::ClientOptions,
     chat: ChatSender,
     key_pair_rx: mpsc::UnboundedReceiver<Option<std::sync::Arc<ProfileKeyPair>>>,
 }
@@ -1141,8 +1145,7 @@ async fn game_loop(
         mut outbound_rx,
         joined,
         view_distance,
-        chat_options,
-        skin_options,
+        options,
         mut chat,
         mut key_pair_rx,
     } = args;
@@ -1175,6 +1178,9 @@ async fn game_loop(
     let (answer_tx, mut answers) = mpsc::unbounded_channel();
     let bundled_sender = PacketSender::new(answer_tx);
 
+    // Set through a reconfiguration, until the game has let go of the level:
+    // what it queued before that isn't for the next one.
+    let mut level_queued = false;
     let translation = super::translate::active();
     let mut inbound_chat =
         super::chat::InboundChat::for_protocol(crate::version::session_protocol());
@@ -1185,11 +1191,7 @@ async fn game_loop(
         // them in the configuration phase (ClientPacketListener.handleLogin).
         let info = ServerboundGamePacket::ClientInformation(
             azalea_protocol::packets::game::s_client_information::ServerboundClientInformation {
-                client_information: super::client_information(
-                    view_distance,
-                    chat_options,
-                    skin_options,
-                ),
+                client_information: super::client_information(view_distance, &options),
             },
         );
         write_game_frame(&mut conn.writer, translation, serialize_frame(&info)?).await?;
@@ -1217,6 +1219,12 @@ async fn game_loop(
             // server on a bounded pipe can deadlock; split the writer out.
             tokio::select! {
                 Some(out) = outbound_rx.recv() => {
+                    match out {
+                        Outbound::LevelLeft => level_queued = false,
+                        Outbound::ResourcePack { .. } | Outbound::CustomClick { .. } => {}
+                        _ if level_queued => continue,
+                        _ => {}
+                    }
                     write_outbound(&mut conn.writer, out, translation, &mut chat).await?;
                     continue;
                 }
@@ -1284,9 +1292,11 @@ async fn game_loop(
             match login {
                 Ok(mut login) => {
                     inbound_chat.reset();
-                    if crate::version::session_protocol() < 776 {
-                        login.online_mode = conn.is_encrypted();
-                    }
+                    login.online_mode = online_mode(
+                        crate::version::session_protocol(),
+                        login.online_mode,
+                        conn.is_encrypted(),
+                    );
                     super::lifecycle_wire::login_events(&login, &configured.registries, event_tx);
                 }
                 Err(e) => tracing::warn!("Skipping malformed login packet: {e}"),
@@ -1342,14 +1352,14 @@ async fn game_loop(
                         azalea_protocol::packets::game::s_configuration_acknowledged::ServerboundConfigurationAcknowledged,
                     );
                     write_game_frame(&mut conn.writer, translation, serialize_frame(&ack)?).await?;
+                    level_queued = true;
                     let next = config_sequence(
                         conn,
                         view_distance,
-                        chat_options,
-                        skin_options,
+                        &options,
                         game_tx,
                         &mut outbound_rx,
-                        Some(&configured),
+                        Some((&configured, &mut level_queued)),
                     )
                     .await?;
                     if !std::sync::Arc::ptr_eq(&next.registries, &configured.registries) {
@@ -1391,11 +1401,17 @@ async fn game_loop(
                     );
                     forward_tags(event_tx, &p.tags);
                 }
-                handle_game_packet(&packet, sender, event_tx, &configured.registries);
+                handle_game_packet(&packet, event_tx, &configured.registries);
             }
             Err(e) => skip_malformed_packet(e)?,
         }
     }
+}
+
+/// Whether the login readies the chat key pair (`handleLogin`): up to 26.1 on
+/// an encrypted connection, from 26.2 as the packet's own `onlineMode` says.
+fn online_mode(protocol: i32, said: bool, encrypted: bool) -> bool {
+    if protocol < 776 { encrypted } else { said }
 }
 
 /// Writes one queued outbound item.
@@ -1458,12 +1474,27 @@ pub(super) fn outbound_frame(
         Outbound::CustomClick { id, payload } => {
             custom_click_frame(Phase::Game, &id, payload.as_ref())
         }
+        Outbound::ResourcePack { id, status } => Some(resource_pack_frame(Phase::Game, id, status)),
+        Outbound::LevelLeft | Outbound::AcceptCodeOfConduct => None,
         #[cfg(feature = "test-harness")]
         Outbound::Trace(on) => {
             crate::harness::trace::mark(on);
             None
         }
     })
+}
+
+/// The native-layout `resource_pack` reply for `phase`.
+fn resource_pack_frame(phase: Phase, id: uuid::Uuid, status: PackStatus) -> Vec<u8> {
+    use pomme_protocol::wire::write_varint;
+    let packet = PacketTable::native()
+        .id(phase, Direction::Serverbound, "resource_pack")
+        .expect("both phases have resource_pack");
+    let mut out = Vec::with_capacity(18);
+    write_varint(&mut out, packet);
+    out.extend_from_slice(id.as_bytes());
+    write_varint(&mut out, status as u32);
+    out
 }
 
 /// A custom click action for `phase`, unless the wire version predates the
@@ -1581,6 +1612,20 @@ mod tests {
     /// alone; the climate the mesher colours with then comes entirely from the
     /// embedded elements.
     #[test]
+    fn the_chat_session_waits_for_an_online_login() {
+        for protocol in [774, 775] {
+            assert!(online_mode(protocol, false, true));
+            assert!(!online_mode(protocol, true, false));
+        }
+        // A proxy's backend may be online without encrypting, or encrypt
+        // and be offline.
+        for protocol in [776, 777] {
+            assert!(online_mode(protocol, true, false));
+            assert!(!online_mode(protocol, false, true));
+        }
+    }
+
+    #[test]
     fn filled_biome_entries_carry_their_climate() {
         use azalea_registry::identifier::Identifier;
 
@@ -1665,8 +1710,7 @@ mod tests {
                 uuid: uuid::Uuid::nil(),
                 access_token: None,
                 view_distance: 8,
-                chat_options: crate::ui::chat::ChatOptions::default(),
-                skin_options: crate::ui::menu::SkinOptions::default(),
+                options: Default::default(),
                 transferred: false,
                 account_store: None,
             },
@@ -1729,8 +1773,7 @@ mod tests {
                 uuid: Uuid::nil(),
                 access_token: None,
                 view_distance: 8,
-                chat_options: crate::ui::chat::ChatOptions::default(),
-                skin_options: crate::ui::menu::SkinOptions::default(),
+                options: Default::default(),
                 transferred: false,
                 account_store: None,
             },

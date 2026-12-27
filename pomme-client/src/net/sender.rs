@@ -25,6 +25,16 @@ pub enum Outbound {
         id: String,
         payload: Option<simdnbt::owned::NbtTag>,
     },
+    /// What became of a pushed resource pack, in either phase.
+    ResourcePack {
+        id: uuid::Uuid,
+        status: PackStatus,
+    },
+    /// The player accepted the server's code of conduct.
+    AcceptCodeOfConduct,
+    /// The game has let go of its level for a reconfiguration: what was queued
+    /// before this was meant for that level and isn't sent any more.
+    LevelLeft,
     /// Starts or stops the harness recording what is written.
     #[cfg(feature = "test-harness")]
     Trace(bool),
@@ -50,6 +60,20 @@ impl ChatInput {
             text,
         }
     }
+}
+
+/// `ServerboundResourcePackPacket.Action`, by its wire id. Azalea's lacks
+/// `Downloaded`, which shifts every id after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackStatus {
+    SuccessfullyLoaded,
+    Declined,
+    FailedDownload,
+    Accepted,
+    Downloaded,
+    InvalidUrl,
+    FailedReload,
+    Discarded,
 }
 
 /// Vanilla `MultiPlayerGameMode.attack`, and `interactAt` with `interact`.
@@ -129,6 +153,18 @@ impl PacketSender {
 
     pub fn mark_chat(&self, mark: ChatMark) {
         self.queue(Outbound::ChatMark(Box::new(mark)));
+    }
+
+    pub fn pack_status(&self, id: uuid::Uuid, status: PackStatus) {
+        self.queue(Outbound::ResourcePack { id, status });
+    }
+
+    pub fn accept_code_of_conduct(&self) {
+        self.queue(Outbound::AcceptCodeOfConduct);
+    }
+
+    pub fn level_left(&self) {
+        self.queue(Outbound::LevelLeft);
     }
 
     #[cfg(feature = "test-harness")]

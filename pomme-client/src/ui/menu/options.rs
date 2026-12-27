@@ -296,6 +296,7 @@ impl MainMenu {
             "Shader Pack: {}",
             self.shader_pack.as_deref().unwrap_or("OFF")
         );
+        let particles_label = format!("Particles: {}", self.particles.label());
         let attack_label = format!("Attack Indicator: {}", self.attack_indicator.label());
         let vignette_label = if self.vignette {
             "Vignette: ON"
@@ -333,7 +334,7 @@ impl MainMenu {
             OptRow::Pair("Prioritize Chunk Updates: None", &sd),
             OptRow::Pair("Smooth Lighting: ON", &clouds_label),
             OptRow::Pair(&cd, chunk_builders_label),
-            OptRow::Pair("Particles: All", "Mipmap Levels: 4"),
+            OptRow::Pair(&particles_label, "Mipmap Levels: 4"),
             OptRow::Pair(entity_shadows_label, "Entity Distance: 100%"),
             OptRow::Pair(&blur_label, "Cloud Range: 128"),
             OptRow::Pair("Cutout Leaves: Fancy", "Improved Transparency: OFF"),
@@ -368,7 +369,6 @@ impl MainMenu {
             "Prioritize Chunk Updates:",
             "Simulation Distance:",
             "Smooth Lighting:",
-            "Particles:",
             "Mipmap Levels:",
             "Entity Distance:",
             "Cloud Range:",
@@ -1145,8 +1145,13 @@ impl MainMenu {
         } else {
             "Show Current Server: OFF"
         };
+        let listing_label = if self.allow_server_listing {
+            "Allow Server Listings: ON"
+        } else {
+            "Allow Server Listings: OFF"
+        };
         let rows: Vec<OptRow> = vec![
-            OptRow::Pair("Realms Notifications: ON", "Allow Server Listings: ON"),
+            OptRow::Pair("Realms Notifications: ON", listing_label),
             OptRow::Pair(online_status_label, current_server_label),
         ];
         let tooltips: &[(&str, &str)] = &[
@@ -1169,7 +1174,6 @@ impl MainMenu {
         ];
         let disabled = &[
             "Realms Notifications:",
-            "Allow Server Listings:",
             "Show Online Status:",
             "Show Current Server:",
         ];
@@ -1503,6 +1507,14 @@ impl MainMenu {
                     }
                     if label.starts_with("Show Online Status:") {
                         self.show_online_status = !self.show_online_status;
+                        self.save_settings(key_bindings);
+                    }
+                    if label.starts_with("Allow Server Listings:") {
+                        self.allow_server_listing = !self.allow_server_listing;
+                        self.save_settings(key_bindings);
+                    }
+                    if label.starts_with("Particles:") {
+                        self.particles = self.particles.cycle();
                         self.save_settings(key_bindings);
                     }
                     if label.starts_with("Show Current Server:") {

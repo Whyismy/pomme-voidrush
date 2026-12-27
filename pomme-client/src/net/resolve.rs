@@ -1,5 +1,8 @@
 //! Resolve a server address to connectable socket addresses, IPv4 first.
 //!
+//! An SRV record names another host and port, which the join's handshake then
+//! names too, as vanilla's does (`ServerNameResolver`).
+//!
 //! azalea uses the single "first" resolved IP, which on a dual-stack host can
 //! be an unreachable IPv6, such as a NAT64-synthesized AAAA whose gateway
 //! doesn't route while the plain IPv4 is fine. We gather every address we can,
@@ -8,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use azalea_protocol::address::ServerAddr;
@@ -16,19 +20,68 @@ use azalea_protocol::packets::handshake::s_intention::ServerboundIntention;
 use azalea_protocol::packets::status::ClientboundStatusPacket;
 use azalea_protocol::packets::status::c_status_response::ClientboundStatusResponse;
 use azalea_protocol::packets::status::s_status_request::ServerboundStatusRequest;
-use azalea_protocol::resolve::{ResolveError, resolve_address};
+use azalea_protocol::resolve::ResolveError;
+use hickory_resolver::config::{GOOGLE, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::{Name, RData};
+use hickory_resolver::{Resolver, TokioResolver};
 use thiserror::Error;
 use tokio::net::TcpStream;
 
 use super::conn::Conn;
 
-/// Socket addresses to try in order: IPv4 first, the SRV-correct ones (derived
-/// from azalea's resolution) ahead of the system-resolver fallbacks.
-pub async fn resolve_candidates(server: &ServerAddr) -> Result<Vec<SocketAddr>, ResolveError> {
+static RESOLVER: LazyLock<TokioResolver> = LazyLock::new(|| {
+    Resolver::builder_tokio()
+        .unwrap_or_else(|_| {
+            tracing::warn!("System DNS resolver unavailable; falling back to Google DNS");
+            Resolver::builder_with_config(
+                ResolverConfig::udp_and_tcp(&GOOGLE),
+                TokioRuntimeProvider::new(),
+            )
+        })
+        .build()
+        .expect("a DNS resolver")
+});
+
+/// Where a server's SRV record sends its joins, vanilla
+/// `ServerRedirectHandler`: only an address on the default port has one.
+async fn srv_redirect(server: &ServerAddr) -> Option<ServerAddr> {
+    if server.port != DEFAULT_PORT || server.host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let query = RESOLVER.srv_lookup(format!("_minecraft._tcp.{}", server.host));
+    // A resolver that drops the query mustn't hold the join.
+    let found = tokio::time::timeout(Duration::from_secs(2), query)
+        .await
+        .ok()?
+        .ok()?;
+    found
+        .answers()
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::SRV(srv) => Some(ServerAddr {
+                host: srv.target.to_ascii(),
+                port: srv.port,
+            }),
+            _ => None,
+        })
+}
+
+async fn lookup_ip(server: &ServerAddr) -> Result<SocketAddr, ResolveError> {
+    let found = RESOLVER.lookup_ip(Name::from_ascii(&server.host)?).await?;
+    let ip = found
+        .iter()
+        .next()
+        .ok_or(ResolveError::from("No A/AAAA record found"))?;
+    Ok(SocketAddr::new(ip, server.port))
+}
+
+/// Socket addresses to try in order: IPv4 first, our resolver's ahead of the
+/// system resolver's fallbacks. `server` is what any SRV record named.
+async fn resolve_candidates(server: &ServerAddr) -> Result<Vec<SocketAddr>, ResolveError> {
     let mut candidates: Vec<SocketAddr> = Vec::new();
 
-    // An IP literal needs no DNS; skip azalea's resolution, whose SRV lookup
-    // runs even for literals and stalls badly on resolvers that drop the query.
+    // An IP literal needs no DNS.
     if let Ok(ip) = server.host.parse::<IpAddr>() {
         push_with_nat64(&mut candidates, SocketAddr::new(ip, server.port));
         return Ok(candidates);
@@ -38,7 +91,7 @@ pub async fn resolve_candidates(server: &ServerAddr) -> Result<Vec<SocketAddr>, 
     // hostage. The system resolver runs concurrently as a fallback; it also
     // covers `localhost`, which hickory can end up sending to DNS on Windows.
     let (primary, extra) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(2), resolve_address(server)),
+        tokio::time::timeout(Duration::from_secs(2), lookup_ip(server)),
         tokio::time::timeout(
             Duration::from_secs(5),
             tokio::net::lookup_host((server.host.as_str(), server.port)),
@@ -61,7 +114,7 @@ pub async fn resolve_candidates(server: &ServerAddr) -> Result<Vec<SocketAddr>, 
     }
     candidates.extend(extra);
 
-    // IPv4 before IPv6 (stable, so the SRV-correct entries stay ahead), deduped.
+    // IPv4 before IPv6 (stable, so our resolver's stay ahead), deduped.
     candidates.sort_by_key(SocketAddr::is_ipv6);
     let mut seen = HashSet::new();
     candidates.retain(|a| seen.insert(*a));
@@ -86,6 +139,9 @@ fn nat64_embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
     (o[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0])
         .then(|| Ipv4Addr::new(o[12], o[13], o[14], o[15]))
 }
+
+/// `ServerAddress`'s port where none is typed.
+const DEFAULT_PORT: u16 = 25565;
 
 /// A protocol number no version uses, for asking a server its own version: a
 /// version translator (ViaVersion) answers a status request with the
@@ -176,7 +232,15 @@ async fn connect_as(
     intention: ClientIntention,
     protocol: i32,
 ) -> Result<Conn, ConnectError> {
-    let candidates = resolve_candidates(server)
+    let redirect = srv_redirect(server).await;
+    let target = redirect.as_ref().unwrap_or(server);
+    // `ConnectScreen` names the address it connects to, `ServerStatusPinger`
+    // the one that was typed.
+    let named = match intention {
+        ClientIntention::Status => server,
+        _ => target,
+    };
+    let candidates = resolve_candidates(target)
         .await
         .map_err(ConnectError::Resolve)?;
 
@@ -187,7 +251,7 @@ async fn connect_as(
                 let _ = stream.set_nodelay(true);
                 tracing::info!("Connecting to {} (resolved: {addr})...", server.host);
                 let mut conn = Conn::from_tcp(stream);
-                send_intention_as(&mut conn, &server.host, server.port, intention, protocol)
+                send_intention_as(&mut conn, &named.host, named.port, intention, protocol)
                     .await
                     .map_err(ConnectError::Io)?;
                 return Ok(conn);

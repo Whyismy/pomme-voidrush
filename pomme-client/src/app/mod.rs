@@ -8,6 +8,7 @@ pub mod level_load;
 pub mod menu;
 pub mod phases;
 pub mod riding;
+mod server_packs;
 mod sniffer;
 pub mod state_slot;
 
@@ -254,8 +255,7 @@ fn start_connecting(
         Some(&core.resource_packs),
         core.menu.render_distance,
         world.is_some(),
-        core.menu.chat_options,
-        core.menu.skin_options(),
+        &core.menu.client_options(),
         block_definitions,
         protocol,
     );

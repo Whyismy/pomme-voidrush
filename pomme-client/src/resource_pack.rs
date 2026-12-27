@@ -159,10 +159,6 @@ impl ResourcePackManager {
         None
     }
 
-    fn server_pack_dir(&self, hash: &str) -> PathBuf {
-        self.server_cache_dir.join(hash)
-    }
-
     pub fn download_server_pack(
         server_cache_dir: &Path,
         url: &str,
@@ -170,65 +166,98 @@ impl ResourcePackManager {
         progress: &PackProgress,
     ) -> Result<PathBuf, PackError> {
         use std::io::Read;
-        let dir = server_cache_dir.join(hash);
-        if !dir.is_dir() {
-            let mut response = crate::net::http::blocking_builder()
-                .build()
-                .and_then(|client| client.get(url).send())
-                .map_err(|e| PackError::Download(e.to_string()))?;
-            let total = response.content_length().unwrap_or(0);
-            progress.total.store(total, Ordering::Relaxed);
-            // Read a piece at a time, so the bar can follow it.
-            let mut data = Vec::with_capacity(total.min(256 << 20) as usize);
-            let mut piece = vec![0_u8; 64 << 10];
-            loop {
-                let read = response
-                    .read(&mut piece)
-                    .map_err(|e| PackError::Download(e.to_string()))?;
-                if read == 0 {
-                    break;
-                }
-                data.extend_from_slice(&piece[..read]);
-                progress
-                    .downloaded
-                    .fetch_add(read as u64, Ordering::Relaxed);
+        // `DownloadedPackSource.tryParseSha1Hash`: anything but a SHA-1 is no
+        // hash, and a pack without one is fetched every time.
+        let hash = pack_hash(hash);
+        if let Some(hash) = &hash {
+            let dir = server_cache_dir.join(hash);
+            if dir.is_dir() {
+                return has_pack_meta(dir);
             }
-            tracing::info!("Downloaded {} bytes", data.len());
-            progress.set_stage(PackStage::Unpacking);
-            validate_hash(&data, hash)?;
-            extract_zip(&data, &dir)?;
         }
-        Ok(dir)
+        let too_big = || PackError::Download("larger than 250 MiB".into());
+        progress.set_stage(PackStage::Downloading);
+        let mut response = crate::net::http::blocking_builder()
+            .build()
+            .and_then(|client| client.get(url).send())
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|e| PackError::Download(e.to_string()))?;
+        let total = response.content_length().unwrap_or(0);
+        if total > MAX_SERVER_PACK_BYTES {
+            return Err(too_big());
+        }
+        progress.downloaded.store(0, Ordering::Relaxed);
+        progress.total.store(total, Ordering::Relaxed);
+        // Read a piece at a time, so the bar can follow it.
+        let mut data = Vec::with_capacity(total as usize);
+        let mut piece = vec![0_u8; 64 << 10];
+        loop {
+            let read = response
+                .read(&mut piece)
+                .map_err(|e| PackError::Download(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&piece[..read]);
+            if data.len() as u64 > MAX_SERVER_PACK_BYTES {
+                return Err(too_big());
+            }
+            progress
+                .downloaded
+                .fetch_add(read as u64, Ordering::Relaxed);
+        }
+        tracing::info!("Downloaded {} bytes", data.len());
+        progress.set_stage(PackStage::Unpacking);
+        let actual = sha1_smol::Sha1::from(&data).digest().to_string();
+        if let Some(expected) = hash
+            && actual != expected
+        {
+            tracing::error!("Hash mismatch: expected {expected}, got {actual}");
+            return Err(PackError::HashMismatch);
+        }
+        let dir = server_cache_dir.join(actual);
+        if !dir.is_dir()
+            && let Err(e) = extract_zip(&data, &dir)
+        {
+            // Half a pack isn't one to find here the next time.
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        has_pack_meta(dir)
     }
 
-    pub fn apply_server_pack(&mut self, id: uuid::Uuid, hash: &str) {
-        let pack_id = id.to_string();
-        self.active_packs.retain(|p| p.id != pack_id);
-        let dir = self.server_pack_dir(hash);
-        let info = parse_pack_meta_dir(&dir, hash);
-        self.active_packs.push(ActivePack {
-            id: pack_id,
-            source: PackSource::Server,
-            dir,
-            info: PackInfo {
-                enabled: true,
+    /// Makes `packs`, lowest first, the server's active ones, above the
+    /// player's own.
+    pub fn set_server_packs(&mut self, packs: &[(uuid::Uuid, PathBuf)]) {
+        self.active_packs.retain(|p| p.source != PackSource::Server);
+        for (id, dir) in packs {
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let info = parse_pack_meta_dir(dir, &name);
+            self.active_packs.push(ActivePack {
+                id: id.to_string(),
                 source: PackSource::Server,
-                ..info
-            },
-        });
-        tracing::info!("Applied server resource pack {id} (hash: {hash})");
+                dir: dir.clone(),
+                info: PackInfo {
+                    enabled: true,
+                    source: PackSource::Server,
+                    ..info
+                },
+            });
+            tracing::info!("Applied server resource pack {id} ({name})");
+        }
     }
 
-    pub fn remove_server_pack(&mut self, id: &uuid::Uuid) -> bool {
-        let id_str = id.to_string();
-        let before = self.active_packs.len();
-        self.active_packs
-            .retain(|p| !(p.id == id_str && p.source == PackSource::Server));
-        let removed = self.active_packs.len() < before;
-        if removed {
-            tracing::info!("Removed server resource pack {id}");
-        }
-        removed
+    /// Activates the pack unpacked under `hash` in the cache.
+    #[cfg(test)]
+    pub fn apply_server_pack(&mut self, id: uuid::Uuid, hash: &str) {
+        let mut packs: Vec<_> = self
+            .active_packs
+            .iter()
+            .filter(|p| p.source == PackSource::Server && p.id != id.to_string())
+            .map(|p| (p.id.parse().expect("a pack id"), p.dir.clone()))
+            .collect();
+        packs.push((id, self.server_cache_dir.join(hash)));
+        self.set_server_packs(&packs);
     }
 
     pub fn clear_server_packs(&mut self) -> bool {
@@ -358,16 +387,22 @@ impl std::fmt::Display for PackError {
     }
 }
 
-fn validate_hash(data: &[u8], expected: &str) -> Result<(), PackError> {
-    if expected.is_empty() {
-        return Ok(());
+/// `DownloadedPackSource`'s limit on a server's pack.
+const MAX_SERVER_PACK_BYTES: u64 = 250 << 20;
+
+/// The SHA-1 a server gave for its pack, if that is what it is.
+fn pack_hash(hash: &str) -> Option<String> {
+    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+}
+
+/// `Pack.readPackMetadata`: a zip without a `pack.mcmeta` is no pack.
+fn has_pack_meta(dir: PathBuf) -> Result<PathBuf, PackError> {
+    if dir.join("pack.mcmeta").is_file() {
+        Ok(dir)
+    } else {
+        Err(PackError::Extract("it has no pack.mcmeta".into()))
     }
-    let actual = sha1_smol::Sha1::from(data).digest().to_string();
-    if actual != expected {
-        tracing::error!("Hash mismatch: expected {expected}, got {actual}");
-        return Err(PackError::HashMismatch);
-    }
-    Ok(())
 }
 
 fn parse_meta_value(v: &serde_json::Value, fallback: &str) -> (String, String, PackCompat) {

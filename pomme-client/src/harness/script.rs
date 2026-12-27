@@ -900,10 +900,7 @@ mod tests {
             steps[19],
             Step::Run(Command::Option(OptionSet {
                 main_hand: Some(Hand::Left),
-                menu_background_blur: None,
-                brightness: None,
-                shader_pack: None,
-                low_chunk_builders: None,
+                ..Default::default()
             }))
         );
         assert_eq!(

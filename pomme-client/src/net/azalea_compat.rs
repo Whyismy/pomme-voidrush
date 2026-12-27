@@ -2296,11 +2296,7 @@ fn strip_particle_status_767() {
     use azalea_protocol::packets::config::{ServerboundConfigPacket, s_client_information};
     use azalea_protocol::packets::game::s_client_information as game_client_information;
 
-    let information = super::client_information(
-        8,
-        crate::ui::chat::ChatOptions::default(),
-        crate::ui::menu::SkinOptions::default(),
-    );
+    let information = super::client_information(8, &super::ClientOptions::default());
     // 1.21.1's `ClientInformation.write`: language, view distance, chat
     // visibility (FULL), chat colors, every skin part, main hand (RIGHT), text
     // filtering, allows listing.
@@ -3660,7 +3656,7 @@ fn translate_resource_pack_764() {
 }
 
 /// The serverbound `resource_pack` reply loses its UUID at 764 and the
-/// post-1.20.2 action values clamp.
+/// post-1.20.2 action values clamp, or go unsent where 1.20.2 says nothing.
 #[test]
 fn translate_resource_pack_response_764() {
     let build = |action: u32| {
@@ -3676,9 +3672,10 @@ fn translate_resource_pack_response_764() {
     let old = old_id(764, Direction::Serverbound, "resource_pack") as u8;
     let t = translation_for(764);
     assert_eq!(t.translate_outbound_game_frame(build(3)), [[old, 3]]);
-    assert_eq!(t.translate_outbound_game_frame(build(4)), [[old, 3]]); // downloaded
+    assert!(t.translate_outbound_game_frame(build(4)).is_empty()); // downloaded
     assert_eq!(t.translate_outbound_game_frame(build(5)), [[old, 2]]); // invalid url
-    assert_eq!(t.translate_outbound_game_frame(build(7)), [[old, 1]]); // discarded
+    assert_eq!(t.translate_outbound_game_frame(build(6)), [[old, 2]]); // failed reload
+    assert!(t.translate_outbound_game_frame(build(7)).is_empty()); // discarded
 }
 
 /// The 764 config phase: disconnect's JSON component transcodes and the
@@ -3728,7 +3725,7 @@ fn translate_config_764() {
         config_id(776, Direction::Serverbound, "resource_pack"),
     );
     frame.extend_from_slice(&[9; 16]);
-    wire::write_varint(&mut frame, 4); // downloaded
+    wire::write_varint(&mut frame, 3); // accepted
     let old = config_id(764, Direction::Serverbound, "resource_pack");
     assert_eq!(
         t.translate_outbound_config_frame(frame),
@@ -7411,15 +7408,26 @@ fn lifecycle_packets_match_azalea() {
 }
 
 #[test]
-fn client_information_reports_the_skin_options() {
+fn client_information_reports_the_options() {
     use azalea_entity::HumanoidArm;
     let skin = crate::ui::menu::SkinOptions {
         hat: false,
         main_hand_right: false,
         ..Default::default()
     };
-    let info = super::client_information(8, crate::ui::chat::ChatOptions::default(), skin);
+    let options = super::ClientOptions {
+        skin,
+        allow_listing: false,
+        particles: crate::particle::ParticleLevel::Minimal,
+        ..Default::default()
+    };
+    let info = super::client_information(8, &options);
     assert_eq!(info.main_hand, HumanoidArm::Left);
+    assert!(!info.allows_listing);
+    assert_eq!(
+        info.particle_status,
+        azalea_protocol::common::client_information::ParticleStatus::Minimal
+    );
     assert!(!info.model_customization.hat);
     assert!(info.model_customization.cape);
 }

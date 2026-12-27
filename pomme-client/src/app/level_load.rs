@@ -21,8 +21,14 @@ pub struct ReadyInputs {
     pub spectator: bool,
     pub alive: bool,
     /// Vanilla `playerSectionReady`: the render section at the camera block
-    /// has a compiled, uploaded mesh.
+    /// (up to 26.1, the player's) has a compiled, uploaded mesh.
     pub player_section_ready: bool,
+}
+
+/// Whose block `isReady` looks at on a wire version, as (the player's, the
+/// camera's): the camera came in 26.2, and 26.3 dropped the player.
+pub fn ready_blocks(protocol: i32) -> (bool, bool) {
+    (protocol < 777, protocol >= 776)
 }
 
 enum ClientState {
@@ -118,6 +124,14 @@ mod tests {
             alive: true,
             player_section_ready,
         }
+    }
+
+    #[test]
+    fn each_version_looks_at_its_own_block() {
+        assert_eq!(ready_blocks(774), (true, false));
+        assert_eq!(ready_blocks(775), (true, false));
+        assert_eq!(ready_blocks(776), (true, true));
+        assert_eq!(ready_blocks(777), (false, true));
     }
 
     #[test]

@@ -16,7 +16,7 @@ const VANILLA_NAMESPACE: &str = "minecraft";
 /// The registries `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` lists, by the
 /// directory they load from (`registry path`, so `worldgen/biome` nests).
 /// Order follows the vanilla list.
-const SYNCHRONIZED_REGISTRIES: [&str; 29] = [
+const SYNCHRONIZED_REGISTRIES: [&str; 32] = [
     "worldgen/biome",
     "chat_type",
     "trim_pattern",
@@ -46,6 +46,10 @@ const SYNCHRONIZED_REGISTRIES: [&str; 29] = [
     "dialog",
     "world_clock",
     "timeline",
+    // 26.3 on.
+    "decorated_pot_pattern",
+    "block_transformer",
+    "worldgen/block_state_provider",
 ];
 
 /// `Biome.NETWORK_CODEC` reads only the climate settings, the syncable

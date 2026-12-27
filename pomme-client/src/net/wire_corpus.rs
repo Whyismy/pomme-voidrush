@@ -17,6 +17,7 @@ use pomme_protocol::chunk::ChunkPacket;
 use pomme_protocol::section::Section;
 use pomme_protocol::version::{ProtocolVersion, tested_versions};
 use pomme_protocol::{Direction, PacketTable, Phase};
+use simdnbt::owned::NbtTag;
 
 use super::chat::{ChatPacketError, InboundChat};
 use super::chunk_batch::ChunkBatchSizeCalculator;
@@ -98,6 +99,115 @@ fn every_version_reads_its_join_traffic() {
     assert!(unexpected.is_empty(), "\n{}", unexpected.join("\n"));
 }
 
+/// The registries a server leaves out for a client that has its packs are the
+/// ones it sends one that hasn't: every recorded element, against the embedded
+/// table filled in for it. The table may say more: the server keeps the fields
+/// only it reads, such as `spawn_conditions`, to itself.
+#[test]
+fn known_packs_hold_what_the_server_would_send() {
+    let mut wrong = Vec::new();
+    for version in tested_versions() {
+        if pomme_protocol::KnownPackTable::for_protocol(version.protocol).is_none() {
+            continue;
+        }
+        let translation = Translation::for_protocol(version.protocol);
+        let mut elements = 0;
+        let bytes = fixture(&version).expect("a fixture");
+        let records = pomme_protocol::capture::records(&bytes).expect("fixture records");
+        let frames = records
+            .into_iter()
+            .filter(|(phase, _)| *phase == Phase::Configuration)
+            .flat_map(|(_, frame)| match &translation {
+                Some(t) => t.translate_config_frame(frame.into()),
+                None => vec![frame.into()],
+            });
+        for frame in frames {
+            let Ok(ClientboundConfigPacket::RegistryData(p)) = decode(&frame) else {
+                continue;
+            };
+            let bare = p.entries.iter().map(|(id, _)| (id.clone(), None)).collect();
+            let filled = match super::known_packs::fill_known_entries(
+                version.protocol,
+                &p.registry_id,
+                bare,
+            ) {
+                Ok(filled) => filled,
+                Err(e) => {
+                    wrong.push(format!("{}: {e}", version.name));
+                    continue;
+                }
+            };
+            for ((id, sent), (_, ours)) in p.entries.iter().zip(&filled) {
+                // Recorded with the packs claimed: the ids are all there is.
+                let (Some(sent), Some(ours)) = (sent, ours) else {
+                    continue;
+                };
+                elements += 1;
+                let mut differ = Vec::new();
+                differences(
+                    &NbtTag::Compound(sent.clone()),
+                    &NbtTag::Compound(ours.clone()),
+                    "",
+                    &mut differ,
+                );
+                if !differ.is_empty() {
+                    let differ = differ.join(", ");
+                    wrong.push(format!("{} {} {id}: {differ}", version.name, p.registry_id));
+                }
+            }
+        }
+        assert!(
+            elements > 300 || translation.is_none(),
+            "{}: {elements} elements",
+            version.name
+        );
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Where `ours` says something else than `sent`. Numbers compare by value, a
+/// list element by itself and an int array as a list, as a codec reads them
+/// whatever tag they came in.
+fn differences(sent: &NbtTag, ours: &NbtTag, at: &str, out: &mut Vec<String>) {
+    let number = |tag: &NbtTag| match *tag {
+        NbtTag::Byte(v) => Some(f64::from(v)),
+        NbtTag::Short(v) => Some(f64::from(v)),
+        NbtTag::Int(v) => Some(f64::from(v)),
+        NbtTag::Long(v) => Some(v as f64),
+        NbtTag::Float(v) => Some(f64::from(v)),
+        NbtTag::Double(v) => Some(v),
+        _ => None,
+    };
+    match (sent, ours) {
+        (NbtTag::Compound(a), NbtTag::Compound(b)) => {
+            let keys: BTreeSet<_> = a.keys().chain(b.keys()).map(|k| k.to_string()).collect();
+            for key in keys {
+                let at = format!("{at}/{key}");
+                match (a.get(&key), b.get(&key)) {
+                    (Some(a), Some(b)) => differences(a, b, &at, out),
+                    (Some(a), None) => out.push(format!("{at} missing, sent {a:?}")),
+                    (None, _) => {}
+                }
+            }
+        }
+        (NbtTag::List(a), NbtTag::List(b)) => {
+            let (a, b) = (a.as_nbt_tags(), b.as_nbt_tags());
+            if a.len() != b.len() {
+                out.push(format!("{at} has {} of {}", b.len(), a.len()));
+            }
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                differences(a, b, &format!("{at}/{i}"), out);
+            }
+        }
+        (NbtTag::IntArray(a), NbtTag::List(b)) if b.ints().as_ref() == Some(a) => {}
+        _ => match (number(sent), number(ours)) {
+            (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.abs().max(1.0) => {}
+            _ if sent == ours => {}
+            _ => out.push(format!("{at} is {ours:?}, sent {sent:?}")),
+        },
+    }
+}
+
 /// Replays a live server's `--capture-frames` recording (`POMME_REPLAY`, at
 /// wire protocol `POMME_REPLAY_PROTOCOL`, 774 by default) and writes every
 /// frame the client drops or misreads to `POMME_REPLAY_OUT`, one per line:
@@ -153,19 +263,10 @@ fn replay_live_capture() {
 /// Every frame of `version`'s fixture that the client would drop or misread,
 /// as `(wire packet name, why)`.
 fn replay(version: &ProtocolVersion) -> Vec<(String, String)> {
-    let path = format!(
-        "{}/src/net/wire-fixtures/{}/world/join.bin",
-        env!("CARGO_MANIFEST_DIR"),
-        version.name
-    );
-    let Ok(deflated) = std::fs::read(&path) else {
+    let Some(bytes) = fixture(version) else {
         let fix = format!("no fixture; run `just wire-fixtures {}`", version.name);
         return vec![("-".into(), fix)];
     };
-    let mut bytes = Vec::new();
-    flate2::read::DeflateDecoder::new(&deflated[..])
-        .read_to_end(&mut bytes)
-        .expect("fixture inflates");
     let records = pomme_protocol::capture::records(&bytes).expect("fixture records");
 
     let protocol = version.protocol;
@@ -199,6 +300,21 @@ fn replay(version: &ProtocolVersion) -> Vec<(String, String)> {
 }
 
 /// azalea's typed decode, as the connection falls back to.
+/// The recorded join of `version`, inflated.
+fn fixture(version: &ProtocolVersion) -> Option<Vec<u8>> {
+    let path = format!(
+        "{}/src/net/wire-fixtures/{}/world/join.bin",
+        env!("CARGO_MANIFEST_DIR"),
+        version.name
+    );
+    let deflated = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    flate2::read::DeflateDecoder::new(&deflated[..])
+        .read_to_end(&mut bytes)
+        .expect("fixture inflates");
+    Some(bytes)
+}
+
 fn decode<P: ProtocolPacket + std::fmt::Debug>(frame: &[u8]) -> Result<P, String> {
     deserialize_packet(&mut std::io::Cursor::new(frame)).map_err(|e| e.to_string())
 }

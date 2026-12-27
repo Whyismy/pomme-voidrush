@@ -17,6 +17,7 @@ use crate::attribute::{
 const START_RAINING: u8 = 1;
 const STOP_RAINING: u8 = 2;
 const CHANGE_GAME_MODE: u8 = 3;
+const WIN_GAME: u8 = 4;
 const RAIN_LEVEL_CHANGE: u8 = 7;
 const THUNDER_LEVEL_CHANGE: u8 = 8;
 const IMMEDIATE_RESPAWN: u8 = 11;
@@ -100,6 +101,9 @@ fn event(packet: PlayerPacket) -> Option<NetworkEvent> {
             START_RAINING => NetworkEvent::WeatherUpdate(Weather::StartRaining),
             STOP_RAINING => NetworkEvent::WeatherUpdate(Weather::StopRaining),
             RAIN_LEVEL_CHANGE => NetworkEvent::WeatherUpdate(Weather::RainLevel(param)),
+            // Vanilla rolls the credits first and asks to respawn once they
+            // end or are skipped.
+            WIN_GAME => NetworkEvent::WinGame,
             THUNDER_LEVEL_CHANGE => NetworkEvent::WeatherUpdate(Weather::ThunderLevel(param)),
             _ => return None,
         },

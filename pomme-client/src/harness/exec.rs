@@ -21,6 +21,11 @@ pub enum Outcome {
 
 pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outcome {
     let name = phase_name(phase);
+    if let AppPhase::Connecting { gfx, .. } | AppPhase::InGame { gfx, .. } = phase
+        && let Some(outcome) = run_on_any_screen(command, core, gfx)
+    {
+        return outcome;
+    }
     let AppPhase::InGame {
         gfx,
         connection,
@@ -78,12 +83,15 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         Command::Bind(bind) => bind_keys(core, bind),
         Command::Option(options) => set_options(core, options),
         Command::ResourcePack { url, sha1 } => {
-            core.push_resource_pack(
+            core.server_packs.push(
                 uuid::Uuid::new_v3(&uuid::Uuid::NAMESPACE_URL, url.as_bytes()),
                 url.clone(),
                 sha1.clone(),
-                false,
             );
+            Ok(Value::Null)
+        }
+        Command::Quit => {
+            core.pending_leave = true;
             Ok(Value::Null)
         }
         Command::Hitboxes => {
@@ -108,11 +116,10 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             Ok(Value::Null)
         }
         Command::Hover(target) => hover(core, gfx, game, target),
-        Command::Cursor { at } => {
-            let gs = gui_scale(core, gfx);
-            core.input.on_cursor_moved(at[0] * gs, at[1] * gs);
-            Ok(Value::Null)
-        }
+        Command::Cursor { .. }
+        | Command::MouseDown { .. }
+        | Command::MouseUp { .. }
+        | Command::Screenshot { .. } => unreachable!("run on any screen"),
         Command::Text { text } => {
             core.input.type_text(text.clone());
             Ok(Value::Null)
@@ -133,6 +140,23 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             gfx.renderer.reset_camera(eye, look);
             Ok(Value::Null)
         }
+        Command::Advancements => Ok(json!(game.toasts.advancement_ids().collect::<Vec<_>>())),
+        Command::ChatLog => Ok(json!(game.chat.message_texts().collect::<Vec<_>>())),
+    })
+}
+
+/// The mouse and the screenshot, which a dialog shown while connecting takes
+/// too; `None` for any other command.
+fn run_on_any_screen(
+    command: &Command,
+    core: &mut AppCore,
+    gfx: &mut crate::app::phases::Gfx,
+) -> Option<Outcome> {
+    match command {
+        Command::Cursor { at } => {
+            let gs = gui_scale(core, gfx);
+            core.input.on_cursor_moved(at[0] * gs, at[1] * gs);
+        }
         Command::MouseDown { button } | Command::MouseUp { button } => {
             let state = if matches!(command, Command::MouseDown { .. }) {
                 winit::event::ElementState::Pressed
@@ -140,10 +164,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
                 winit::event::ElementState::Released
             };
             core.input.on_mouse_button((*button).into(), state);
-            Ok(Value::Null)
         }
-        Command::Advancements => Ok(json!(game.toasts.advancement_ids().collect::<Vec<_>>())),
-        Command::ChatLog => Ok(json!(game.chat.message_texts().collect::<Vec<_>>())),
         Command::Screenshot { path } => {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -151,9 +172,11 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             // A shot from an earlier run would read as this one written.
             let _ = std::fs::remove_file(path);
             gfx.renderer.request_screenshot_to(path.clone());
-            return Outcome::Screenshot(path.clone());
+            return Some(Outcome::Screenshot(path.clone()));
         }
-    })
+        _ => return None,
+    }
+    Some(Outcome::Done(Ok(Value::Null)))
 }
 
 fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
@@ -248,6 +271,25 @@ fn set_options(core: &mut AppCore, options: &protocol::OptionSet) -> Result<Valu
     }
     if let Some(pack) = &options.shader_pack {
         core.menu.shader_pack = (!pack.is_empty()).then(|| pack.clone());
+    }
+    if let Some(distance) = options.render_distance {
+        core.menu.render_distance = distance;
+    }
+    let mut skin = core.menu.skin_options();
+    skin.cape = options.cape.unwrap_or(skin.cape);
+    skin.hat = options.hat.unwrap_or(skin.hat);
+    core.menu.set_skin_options(skin);
+    if let Some(visibility) = options.chat_visibility {
+        core.menu.chat_options.visibility = visibility;
+    }
+    if let Some(colors) = options.chat_colors {
+        core.menu.chat_options.colors = colors;
+    }
+    if let Some(listing) = options.allow_listing {
+        core.menu.allow_server_listing = listing;
+    }
+    if let Some(level) = options.particles {
+        core.menu.particles = level;
     }
     core.menu.save_options(&core.input.key_bindings);
     Ok(Value::Null)

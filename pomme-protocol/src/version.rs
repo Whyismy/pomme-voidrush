@@ -64,7 +64,7 @@ pub(crate) const EMBEDDED: &[EmbeddedVersion] = &[
         version: v("26.3", 777),
         packets: include_str!("data/protocol-26.3.json"),
         registries: include_str!("data/registries-26.3.json"),
-        known_packs: None,
+        known_packs: Some(include_str!("data/known-packs-26.3.json")),
     },
     EmbeddedVersion {
         version: NATIVE,
@@ -76,13 +76,13 @@ pub(crate) const EMBEDDED: &[EmbeddedVersion] = &[
         version: v("26.1", 775),
         packets: include_str!("data/protocol-26.1.json"),
         registries: include_str!("data/registries-26.1.json"),
-        known_packs: None,
+        known_packs: Some(include_str!("data/known-packs-26.1.json")),
     },
     EmbeddedVersion {
         version: v("1.21.11", 774),
         packets: include_str!("data/protocol-1.21.11.json"),
         registries: include_str!("data/registries-1.21.11.json"),
-        known_packs: None,
+        known_packs: Some(include_str!("data/known-packs-1.21.11.json")),
     },
     EmbeddedVersion {
         version: v("1.21.10", 773),
