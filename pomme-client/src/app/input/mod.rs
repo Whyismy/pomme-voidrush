@@ -539,9 +539,12 @@ impl InputState {
                 Action::PreviousHotbarSlot if pressed && !self.spectator && !self.menu_capture => {
                     self.selected_slot = (self.selected_slot + 8) % 9;
                 }
-                Action::Destroy
-                | Action::Use
-                | Action::ToggleInventory
+                Action::Destroy | Action::Use => {
+                    if pressed && !self.menu_capture && !self.text_capture {
+                        self.click(action);
+                    }
+                }
+                Action::ToggleInventory
                 | Action::OpenMenu
                 | Action::ChangePerspective
                 | Action::OpenChat
@@ -904,51 +907,61 @@ impl InputState {
                 self.pressed.insert(code);
                 self.just_pressed.insert(code);
                 self.menu_key(InputKey::Keyboard(code));
-                let actions = self.bound_actions(InputKey::Keyboard(code));
-                // Vanilla `handleKeybinds` visits slots in order: the last
-                // selects, and in spectator each one reaches the menu.
-                if !self.text_capture && !self.menu_capture {
-                    for slot in hotbar_slots(&actions) {
-                        self.select_hotbar(slot);
-                    }
-                }
-                let gameplay = !self.text_capture && !self.menu_capture;
-                for action in actions {
-                    match action {
-                        Action::ToggleInventory | Action::Advancements if !self.text_capture => {
-                            self.recent_actions.insert(action, true);
-                        }
-                        Action::DropItem
-                        | Action::SwapOffhand
-                        | Action::ToggleSpectatorShaderEffects
-                            if gameplay =>
-                        {
-                            self.click(action);
-                        }
-                        // Screen cancellation follows Escape's route, including
-                        // recipe-book interception, without opening pause in play.
-                        Action::OpenMenu => {
-                            self.recent_actions.insert(Action::OpenMenu, true);
-                        }
-                        Action::Close if self.menu_capture => {
-                            self.recent_actions.insert(Action::OpenMenu, true);
-                        }
-                        Action::ChangePerspective | Action::OpenChat | Action::OpenCommands => {
-                            self.recent_actions.insert(action, true);
-                        }
-                        Action::PickBlock if gameplay => self.middle_click.set(true),
-                        Action::SpectatorHotbar if !self.text_capture => {
-                            self.click_spectator_hotbar();
-                        }
-                        _ => {}
-                    }
-                }
+                self.press_actions(InputKey::Keyboard(code));
             }
             ElementState::Released => {
                 if self.key_bindings.matches_key(Action::PickBlock, code) {
                     self.middle_click.set(false);
                 }
                 self.pressed.remove(&code);
+            }
+        }
+    }
+
+    /// What a press of `input` does, whichever device it is on: vanilla
+    /// `KeyMapping.click`.
+    fn press_actions(&mut self, input: InputKey) {
+        let actions = self.bound_actions(input);
+        let gameplay = !self.text_capture && !self.menu_capture;
+        // Vanilla `handleKeybinds` visits slots in order: the last selects,
+        // and in spectator each one reaches the menu.
+        if gameplay {
+            for slot in hotbar_slots(&actions) {
+                self.select_hotbar(slot);
+            }
+        }
+        for action in actions {
+            match action {
+                Action::ToggleInventory | Action::Advancements if !self.text_capture => {
+                    self.recent_actions.insert(action, true);
+                }
+                // Counted, so a press let go before the tick, or several of
+                // them, all reach it.
+                Action::Destroy
+                | Action::Use
+                | Action::DropItem
+                | Action::SwapOffhand
+                | Action::ToggleSpectatorShaderEffects
+                    if gameplay =>
+                {
+                    self.click(action);
+                }
+                // Screen cancellation follows Escape's route, including
+                // recipe-book interception, without opening pause in play.
+                Action::OpenMenu => {
+                    self.recent_actions.insert(Action::OpenMenu, true);
+                }
+                Action::Close if self.menu_capture => {
+                    self.recent_actions.insert(Action::OpenMenu, true);
+                }
+                Action::ChangePerspective | Action::OpenChat | Action::OpenCommands => {
+                    self.recent_actions.insert(action, true);
+                }
+                Action::PickBlock if gameplay => self.middle_click.set(true),
+                Action::SpectatorHotbar if !self.text_capture => {
+                    self.click_spectator_hotbar();
+                }
+                _ => {}
             }
         }
     }
@@ -1274,15 +1287,14 @@ impl InputState {
             _ => (),
         }
 
-        for action in self.bound_actions(InputKey::Mouse(button)) {
-            match action {
-                Action::Destroy | Action::Use => {
-                    self.recent_actions.insert(action, was_pressed);
-                }
-                Action::PickBlock => self.middle_click.set(was_pressed),
-                Action::SpectatorHotbar if was_pressed => self.click_spectator_hotbar(),
-                _ => {}
+        let input = InputKey::Mouse(button);
+        if !was_pressed {
+            if self.bound_actions(input).contains(&Action::PickBlock) {
+                self.middle_click.set(false);
             }
+        } else if !self.menu_capture && !self.text_capture {
+            // `MouseHandler.onButton`: with a screen up the press is its own.
+            self.press_actions(input);
         }
     }
 
@@ -1678,10 +1690,9 @@ mod binding_lookup_tests {
         input.clear_just_pressed_actions();
 
         input.on_mouse_button(button, ElementState::Pressed);
-        assert!(input.action_just_pressed(Action::Destroy));
         assert!(!input.left_just_pressed());
         input.on_mouse_button(button, ElementState::Released);
-        assert!(!input.action_just_pressed(Action::Destroy));
+        assert_eq!(input.take_clicks(Action::Destroy), 1);
         assert!(!input.input_pressed(&mouse));
         assert!(input.input_just_pressed(&mouse));
         input.end_frame();
@@ -1690,6 +1701,40 @@ mod binding_lookup_tests {
         assert!(input.middle_just_pressed());
         input.clear_just_pressed_actions();
         assert!(!input.middle_just_pressed());
+    }
+
+    #[test]
+    fn clicks_let_go_before_the_tick_all_count() {
+        let mut input = InputState::released();
+        for _ in 0..3 {
+            input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+            input.on_mouse_button(MouseButton::Right, ElementState::Released);
+        }
+        assert!(!input.performing_action(Action::Use));
+        assert_eq!(input.take_clicks(Action::Use), 3);
+        assert_eq!(input.take_clicks(Action::Use), 0);
+
+        // The screen's own.
+        input.menu_capture = true;
+        input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert_eq!(input.take_clicks(Action::Use), 0);
+    }
+
+    #[test]
+    fn mouse_buttons_and_keys_take_each_others_actions() {
+        let mut input = InputState::released();
+        let side = InputKey::Mouse(MouseButton::Other(4));
+        let g = InputKey::Keyboard(KeyCode::KeyG);
+        input.key_bindings.set(Action::SwapOffhand, vec![side]);
+        input.key_bindings.set(Action::Hotbar4, vec![side]);
+        input.key_bindings.set(Action::Destroy, vec![g]);
+        input.on_mouse_button(MouseButton::Other(4), ElementState::Pressed);
+        assert!(input.consume_click(Action::SwapOffhand));
+        input.apply_hotbar_press();
+        assert_eq!(input.selected_slot(), 3);
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        assert_eq!(input.take_clicks(Action::Destroy), 1);
+        assert!(input.performing_action(Action::Destroy));
     }
 
     #[test]
