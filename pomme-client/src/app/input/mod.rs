@@ -1185,7 +1185,8 @@ impl InputState {
         if self.spectator {
             self.spectator_slot_presses.push(slot);
         } else {
-            self.hotbar_press = Some(slot);
+            // They are looked at in order, whichever came first.
+            self.hotbar_press = self.hotbar_press.max(Some(slot));
         }
     }
 
@@ -1758,6 +1759,11 @@ mod binding_lookup_tests {
         input.apply_hotbar_press();
         assert_eq!(input.selected_slot(), 4);
         input.on_key(KeyCode::KeyJ, ElementState::Released, false);
+        for key in [KeyCode::Digit8, KeyCode::Digit2] {
+            input.on_key(key, ElementState::Pressed, false);
+        }
+        input.apply_hotbar_press();
+        assert_eq!(input.selected_slot(), 7);
 
         input.spectator = true;
         input.on_key(KeyCode::KeyJ, ElementState::Pressed, false);

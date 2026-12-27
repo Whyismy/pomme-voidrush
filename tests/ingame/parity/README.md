@@ -93,8 +93,8 @@ that die, and from the sixth on the player clicks about with things in hand.
 on the way, a portal, seats on everything that has one, mounts of every size
 and geysers.
 
-`clicks.py <folder>` writes buttons pressed and let go between two ticks, once
-or several times: every press counts (`KeyMapping.click`).
+`clicks.py <folder>` writes buttons and keys pressed and let go between two
+ticks, once or several times: every press counts (`KeyMapping.click`).
 
 `worlds.py <folder>` writes the ones that leave the world they began in: to the
 nether and back on foot, and a server that configures the client anew, as a

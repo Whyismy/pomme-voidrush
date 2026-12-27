@@ -2,8 +2,9 @@
 
     clicks.py FOLDER
 
-A button pressed and let go between two ticks, once or several times, which
-`KeyMapping.click` counts though nothing is held by the time the tick looks.
+A button or key pressed and let go between two ticks, once or several times,
+which `KeyMapping.click` counts though nothing is held by the time the tick
+looks.
 """
 
 import sys
@@ -37,6 +38,10 @@ def tap(tick, button, times=1):
     return f"{tick} mouse {button} down\n{tick} mouse {button} up\n" * times
 
 
+def key(tick, name, times=1):
+    return f"{tick} key {name} down\n{tick} key {name} up\n" * times
+
+
 SCENARIOS = {
     "click_place": (
         "> give @p dirt 16\nlook 0 60\n~ 10\n",
@@ -65,6 +70,12 @@ SCENARIOS = {
     "click_walk": (
         "> give @p iron_sword\n" + COW,
         "2 key forward down\n4 key sprint down\n" + tap(8, "left", 2) + tap(9, "left") + "20 key sprint up\n" + tap(20, "left") + "24 key forward up\n30 end\n",
+    ),
+    "click_keys": (
+        "> give @p dirt 16\n> give @p bread 8\n~ 10\n",
+        key(2, "slot8") + key(2, "slot2") + key(6, "slot1") + key(6, "drop", 2) + key(10, "swap", 2) + key(14, "swap", 3)
+        + key(18, "jump") + key(20, "sneak") + key(22, "forward") + "24 key forward down\n" + key(28, "forward") + "34 key forward up\n"
+        + key(38, "slot2") + key(38, "drop") + key(38, "swap") + tap(38, "right") + "50 end\n",
     ),
 }
 
