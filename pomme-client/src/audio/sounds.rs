@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::assets::{AssetIndex, resolve_asset_path};
 use crate::resource_pack::ResourcePackManager;
@@ -111,6 +112,15 @@ impl SoundsIndex {
 
     /// A one-event index, so a test can dispatch a sound without a resource
     /// pack on disk.
+    /// The ids of all the events there are.
+    pub fn names(&self) -> Arc<[String]> {
+        let id = |name: &String| match name.contains(':') {
+            true => name.clone(),
+            false => format!("minecraft:{name}"),
+        };
+        self.events.keys().map(id).collect()
+    }
+
     #[cfg(test)]
     pub fn for_test_event(event: &str) -> Self {
         let variant = SoundVariant {

@@ -113,6 +113,7 @@ pub(super) fn login_events(
             hardcore: login.hardcore,
             show_death_screen: login.show_death_screen,
             online_mode: login.online_mode,
+            levels: login.levels.clone(),
         },
     );
     send_secure_chat(login.enforces_secure_chat, event_tx);

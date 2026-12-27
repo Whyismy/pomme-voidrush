@@ -37,9 +37,7 @@ macro_rules! client_registries {
 }
 
 client_registries! {
-    /// The registries carried in `registries-<version>.json` (matching
-    /// protogen's `CLIENT_REGISTRIES`): the ones whose numeric ids reach the
-    /// client inside game packets.
+    /// The registries whose numeric ids reach the client inside game packets.
     Attribute => "attribute",
     Block => "block",
     BlockEntityType => "block_entity_type",
@@ -96,6 +94,9 @@ const EXTENDED: [ClientRegistry; 4] = [
 pub struct RegistryTable {
     version: ProtocolVersion,
     registries: [Vec<String>; ClientRegistry::ALL.len()],
+    /// The version's other registries, which are only known by name. Before
+    /// 1.21.11 there are none.
+    others: HashMap<String, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -164,6 +165,7 @@ impl RegistryTable {
         Ok(Self {
             version: expected,
             registries,
+            others: file.registries,
         })
     }
 
@@ -173,6 +175,16 @@ impl RegistryTable {
 
     pub fn names(&self, reg: ClientRegistry) -> &[String] {
         &self.registries[reg as usize]
+    }
+
+    /// Every registry the version has, by its id's path, with its entries.
+    pub fn every(&self) -> impl Iterator<Item = (&str, &[String])> {
+        let known = ClientRegistry::ALL
+            .into_iter()
+            .map(|reg| (reg.key(), self.names(reg)))
+            .filter(|(_, names)| !names.is_empty());
+        let others = self.others.iter();
+        known.chain(others.map(|(key, names)| (key.as_str(), names.as_slice())))
     }
 
     pub fn name_of(&self, reg: ClientRegistry, id: u32) -> Option<&str> {

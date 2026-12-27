@@ -24,6 +24,7 @@ use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::net::connection::ConnectionHandle;
+use crate::net::sender::ChatInput;
 use crate::net::{DimensionInfo, NetworkEvent};
 use crate::physics::movement;
 use crate::player::LocalPlayer;
@@ -1501,8 +1502,11 @@ impl AppCore {
         game.respawn_sent = true;
     }
 
-    pub fn send_chat_message(&self, connection: &ConnectionHandle, msg: String) {
-        connection.packet_tx.send_chat(msg);
+    /// Sends a message, or a command with its `/`.
+    pub fn send_chat_message(&self, connection: &ConnectionHandle, game: &GameState, text: String) {
+        let selectors = game.player.may_use_selectors();
+        let input = ChatInput::new(text, &game.commands.tree, selectors);
+        connection.packet_tx.send_chat(input);
     }
 
     /// Queues a tab-list player's entity skin: the textures the server sent,
@@ -1950,6 +1954,7 @@ impl AppCore {
             // Started without its sounds, or their reading panicked.
             _ => self.audio.reload_assets(&self.resource_packs),
         }
+        game.commands.known.sounds = self.audio.sound_names();
         let audio = start.elapsed();
         // A pack swap changes what the sprites look like, so they reload.
         self.inline_objects
@@ -2885,15 +2890,22 @@ impl AppCore {
                     game.scoreboard.remove_team(&name);
                 }
                 NetworkEvent::CommandTree { tree } => {
-                    game.command_tree = Some(tree);
+                    game.commands.tree = tree;
                 }
-                NetworkEvent::CommandSuggestions { id, start, options } => {
-                    game.chat.apply_server_suggestions(
-                        id,
-                        start,
-                        options,
-                        game.command_tree.as_deref(),
-                    );
+                NetworkEvent::CommandWords(words) => {
+                    game.commands.tree = game.commands.tree.with_words(words);
+                }
+                NetworkEvent::CommandSuggestions {
+                    id,
+                    start,
+                    length,
+                    options,
+                } => {
+                    game.chat
+                        .apply_server_suggestions(id, start, length, options);
+                }
+                NetworkEvent::CustomChatCompletions { action, entries } => {
+                    game.chat.change_custom_completions(action, entries);
                 }
                 NetworkEvent::BlockUpdate { pos, state } => {
                     apply_server_block(game, &mut priority_remesh, pos, state);
@@ -3947,8 +3959,11 @@ impl AppCore {
                     hardcore,
                     show_death_screen,
                     online_mode,
+                    levels,
                 } => {
                     connection.packet_tx.chat_login(online_mode);
+                    game.commands.known.levels = levels;
+                    game.commands.known.sounds = self.audio.sound_names();
                     game.recipe_book_ui
                         .reset_for_closed_screen(&mut game.recipe_book);
                     game.recipe_book.reset_for_login();
@@ -4086,6 +4101,8 @@ impl AppCore {
                 NetworkEvent::Reconfiguring => {
                     tracing::info!("Server re-entered configuration");
                     game.block_registry.clear_tags();
+                    game.commands.tree = Default::default();
+                    game.chat.forget_completions();
                     self.audio.stop_all_sounds();
                     game.entity_store = crate::entity::EntityStore::new();
                     game.item_entity_store = crate::entity::ItemEntityStore::new();

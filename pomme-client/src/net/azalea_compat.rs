@@ -5067,75 +5067,6 @@ fn translate_changed_component_777() {
     );
 }
 
-/// 26.3 inserted five singleton argument types (`ArgumentTypeInfos`): shared
-/// parsers remap by name with their properties copied, and a 26.3-only one
-/// becomes the parser 26.2 sent for it (`/place feature` read a
-/// `resource_key` over configured features).
-#[test]
-fn translate_commands_777() {
-    use pomme_protocol::{ClientRegistry, RegistryTable};
-
-    let old_table = RegistryTable::for_protocol(777).unwrap();
-    let old_parser = |name| registry_id(old_table, ClientRegistry::CommandArgumentType, name);
-    let native_parser = |name| {
-        registry_id(
-            RegistryTable::native(),
-            ClientRegistry::CommandArgumentType,
-            name,
-        )
-    };
-    let tree = |id, feature: &[u8], uuid: u32, integer: u32| {
-        let mut out = Vec::new();
-        wire::write_varint(&mut out, id);
-        out.push(5); // five nodes
-        out.extend_from_slice(&[0, 2, 1, 4]); // root -> place, n
-        out.extend_from_slice(&[1, 2, 2, 3, 5, b'p', b'l', b'a', b'c', b'e']);
-        out.extend_from_slice(&[2 | 0x04, 0, 1, b'f']);
-        out.extend_from_slice(feature);
-        out.extend_from_slice(&[2 | 0x04, 0, 1, b'u']);
-        wire::write_varint(&mut out, uuid);
-        out.extend_from_slice(&[2 | 0x04 | 0x10, 0, 1, b'n']);
-        wire::write_varint(&mut out, integer);
-        out.push(0x03); // min and max
-        out.extend_from_slice(&1i32.to_be_bytes());
-        out.extend_from_slice(&9i32.to_be_bytes());
-        let suggestions = b"minecraft:ask_server";
-        out.push(suggestions.len() as u8);
-        out.extend_from_slice(suggestions);
-        out.push(0); // root
-        out
-    };
-    let mut old_feature = Vec::new();
-    wire::write_varint(&mut old_feature, old_parser("feature"));
-    let mut native_feature = Vec::new();
-    wire::write_varint(&mut native_feature, native_parser("resource_key"));
-    let registry = b"minecraft:worldgen/configured_feature";
-    native_feature.push(registry.len() as u8);
-    native_feature.extend_from_slice(registry);
-
-    let old = tree(
-        old_id(777, Direction::Clientbound, "commands"),
-        &old_feature,
-        old_parser("uuid"),
-        old_parser("brigadier:integer"),
-    );
-    let translated = translation_for(777)
-        .translate_game_frame(old.clone().into_boxed_slice())
-        .unwrap();
-    let expected = tree(
-        table_id(Phase::Game, Direction::Clientbound, "commands"),
-        &native_feature,
-        native_parser("uuid"),
-        native_parser("brigadier:integer"),
-    );
-    assert_ne!(old_parser("uuid"), native_parser("uuid"));
-    assert_eq!(&translated[..], &expected[..]);
-    let ClientboundGamePacket::Commands(p) = translate_and_decode(777, old) else {
-        panic!("wrong packet");
-    };
-    assert_eq!(p.entries.len(), 5);
-}
-
 /// A pre-1.20.5 `server_data` frame: `motd`, no icon, then `tail`.
 fn server_data_frame(id: u32, motd: &[u8], tail: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -5200,52 +5131,6 @@ fn server_data_secure_chat_765() {
     );
     other.extend_from_slice(&[0; 8]);
     assert_eq!(translation_for(765).server_data_secure_chat(&other), None);
-}
-
-/// 1.20.1's parser ids sit where 26.2 had since inserted parsers, and its
-/// `color` is 26.2's `team_color`; both remap by name, properties intact.
-#[test]
-fn translate_commands_763() {
-    use pomme_protocol::{ClientRegistry, RegistryTable};
-
-    let parser = |table, name| registry_id(table, ClientRegistry::CommandArgumentType, name);
-    let old_table = RegistryTable::for_protocol(763).unwrap();
-    let tree = |id, resource: u32, color: u32| {
-        let mut out = Vec::new();
-        wire::write_varint(&mut out, id);
-        out.push(3); // three nodes
-        out.extend_from_slice(&[0, 1, 1]); // root -> e
-        out.extend_from_slice(&[2, 1, 2, 1, b'e']); // e -> c
-        wire::write_varint(&mut out, resource);
-        let registry = b"minecraft:entity_type";
-        out.push(registry.len() as u8);
-        out.extend_from_slice(registry);
-        out.extend_from_slice(&[2 | 0x04, 0, 1, b'c']);
-        wire::write_varint(&mut out, color);
-        out.push(0); // root
-        out
-    };
-
-    let old = tree(
-        old_id(763, Direction::Clientbound, "commands"),
-        parser(old_table, "resource"),
-        parser(old_table, "color"),
-    );
-    let translated = translation_for(763)
-        .translate_game_frame(old.clone().into_boxed_slice())
-        .unwrap();
-    let native = RegistryTable::native();
-    let expected = tree(
-        table_id(Phase::Game, Direction::Clientbound, "commands"),
-        parser(native, "resource"),
-        parser(native, "team_color"),
-    );
-    assert_ne!(parser(old_table, "resource"), parser(native, "resource"));
-    assert_eq!(&translated[..], &expected[..]);
-    let ClientboundGamePacket::Commands(p) = translate_and_decode(763, old) else {
-        panic!("wrong packet");
-    };
-    assert_eq!(p.entries.len(), 3);
 }
 
 /// 26.3's `tag` slot display carries a `HolderSet`: a named tag becomes the

@@ -484,8 +484,7 @@ fn parse_command_suggestions(
 ) -> Result<(), ChatPacketError> {
     let id = read_varint_req(raw, pos, "command_suggestions.id")?;
     let start = read_varint_req(raw, pos, "command_suggestions.start")? as usize;
-    // Requests carry the whole input, so the range always runs to its end.
-    let _length = read_varint_req(raw, pos, "command_suggestions.length")?;
+    let length = read_varint_req(raw, pos, "command_suggestions.length")? as usize;
     let count = read_varint_req(raw, pos, "command_suggestions.count")? as usize;
     let mut options = Vec::new();
     for _ in 0..count {
@@ -496,7 +495,12 @@ fn parse_command_suggestions(
     ensure_end(raw, *pos, "command_suggestions")?;
     send_ordered(
         event_tx,
-        NetworkEvent::CommandSuggestions { id, start, options },
+        NetworkEvent::CommandSuggestions {
+            id,
+            start,
+            length,
+            options,
+        },
     );
     Ok(())
 }
@@ -1562,11 +1566,17 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let NetworkEvent::CommandSuggestions { id, start, options } = rx.recv().unwrap() else {
+        let NetworkEvent::CommandSuggestions {
+            id,
+            start,
+            length,
+            options,
+        } = rx.recv().unwrap()
+        else {
             panic!("expected command suggestions event");
         };
         assert_eq!(id, 42);
-        assert_eq!(start, 5);
+        assert_eq!((start, length), (5, 1));
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].text, "value");
         let tooltip = options[0].tooltip.as_ref().expect("tooltip preserved");

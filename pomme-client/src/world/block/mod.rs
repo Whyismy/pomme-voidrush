@@ -722,6 +722,28 @@ fn load_piston_data(data: &EmbeddedBlocks) -> HashMap<String, PistonEntry> {
     parse_embedded(data.piston)
 }
 
+/// A block as commands know it.
+pub struct BlockListing {
+    pub name: String,
+    /// Its properties, each with its values.
+    pub properties: Vec<(String, Vec<String>)>,
+    pub has_entity: bool,
+}
+
+/// The blocks of `protocol`'s version, in their registry's order.
+pub fn listing(protocol: i32) -> impl Iterator<Item = BlockListing> {
+    let data = &BLOCK_DATA[block_data_slot(protocol).unwrap_or(NATIVE_SLOT)];
+    let file: BlockFile = parse_embedded(data.blocks);
+    let piston_data = load_piston_data(data);
+    file.blocks.into_iter().map(move |block| BlockListing {
+        has_entity: piston_data
+            .get(&block.name)
+            .is_some_and(|piston| piston.has_block_entity),
+        name: block.name,
+        properties: block.props,
+    })
+}
+
 fn build_table(data: &EmbeddedBlocks) -> Vec<BlockStateData> {
     let file: BlockFile = parse_embedded(data.blocks);
     assert_eq!(

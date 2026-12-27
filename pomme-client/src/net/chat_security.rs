@@ -15,8 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::net::commands::CommandTree;
-use crate::net::sender::ChatMark;
+use crate::net::sender::{ChatInput, ChatMark};
 
 const SERVICES_PUBLIC_KEYS_URL: &str = "https://api.minecraftservices.com/publickeys";
 const PLAYER_CERTIFICATES_URL: &str = "https://api.minecraftservices.com/player/certificates";
@@ -470,44 +469,38 @@ impl ChatSender {
     }
 
     /// Vanilla `sendChat` / `sendCommand`: one frame for typed chat input.
-    pub fn encode_input(
-        &mut self,
-        input: &str,
-        tree: Option<&CommandTree>,
-    ) -> Result<Vec<u8>, String> {
+    pub fn encode_input(&mut self, input: &ChatInput) -> Result<Vec<u8>, String> {
         let timestamp = now_ms();
         let salt = rand::random::<i64>();
-        let Some(command) = input.strip_prefix('/') else {
-            if input.encode_utf16().count() > MAX_CHAT_LENGTH {
+        let Some(command) = input.text.strip_prefix('/') else {
+            if input.text.encode_utf16().count() > MAX_CHAT_LENGTH {
                 return Err("chat message exceeds 256 UTF-16 code units".into());
             }
             let update = self.last_seen.generate_update();
-            let signature = self.sign(input, timestamp, salt, &update.last_seen)?;
+            let signature = self.sign(&input.text, timestamp, salt, &update.last_seen)?;
             return Ok(super::chat::encode_outbound_message(
-                input,
+                &input.text,
                 timestamp,
                 salt,
                 signature.as_ref(),
                 &update,
             ));
         };
-        let arguments = tree
-            .map(|tree| tree.signable_arguments(command))
-            .unwrap_or_default();
-        if arguments.is_empty() {
+        if input.signed.is_empty() {
             return Ok(super::chat::encode_outbound_command(command));
         }
-        if arguments
+        if input
+            .signed
             .iter()
             .any(|(name, _)| name.chars().count() > MAX_ARGUMENT_NAME_LENGTH)
         {
             return Err("signed command argument name exceeds 16 characters".into());
         }
         let update = self.last_seen.generate_update();
-        let mut signatures = Vec::with_capacity(arguments.len());
-        for (name, value) in arguments {
-            if let Some(signature) = self.sign(&value, timestamp, salt, &update.last_seen)? {
-                signatures.push((name, signature));
+        let mut signatures = Vec::with_capacity(input.signed.len());
+        for (name, value) in &input.signed {
+            if let Some(signature) = self.sign(value, timestamp, salt, &update.last_seen)? {
+                signatures.push((name.clone(), signature));
             }
         }
         Ok(super::chat::encode_outbound_signed_command(
@@ -860,12 +853,26 @@ L59jqlQpPBBT3EAbN66KEao=
         let (tx, _rx) = mpsc::unbounded_channel();
         let account = Uuid::from_u128(1);
         let mut sender = ChatSender::new(account, account, None, tx);
-        assert!(sender.encode_input(&"😀".repeat(129), None).is_err());
+        let plain = |text: &str| ChatInput {
+            text: text.to_owned(),
+            ..Default::default()
+        };
+        let too_long = plain(&"😀".repeat(129));
+        assert!(sender.encode_input(&too_long).is_err());
         assert!(sender.key_pair_ready(Some(test_key_pair())).is_some());
-        assert!(sender.encode_input(&"😀".repeat(129), None).is_err());
+        assert!(sender.encode_input(&too_long).is_err());
         assert_eq!(sender.session.as_ref().unwrap().message_index, 0);
-        sender.encode_input("hello", None).unwrap();
+        sender.encode_input(&plain("hello")).unwrap();
         assert_eq!(sender.session.as_ref().unwrap().message_index, 1);
+        // A command is signed for each argument that is a message.
+        sender.encode_input(&plain("/time set day")).unwrap();
+        assert_eq!(sender.session.as_ref().unwrap().message_index, 1);
+        let message = ChatInput {
+            signed: vec![("message".into(), "hi".into())],
+            ..plain("/say hi")
+        };
+        sender.encode_input(&message).unwrap();
+        assert_eq!(sender.session.as_ref().unwrap().message_index, 2);
     }
 
     #[test]

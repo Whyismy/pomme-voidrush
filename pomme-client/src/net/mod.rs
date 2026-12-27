@@ -464,14 +464,22 @@ pub enum NetworkEvent {
         name: String,
     },
     CommandTree {
-        tree: Arc<crate::net::commands::CommandTree>,
+        tree: commands::CommandTree,
     },
+    /// The names of the registries and their tags changed.
+    CommandWords(Arc<commands::Words>),
     CommandSuggestions {
         id: u32,
-        /// Offset into the command string (as sent, including the leading `/`)
-        /// where the completed range begins.
+        /// The range they complete, in the text as sent (its leading `/`
+        /// included) and in UTF-16 code units.
         start: usize,
+        length: usize,
         options: Vec<crate::ui::chat::ChatSuggestion>,
+    },
+    /// `ClientSuggestionProvider.modifyCustomCompletions`.
+    CustomChatCompletions {
+        action: azalea_protocol::packets::game::c_custom_chat_completions::Action,
+        entries: Vec<String>,
     },
     BlockUpdate {
         pos: BlockPos,
@@ -840,6 +848,8 @@ pub enum NetworkEvent {
         hardcore: bool,
         show_death_screen: bool,
         online_mode: bool,
+        /// The ids of the levels the server has.
+        levels: Vec<String>,
     },
     SecureChatEnforced {
         enforced: bool,

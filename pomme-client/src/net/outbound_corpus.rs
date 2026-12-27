@@ -1,5 +1,5 @@
 //! Every packet the client sends, as a server of a given version gets it, for
-//! that version's own code to read (`tools/packet-check`): a layout of ours
+//! that version's own code to read (`tools/vanilla-oracle`): a layout of ours
 //! that only looks right would get the player kicked.
 
 use std::fmt::Write as _;
@@ -24,10 +24,9 @@ use uuid::Uuid;
 
 use super::NetworkEvent;
 use super::chat_security::ChatSender;
-use super::commands::SharedCommandTree;
 use super::connection::{custom_click_frame, outbound_frame, serialize_frame};
 use super::item_codec::{ContainerClick, WireItems};
-use super::sender::{ChatMark, EntityClick, Outbound, PacketSender};
+use super::sender::{ChatInput, ChatMark, EntityClick, Outbound, PacketSender};
 use super::translate::Translation;
 use super::wire_corpus::Session;
 use crate::recipe::RecipeBookType;
@@ -36,7 +35,6 @@ use crate::recipe::RecipeBookType;
 struct Sent {
     translation: Option<Translation>,
     chat: ChatSender,
-    tree: SharedCommandTree,
     /// `phase name hex`, a line each.
     lines: String,
 }
@@ -47,7 +45,6 @@ impl Sent {
         Self {
             translation: Translation::for_protocol(protocol),
             chat: ChatSender::new(account, account, None, mpsc::unbounded_channel().0),
-            tree: SharedCommandTree::default(),
             lines: String::new(),
         }
     }
@@ -69,8 +66,7 @@ impl Sent {
         {
             return frames;
         }
-        let Some(frame) = outbound_frame(out, translation, &mut self.chat, &self.tree).unwrap()
-        else {
+        let Some(frame) = outbound_frame(out, translation, &mut self.chat).unwrap() else {
             return Vec::new();
         };
         match translation {
@@ -421,10 +417,13 @@ fn actions(protocol: i32, sent: &mut Sent) {
         );
     }
     for hand in [InteractionHand::MainHand, InteractionHand::OffHand] {
-        sent.game(
-            "swing",
-            Game::Swing(game::s_swing::ServerboundSwing { hand }),
-        );
+        // 26.3 has only `punch`, which is the main hand's.
+        if protocol < 777 || hand == InteractionHand::MainHand {
+            sent.game(
+                "swing",
+                Game::Swing(game::s_swing::ServerboundSwing { hand }),
+            );
+        }
         sent.game(
             "use_item",
             Game::UseItem(game::s_use_item::ServerboundUseItem {
@@ -582,8 +581,21 @@ fn actions(protocol: i32, sent: &mut Sent) {
 }
 
 fn chat(sent: &mut Sent) {
-    sent.out("chat", Outbound::ChatInput("hello \u{e9}\u{1f600}".into()));
-    sent.out("chat_command", Outbound::ChatInput("/time set day".into()));
+    let typed = |text: &str, signed: &[(&str, &str)]| {
+        let signed = signed
+            .iter()
+            .map(|(name, text)| ((*name).into(), (*text).into()));
+        Outbound::ChatInput(ChatInput {
+            text: text.into(),
+            signed: signed.collect(),
+        })
+    };
+    sent.out("chat", typed("hello \u{e9}\u{1f600}", &[]));
+    sent.out("chat_command", typed("/time set day", &[]));
+    sent.out(
+        "chat_command_signed/no_key",
+        typed("/say hello there", &[("message", "hello there")]),
+    );
     // Enough seen messages that an acknowledgement goes out on its own.
     for i in 0..65u8 {
         let mark = ChatMark::Processed {
@@ -595,7 +607,7 @@ fn chat(sent: &mut Sent) {
             sent.line("play", "chat_ack", &frame);
         }
     }
-    sent.out("chat/seen", Outbound::ChatInput("seen".into()));
+    sent.out("chat/seen", typed("seen", &[]));
     let update = super::chat_security::LastSeenUpdate {
         offset: 3,
         acknowledged: [0xff, 0x01, 0x08],
@@ -891,7 +903,7 @@ fn stacks(protocol: i32, received: &str, sent: &mut Sent) {
 /// `POMME_OUT`: every packet, and every stack of `POMME_IN`, which
 /// `PacketCheck stacks` wrote.
 #[test]
-#[ignore = "feeds tools/packet-check, which needs a vanilla server's code"]
+#[ignore = "feeds tools/vanilla-oracle, which needs the game's own code"]
 fn write_outbound_corpus() {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is set"));
     let protocol = var("POMME_PROTOCOL").parse().unwrap();

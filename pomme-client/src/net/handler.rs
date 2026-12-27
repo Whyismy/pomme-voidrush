@@ -6,7 +6,6 @@ use crossbeam_channel::{Sender, TrySendError};
 use pomme_protocol::codec::{DecodeResult, Reader};
 
 use super::NetworkEvent;
-use super::commands::{CommandTree, SharedCommandTree};
 use super::sender::PacketSender;
 use crate::net::chunk_batch::ChunkBatchSizeCalculator;
 use crate::renderer::pipelines::entity_renderer::{
@@ -47,7 +46,6 @@ pub fn handle_game_packet(
     sender: &PacketSender,
     event_tx: &Sender<NetworkEvent>,
     registry_holder: &RegistryHolder,
-    shared_tree: &SharedCommandTree,
 ) {
     match packet {
         ClientboundGamePacket::Waypoint(p) => {
@@ -88,16 +86,6 @@ pub fn handle_game_packet(
             tracing::info!("Server popping resource pack {:?}", p.id);
             send_ordered(event_tx, NetworkEvent::ResourcePackPop { id: p.id });
         }
-        ClientboundGamePacket::Commands(p) => {
-            let tree = std::sync::Arc::new(CommandTree::from_packet(p));
-            tracing::info!(
-                "Command tree received: {} nodes, root commands = {:?}",
-                p.entries.len(),
-                tree.root_child_names()
-            );
-            *shared_tree.lock() = Some(tree.clone());
-            send_ordered(event_tx, NetworkEvent::CommandTree { tree });
-        }
         ClientboundGamePacket::ShowDialog(p) => {
             send_ordered(
                 event_tx,
@@ -123,10 +111,12 @@ pub fn handle_game_packet(
             send_ordered(event_tx, NetworkEvent::SetCamera { id: p.camera_id.0 });
         }
         ClientboundGamePacket::CustomChatCompletions(p) => {
-            tracing::debug!(
-                "Custom chat completions: {:?} ({} entries)",
-                p.action,
-                p.entries.len()
+            send_ordered(
+                event_tx,
+                NetworkEvent::CustomChatCompletions {
+                    action: p.action,
+                    entries: p.entries.clone(),
+                },
             );
         }
         _other => {}

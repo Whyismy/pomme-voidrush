@@ -50,8 +50,9 @@
 //! - `ByteBufCodecs.BIT_SET` (a byte array) replaced the long-array bitset in
 //!   the light masks (`level_chunk_with_light`, `light_update`) and the
 //!   `player_chat` partial filter mask
-//! - `commands` inserted five singleton argument types (the parser ids are
-//!   remapped by name; the 26.3-only ones become the parser 26.2 sent)
+//! - `commands` inserted five singleton argument types; as everywhere, it
+//!   passes through for `commands::CommandTree`, which reads each version's
+//!   argument types by their names
 //! - the `tag` slot display carries a `HolderSet` rather than a tag id, and
 //!   26.3 routes every ingredient through it (`recipe_book_add`,
 //!   `place_ghost_recipe`, `update_recipes`)
@@ -78,7 +79,7 @@
 //! - serverbound slot 62 was replaced (`spectate_entity` -> `spectator_action`,
 //!   whose entity is optional)
 //! - the `color` argument type was renamed `team_color` at the same id;
-//!   `commands` remaps every parser id by name, so the rename is bridged
+//!   `commands::CommandTree` knows both names
 //! - 26.1 alone: item and component layouts are 26.2's, but item ids shift and
 //!   components past `sulfur_cube_content` sit one lower, so the stacks of its
 //!   entity data go through 26.2's item grammar, which builds its game
@@ -474,9 +475,8 @@ struct GameIds {
     set_entity_data_id: u32,
     /// Native `spectator_action`, where the wire has 26.1's `spectate_entity`.
     spectate_entity_id: Option<u32>,
-    commands_id: u32,
-    /// Names the wire-space ids the rewrites size by (command parsers,
-    /// particles, slot and recipe displays).
+    /// Names the wire-space ids the rewrites size by (particles, slot and
+    /// recipe displays).
     wire_registries: &'static RegistryTable,
     /// The rewrites 26.1 introduced, for wire versions below it.
     v774: Option<Ids774>,
@@ -1283,8 +1283,6 @@ impl Translation {
                         return None;
                     }
                 }
-            } else if id == ids.commands_id {
-                translate_commands(id, payload, ids.wire_registries, self.to_native)
             } else if v777.is_some_and(|v| id == v.recipe_book_add_id) {
                 translate_recipe_book_add_777(id, payload, ids.wire_registries, self.to_native)
             } else if v777.is_some_and(|v| id == v.place_ghost_recipe_id) {
@@ -1613,7 +1611,6 @@ impl GameIds {
             },
             set_entity_data_id: id(Clientbound, "set_entity_data"),
             spectate_entity_id: (protocol == 775).then(|| id(Serverbound, "spectator_action")),
-            commands_id: id(Clientbound, "commands"),
             wire_registries: RegistryTable::for_protocol(protocol).expect("wire registries"),
             v774: (protocol <= 774).then(|| Ids774 {
                 level_chunk_id: id(Clientbound, "level_chunk_with_light"),
@@ -5211,109 +5208,6 @@ fn translate_player_chat_777(id: u32, payload: &[u8]) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(&payload[cur.position() as usize..]);
     Some(out)
-}
-
-/// Rewrites `commands`, whose argument-type registry (`ArgumentTypeInfos`)
-/// gains and renames parsers between versions: every parser id is remapped
-/// by name, and a parser 26.2 lacks (26.3's five singletons) becomes the one a
-/// 26.2 server sent for the same argument. Node and property layouts are
-/// unchanged from 1.20.1 to 26.3 (`ClientboundCommandsPacket`), so node
-/// indices never move.
-fn translate_commands(
-    id: u32,
-    payload: &[u8],
-    wire_registries: &RegistryTable,
-    remaps: &RegistryRemaps,
-) -> Option<Vec<u8>> {
-    let mut cur = Cursor::new(payload);
-    let mut out = Vec::with_capacity(payload.len() + 32);
-    wire::write_varint(&mut out, id);
-    for _ in 0..copy_varint(&mut cur, &mut out)? {
-        let flags = read_u8(&mut cur)?;
-        out.push(flags);
-        for _ in 0..copy_varint(&mut cur, &mut out)? {
-            copy_varint(&mut cur, &mut out)?; // child
-        }
-        if flags & 0x08 != 0 {
-            copy_varint(&mut cur, &mut out)?; // redirect
-        }
-        let node_type = flags & 0x03;
-        if node_type == 1 || node_type == 2 {
-            copy_utf(&mut cur, &mut out)?; // name
-        }
-        if node_type == 2 {
-            let parser = var_u32(&mut cur)?;
-            let name = wire_registries.name_of(ClientRegistry::CommandArgumentType, parser)?;
-            match remaps.remap(ClientRegistry::CommandArgumentType, parser) {
-                Some(native) => {
-                    wire::write_varint(&mut out, native);
-                    let at = cur.position() as usize;
-                    skip_parser_properties(&mut cur, name)?;
-                    out.extend_from_slice(&payload[at..cur.position() as usize]);
-                }
-                None => write_substitute_parser(&mut out, name)?,
-            }
-            if flags & 0x10 != 0 {
-                copy_utf(&mut cur, &mut out)?; // suggestions
-            }
-        }
-    }
-    copy_varint(&mut cur, &mut out)?; // root index
-    Some(out)
-}
-
-/// Advances past an argument parser's properties (`ArgumentTypeInfos`
-/// serializers; unchanged from 1.20.1 to 26.3).
-fn skip_parser_properties(cur: &mut Cursor<&[u8]>, parser: &str) -> Option<()> {
-    let bound = match parser {
-        "brigadier:float" | "brigadier:integer" => 4,
-        "brigadier:double" | "brigadier:long" => 8,
-        "brigadier:string" => return varint_span(cur).map(drop),
-        "entity" | "score_holder" => return advance(cur, 1),
-        "time" => return advance(cur, 4),
-        "resource_or_tag"
-        | "resource_or_tag_key"
-        | "resource"
-        | "resource_key"
-        | "resource_selector" => return skip_utf(cur),
-        _ => return Some(()),
-    };
-    // Number bounds: a flag byte (0x01 min, 0x02 max), then the set bounds.
-    let flags = read_u8(cur)?;
-    for bit in [1, 2] {
-        if flags & bit != 0 {
-            advance(cur, bound)?;
-        }
-    }
-    Some(())
-}
-
-/// Writes the native parser standing in for a 26.3-only one, as a 26.2
-/// server sent the same argument: `/place feature` read a `resource_key`
-/// over configured features (26.2 `PlaceCommand`), slot sources item slots,
-/// and the swing animation (an unquoted `none`/`whack`/`stab`) a single
-/// word. The number providers take an id or inline SNBT; a resource
-/// location covers the id form.
-fn write_substitute_parser(out: &mut Vec<u8>, parser: &str) -> Option<()> {
-    let native = match parser {
-        "feature" => "resource_key",
-        "slot_source" => "item_slots",
-        "swing_animation" => "brigadier:string",
-        "context_float_provider" | "context_int_provider" => "resource_location",
-        _ => return None,
-    };
-    let native = RegistryTable::native().id_of(ClientRegistry::CommandArgumentType, native)?;
-    wire::write_varint(out, native);
-    match parser {
-        "feature" => {
-            let registry = "minecraft:worldgen/configured_feature";
-            wire::write_varint(out, registry.len() as u32);
-            out.extend_from_slice(registry.as_bytes());
-        }
-        "swing_animation" => wire::write_varint(out, 0), // SINGLE_WORD
-        _ => {}
-    }
-    Some(())
 }
 
 /// Normalizes one item `HolderSet` (`ByteBufCodecs.holderSet`: 0 then a tag

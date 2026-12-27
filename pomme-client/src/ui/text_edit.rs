@@ -16,6 +16,10 @@ pub const FORWARDS: i32 = 1;
 /// 300ms half-period blink, from `TextCursorUtils.CURSOR_BLINK_INTERVAL_MS`.
 const CURSOR_BLINK_INTERVAL_MS: u64 = 300;
 
+/// 26.1, the first version whose `EditBox.moveCursorTo` doesn't call the
+/// responder.
+const MOVES_ARE_SILENT: i32 = 775;
+
 pub struct KeyMods {
     pub shift: bool,
     pub ctrl: bool,
@@ -79,6 +83,9 @@ pub struct TextFieldState {
     display_pos: usize,
     max_length: usize,
     focused_time: Instant,
+    /// Where the caret was at each call of vanilla's `responder`, for a field
+    /// whose screen follows its edits.
+    edits: Option<Vec<usize>>,
 }
 
 impl TextFieldState {
@@ -90,6 +97,28 @@ impl TextFieldState {
             display_pos: 0,
             max_length,
             focused_time: Instant::now(),
+            edits: None,
+        }
+    }
+
+    /// One that keeps its edits for [`Self::take_edits`].
+    pub fn followed(max_length: usize) -> Self {
+        Self {
+            edits: Some(Vec::new()),
+            ..Self::new(max_length)
+        }
+    }
+
+    /// Where the caret was at each edit since the last call. Some changed
+    /// nothing, and up to 1.21.11 moving the caret is one too.
+    pub fn take_edits(&mut self) -> Vec<usize> {
+        self.edits.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// `EditBox.onValueChange`.
+    fn edited(&mut self) {
+        if let Some(edits) = &mut self.edits {
+            edits.push(self.cursor_pos);
         }
     }
 
@@ -114,6 +143,7 @@ impl TextFieldState {
         };
         self.move_cursor_to_end(false, inner_w, width_fn);
         self.set_highlight_pos(self.cursor_pos, inner_w, width_fn);
+        self.edited();
     }
 
     pub fn get_highlighted(&self) -> &str {
@@ -156,8 +186,8 @@ impl TextFieldState {
         }
         let cursor = start + text.len();
         self.value.replace_range(start..end, &text);
-        self.set_cursor_position(cursor, inner_w, width_fn);
-        self.set_highlight_pos(self.cursor_pos, inner_w, width_fn);
+        self.place_cursor(cursor, inner_w, width_fn);
+        self.edited();
     }
 
     fn delete_text(
@@ -211,7 +241,8 @@ impl TextFieldState {
         }
         self.value.replace_range(start..end, "");
         self.set_cursor_position(start, inner_w, width_fn);
-        self.move_cursor_to(start, false, inner_w, width_fn);
+        self.place_cursor(start, inner_w, width_fn);
+        self.edited();
     }
 
     pub fn get_word_position(&self, dir: i32, from: usize, strip_spaces: bool) -> usize {
@@ -265,6 +296,15 @@ impl TextFieldState {
         if !extend {
             self.set_highlight_pos(self.cursor_pos, inner_w, width_fn);
         }
+        if crate::version::session_protocol() < MOVES_ARE_SILENT {
+            self.edited();
+        }
+    }
+
+    /// `setCursorPosition` with `setHighlightPos`, which is never an edit.
+    pub fn place_cursor(&mut self, pos: usize, inner_w: f32, width_fn: &dyn Fn(&str) -> f32) {
+        self.set_cursor_position(pos, inner_w, width_fn);
+        self.set_highlight_pos(self.cursor_pos, inner_w, width_fn);
     }
 
     pub fn move_cursor_to_start(
@@ -1186,6 +1226,54 @@ mod tests {
             ctrl: !cfg!(target_os = "macos"),
             alt: false,
             super_key: cfg!(target_os = "macos"),
+        }
+    }
+
+    /// What `EditBox` calls its responder for, with where the caret is then.
+    #[test]
+    fn a_followed_field_keeps_its_edits() {
+        let edits = |protocol, act: &dyn Fn(&mut TextFieldState)| {
+            let mut field = TextFieldState::followed(8);
+            field.set_value("one two", WIDE, W);
+            field.take_edits();
+            crate::version::set_session_protocol(protocol);
+            act(&mut field);
+            crate::version::clear_session_protocol();
+            field.take_edits()
+        };
+        let pressed = |code, mods: fn() -> KeyMods| {
+            move |field: &mut TextFieldState| {
+                key(field, code, mods());
+            }
+        };
+        let set = |field: &mut TextFieldState| field.set_value("three", WIDE, W);
+        assert_eq!(edits(776, &set), [5]);
+        assert_eq!(edits(774, &set), [5, 5]);
+        for (code, mods, moves) in [
+            (KeyCode::ArrowLeft, plain as fn() -> KeyMods, true),
+            (KeyCode::Home, shift, true),
+            (KeyCode::KeyA, edit, true),
+            (KeyCode::KeyC, edit, false),
+            (KeyCode::Enter, plain, false),
+            (KeyCode::Delete, plain, false),
+        ] {
+            let count = |protocol| edits(protocol, &pressed(code, mods)).len();
+            assert_eq!(count(776), 0, "{code:?}");
+            assert_eq!(count(774), usize::from(moves), "{code:?}");
+        }
+        for protocol in [774, 776] {
+            let type_in = |text: &'static str| {
+                move |field: &mut TextFieldState| {
+                    for c in text.chars() {
+                        field.char_typed(c, WIDE, W);
+                    }
+                }
+            };
+            assert_eq!(edits(protocol, &type_in("s")), [8]);
+            // The second has no room, the third is none.
+            assert_eq!(edits(protocol, &type_in("st\u{7f}")), [8]);
+            assert_eq!(edits(protocol, &pressed(KeyCode::Backspace, plain)), [6]);
+            assert_eq!(edits(protocol, &pressed(KeyCode::Backspace, edit)), [4]);
         }
     }
 

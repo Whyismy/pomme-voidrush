@@ -50,7 +50,7 @@ use crate::renderer::pipelines::post_effect::PostEffect;
 use crate::renderer::pipelines::shaderpack::PackWorld;
 use crate::renderer::{Renderer, SkyState};
 use crate::resource_pack::ResourcePackManager;
-use crate::ui::chat::{ChatState, ChatUiAction};
+use crate::ui::chat::{ChatMethod, ChatOutgoing, ChatState, ChatUiAction};
 use crate::ui::container::{ContainerInput, ContainerResult};
 use crate::ui::container_mouse::ContainerMouse;
 use crate::ui::death::{self, DeathAction};
@@ -307,7 +307,9 @@ pub struct GameState {
     pub configuring: bool,
     /// UI actions that request vanilla STOP_SLEEPING on the next update pass.
     pub stop_sleeping_requested: bool,
-    pub command_tree: Option<Arc<crate::net::commands::CommandTree>>,
+    /// The server's commands. Whom they could name is kept up while the chat
+    /// has a use for it ([`Self::refresh_known`]).
+    pub commands: crate::net::commands::Commands,
     pub tab_list: TabList,
     pub server_enforces_secure_chat: bool,
     /// Locator bar waypoints tracked by the server.
@@ -762,7 +764,7 @@ impl GameState {
             dialog_registry: Arc::default(),
             configuring: true,
             stop_sleeping_requested: false,
-            command_tree: None,
+            commands: Default::default(),
             tab_list: TabList::new(),
             server_enforces_secure_chat: false,
             waypoints: crate::world::waypoints::WaypointMap::default(),
@@ -1275,6 +1277,35 @@ impl GameState {
             Some(c) if c.screen == ContainerScreen::Anvil
                 && c.slots.first().is_some_and(|s| s.is_present())
         )
+    }
+
+    /// Brings up to date who and what a command could name.
+    pub fn refresh_known(&mut self) {
+        let known = &mut self.commands.known;
+        let players = self.tab_list.players.values();
+        known.players = players.map(|player| player.name.clone()).collect();
+        known.teams = self.scoreboard.teams().map(|(id, _)| id.clone()).collect();
+        known.selectors = self.player.may_use_selectors();
+        (known.entity, known.block, known.point) = (None, None, None);
+        match self.interaction.target {
+            Some(HitResult::Entity(hit)) => {
+                let living = self.entity_store.living.get(&hit.entity_id);
+                let other = self.name_store.entities.get(&hit.entity_id);
+                let uuid = living.map(|entity| entity.uuid);
+                let uuid = uuid.or_else(|| other?.uuid);
+                known.entity = uuid.map(|uuid| uuid.to_string());
+            }
+            Some(HitResult::Block(hit)) => {
+                known.block = Some([hit.block_pos.x, hit.block_pos.y, hit.block_pos.z]);
+                known.point = Some(hit.hit_point.to_array());
+            }
+            None => {}
+        }
+    }
+
+    pub fn open_chat(&mut self, method: ChatMethod) {
+        self.refresh_known();
+        self.chat.open(method, &self.commands);
     }
 
     /// Escape on the chat screen; true when it closed chat and the cursor
@@ -2143,16 +2174,11 @@ fn handle_chat_ui_action(
 }
 
 fn handle_unattended_command(command: &str, connection: &ConnectionHandle, game: &mut GameState) {
-    use crate::net::commands::UnattendedCommandCheck;
     use crate::ui::chat::CommandConfirmationKind;
 
     let command = command.strip_prefix('/').unwrap_or(command);
-    let check = game
-        .command_tree
-        .as_ref()
-        .map_or(UnattendedCommandCheck::ParseErrors, |tree| {
-            tree.verify_unattended(command)
-        });
+    let selectors = game.player.may_use_selectors();
+    let check = game.commands.tree.verify_unattended(command, selectors);
     match CommandConfirmationKind::for_check(check) {
         Some(kind) => game
             .chat
@@ -2161,9 +2187,8 @@ fn handle_unattended_command(command: &str, connection: &ConnectionHandle, game:
             connection
                 .packet_tx
                 .send_raw(crate::net::chat::encode_outbound_command(command));
-            // `setScreen(screenAfterCommand)` re-adds ChatScreen, whose
-            // `removed` resets the scroll.
-            game.chat.reset_chat_scroll();
+            // `setScreen(screenAfterCommand)`
+            game.chat.show_again();
         }
     }
 }
@@ -3143,11 +3168,12 @@ pub fn update_game(
     }
 
     // Vanilla `Gui.tick`: the bed chat follows the sleeping state.
-    if !game.player.is_sleeping() && game.chat.on_player_woke_up(game.command_tree.as_deref()) {
+    if !game.player.is_sleeping() && game.chat.on_player_woke_up(&game.commands) {
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
     if game.player.is_sleeping() && game.input_live() {
-        game.chat.open_in_bed(game.command_tree.as_deref());
+        game.refresh_known();
+        game.chat.open_in_bed(&game.commands);
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
     // TODO: remaining vanilla keybinds with no backing feature yet:
@@ -3194,8 +3220,6 @@ pub fn update_game(
     let enter = core.input.enter_pressed();
     let tab = core.input.tab_pressed();
     let shift = core.input.shift_held();
-    let up = core.input.up_pressed();
-    let down = core.input.down_pressed();
     let page_up = core.input.page_up_pressed();
     let page_down = core.input.page_down_pressed();
     // The ordered key/char stream goes to whichever text consumer owns this
@@ -3231,23 +3255,16 @@ pub fn update_game(
         .gui_scale(text_sw, gfx.renderer.screen_height() as f32);
     let text_fs = common::FONT_SIZE * text_gs;
     let chat_was_open = game.chat.is_open();
-    if game.dialog_open() {
-        // The dialog, or the ConfirmScreen over it, replaces ChatScreen and
-        // takes its input; `build_server_screens` hands the typing on.
-    } else if let Some(msg) = game.chat.handle_key_input(
-        &text_events,
-        enter,
-        tab,
-        shift,
-        up,
-        down,
-        page_up,
-        page_down,
-        text_sw - 4.0 * text_gs,
-        &|s| gfx.renderer.menu_text_width(s, text_fs),
-        game.command_tree.as_deref(),
-    ) {
-        core.send_chat_message(connection, msg);
+    // A dialog, or the ConfirmScreen over it, replaces ChatScreen and takes its
+    // input; `build_server_screens` hands the typing on.
+    if chat_was_open && !game.dialog_open() && !text_events.is_empty() {
+        game.refresh_known();
+        game.chat.handle_text_input(
+            &text_events,
+            text_sw - 4.0 * text_gs,
+            &|s| gfx.renderer.menu_text_width(s, text_fs),
+            &game.commands,
+        );
     }
     // Enter closes chat even when there was nothing to send.
     if chat_was_open && !game.chat.is_open() {
@@ -3260,12 +3277,17 @@ pub fn update_game(
                 .handle_scroll(core.input.cursor_pos(), scroll, shift);
         }
     }
-    if let Some((id, command)) = game.chat.take_suggestion_request() {
-        connection
-            .packet_tx
-            .send(ServerboundGamePacket::CommandSuggestion(
-                ServerboundCommandSuggestion { id, command },
-            ));
+    for outgoing in game.chat.take_outgoing() {
+        match outgoing {
+            ChatOutgoing::Input(text) => core.send_chat_message(connection, game, text),
+            ChatOutgoing::Completion { id, command } => {
+                let id = id as u32;
+                let request = ServerboundCommandSuggestion { id, command };
+                connection
+                    .packet_tx
+                    .send(ServerboundGamePacket::CommandSuggestion(request));
+            }
+        }
     }
 
     // Chat counts as text capture too, so digits/E/Q/F type instead of acting
@@ -4972,7 +4994,9 @@ pub fn update_game(
     // TODO: the closed chat and the titles are not blurred with the rest of
     // the Hud under a screen, only drawn beneath it.
     if !game.hide_gui || game.chat.is_focused() {
-        let command_tree = game.command_tree.clone();
+        if game.chat.is_focused() && core.input.left_just_pressed() {
+            game.refresh_known();
+        }
         // Vanilla `ChatScreen.mouseClicked` offers the click to the chat's own
         // targets before its widgets.
         let chat_takes_click = game
@@ -4987,8 +5011,9 @@ pub fn update_game(
                 cursor: core.input.cursor_pos(),
                 covered: dialog_open,
                 clicked: core.input.left_just_pressed(),
+                held: core.input.left_held(),
                 shift: core.input.shift_held(),
-                command_tree: command_tree.as_deref(),
+                commands: &game.commands,
                 advanced_item_tooltips: game.advanced_item_tooltips,
                 key_bindings: &core.input.key_bindings,
                 text_width_fn: &|t, s| gfx.renderer.menu_text_width(t, s),
@@ -6678,7 +6703,8 @@ pub fn update_game(
         if !core.menu.is_options_screen() {
             game.options_from_game = false;
             // Chat Settings opened from chat return to it, unpaused.
-            game.paused = !game.chat.return_from_settings(game.command_tree.as_deref());
+            game.refresh_known();
+            game.paused = !game.chat.return_from_settings(&game.commands);
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
     }

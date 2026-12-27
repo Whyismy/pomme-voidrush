@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use super::NetworkEvent;
 use super::chat::ChatPacketError;
 use super::chat_security::{ChatSender, ProfileKeyPair};
+use super::commands::{CommandTree, FixedWords, SentWords, Words};
 use super::conn::{Conn, MemoryEnd, RawReader, RawWriter};
 use super::handler::{handle_game_packet, handle_raw_game_packet, send_ordered};
 use super::sender::{Outbound, PacketSender};
@@ -373,6 +374,15 @@ struct Joined {
 struct Configured {
     registries: std::sync::Arc<azalea_core::registry_holder::RegistryHolder>,
     dialogs: std::sync::Arc<DialogRegistry>,
+    /// The names commands can have.
+    words: std::sync::Arc<Words>,
+}
+
+/// Puts together the names every server of the version has, which takes a
+/// moment.
+fn read_own_words() -> tokio::task::JoinHandle<Words> {
+    let protocol = crate::version::session_protocol();
+    tokio::task::spawn_blocking(move || Words::new(protocol, FixedWords::of(protocol)))
 }
 
 /// Reads the registries a pre-configuration-phase server ships inside its game
@@ -398,20 +408,25 @@ async fn read_inline_registries(conn: &mut Conn) -> Result<Joined, ConnectionErr
         ));
     };
 
+    let own_words = read_own_words();
+    let mut sent_words = SentWords::default();
     let mut registry_holder = RegistryHolder::default();
     for frame in frames {
         match super::registry_wire::read_config(&frame) {
             Ok(ClientboundConfigPacket::RegistryData(p)) => {
+                sent_words.add_entries(&p.registry_id, p.entries.iter().map(|(id, _)| id));
                 super::registry_wire::append(&mut registry_holder, p.registry_id, p.entries);
             }
             Ok(_) => {}
             Err(e) => skip_malformed_packet(e)?,
         }
     }
+    let own_words = own_words.await.expect("the version's own names");
     Ok(Joined {
         configured: Configured {
             registries: std::sync::Arc::new(registry_holder),
             dialogs: Default::default(),
+            words: std::sync::Arc::new(sent_words.after(&own_words)),
         },
         deferred_login: Some(login),
     })
@@ -623,6 +638,8 @@ async fn config_sequence(
     let mut selected_known_packs = false;
     let mut received_dialog_tags = None;
     let mut received_timeline_tags = None;
+    let own_words = previous.is_none().then(read_own_words);
+    let mut sent_words = SentWords::default();
 
     // Vanilla sends brand and client information once, from the login
     // listener; a reconfiguration sends neither.
@@ -737,6 +754,7 @@ async fn config_sequence(
                 } else {
                     p.entries
                 };
+                sent_words.add_entries(&p.registry_id, entries.iter().map(|(id, _)| id));
                 super::registry_wire::append(&mut registry_holder, p.registry_id, entries);
             }
             ClientboundConfigPacket::UpdateTags(p) => {
@@ -749,6 +767,7 @@ async fn config_sequence(
                 {
                     received_timeline_tags = Some(tags);
                 }
+                sent_words.add_tags(&p.tags);
                 forward_tags(event_tx, &p.tags);
             }
             ClientboundConfigPacket::SelectKnownPacks(p) => {
@@ -791,8 +810,16 @@ async fn config_sequence(
                     ),
                 )
                 .await?;
+                let words = std::sync::Arc::new(match (own_words, previous) {
+                    (Some(own), _) => {
+                        sent_words.after(&own.await.expect("the version's own names"))
+                    }
+                    (None, Some(previous)) => sent_words.after(&previous.words),
+                    (None, None) => unreachable!("a first join reads its own names"),
+                });
                 return Ok(match previous {
                     Some(previous) if !received_registry_data => Configured {
+                        words,
                         registries: previous.registries.clone(),
                         dialogs: match received_dialog_tags {
                             Some(tags) => std::sync::Arc::new(previous.dialogs.with_tags(tags)),
@@ -807,6 +834,7 @@ async fn config_sequence(
                             &received_timeline_tags.unwrap_or_default(),
                         );
                         Configured {
+                            words,
                             dialogs: std::sync::Arc::new(dialog_registry(
                                 &registry_holder,
                                 received_dialog_tags.unwrap_or_default(),
@@ -1125,8 +1153,6 @@ async fn game_loop(
     let mut chat_types = chat_types_from_registry_holder(&configured.registries);
     let sender = PacketSender::new(outbound_tx);
     let mut batch_size_calculator = super::chunk_batch::ChunkBatchSizeCalculator::default();
-    let shared_tree: crate::net::commands::SharedCommandTree =
-        std::sync::Arc::new(parking_lot::Mutex::new(None));
 
     // Share the registries with the game loop for hashing predicted container
     // clicks.
@@ -1191,8 +1217,7 @@ async fn game_loop(
             // server on a bounded pipe can deadlock; split the writer out.
             tokio::select! {
                 Some(out) = outbound_rx.recv() => {
-                    write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
-                        .await?;
+                    write_outbound(&mut conn.writer, out, translation, &mut chat).await?;
                     continue;
                 }
                 Some(key_pair) = key_pair_rx.recv() => {
@@ -1268,6 +1293,20 @@ async fn game_loop(
             }
             continue;
         }
+        if let Some(tree) = CommandTree::read(&raw, &configured.words) {
+            match tree {
+                Ok(tree) => {
+                    tracing::info!(
+                        "Command tree received: {} nodes, root commands = {:?}",
+                        tree.len(),
+                        tree.root_child_names()
+                    );
+                    send_ordered(event_tx, NetworkEvent::CommandTree { tree });
+                }
+                Err(e) => tracing::warn!("Skipping malformed commands packet: {e}"),
+            }
+            continue;
+        }
         if super::dialog::handle_raw_dialog_packet(Phase::Game, &raw, event_tx)
             || handle_raw_game_packet(
                 &raw,
@@ -1294,8 +1333,7 @@ async fn game_loop(
                     bundle = None;
                     hand_over(&made, game_tx);
                     while let Ok(out) = outbound_rx.try_recv() {
-                        write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
-                            .await?;
+                        write_outbound(&mut conn.writer, out, translation, &mut chat).await?;
                     }
                     if let Some(frame) = chat.flush_ack() {
                         write_game_frame(&mut conn.writer, translation, frame).await?;
@@ -1344,15 +1382,16 @@ async fn game_loop(
                             NetworkEvent::DialogRegistry(configured.dialogs.clone()),
                         );
                     }
+                    let mut sent_words = SentWords::default();
+                    sent_words.add_tags(&p.tags);
+                    configured.words = std::sync::Arc::new(sent_words.after(&configured.words));
+                    send_ordered(
+                        event_tx,
+                        NetworkEvent::CommandWords(configured.words.clone()),
+                    );
                     forward_tags(event_tx, &p.tags);
                 }
-                handle_game_packet(
-                    &packet,
-                    sender,
-                    event_tx,
-                    &configured.registries,
-                    &shared_tree,
-                );
+                handle_game_packet(&packet, sender, event_tx, &configured.registries);
             }
             Err(e) => skip_malformed_packet(e)?,
         }
@@ -1365,7 +1404,6 @@ async fn write_outbound(
     out: Outbound,
     translation: Option<&super::translate::Translation>,
     chat: &mut ChatSender,
-    tree: &crate::net::commands::SharedCommandTree,
 ) -> Result<(), ConnectionError> {
     // Older versions have the hit point as it is, which the native packet
     // packs, so theirs doesn't go by way of it.
@@ -1374,7 +1412,7 @@ async fn write_outbound(
     {
         return write_frames(writer, frames).await;
     }
-    if let Some(frame) = outbound_frame(out, translation, chat, tree)? {
+    if let Some(frame) = outbound_frame(out, translation, chat)? {
         write_game_frame(writer, translation, frame).await?;
     }
     Ok(())
@@ -1385,7 +1423,6 @@ pub(super) fn outbound_frame(
     out: Outbound,
     translation: Option<&super::translate::Translation>,
     chat: &mut ChatSender,
-    tree: &crate::net::commands::SharedCommandTree,
 ) -> Result<Option<Vec<u8>>, ConnectionError> {
     Ok(match out {
         Outbound::Packet(mut packet) => {
@@ -1406,7 +1443,7 @@ pub(super) fn outbound_frame(
         }
         Outbound::Raw(bytes) => Some(bytes),
         Outbound::EntityClick(click) => Some(click.encode()),
-        Outbound::ChatInput(input) => match chat.encode_input(&input, tree.lock().as_deref()) {
+        Outbound::ChatInput(input) => match chat.encode_input(&input) {
             Ok(frame) => Some(frame),
             Err(error) => {
                 tracing::warn!("Not sending invalid chat input: {error}");
@@ -1646,8 +1683,10 @@ mod tests {
         ));
     }
 
-    /// A client mid-session over an in-memory pipe, and its peer.
+    /// A client mid-session over an in-memory pipe, and its peer. `joined` is
+    /// what the client handed over until it had connected.
     struct PipeSession {
+        joined: Vec<NetworkEvent>,
         peer: Conn,
         event_rx: crossbeam_channel::Receiver<NetworkEvent>,
         packet_tx: mpsc::UnboundedSender<Outbound>,
@@ -1738,7 +1777,23 @@ mod tests {
             ServerboundConfigPacket::FinishConfiguration(_)
         ));
 
+        // The client reads the version's own names on another thread, which
+        // yielding to the tasks of this one wouldn't wait for.
+        let mut joined = Vec::new();
+        let connected = async {
+            while !matches!(joined.last(), Some(NetworkEvent::Connected)) {
+                match event_rx.try_recv() {
+                    Ok(event) => joined.push(event),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), connected)
+            .await
+            .expect("the client connects");
+
         PipeSession {
+            joined,
             peer,
             event_rx,
             packet_tx,
@@ -1748,20 +1803,14 @@ mod tests {
 
     #[tokio::test]
     async fn joins_an_integrated_server_over_the_pipe() {
-        let PipeSession {
-            event_rx, client, ..
-        } = join_over_the_pipe().await;
-
         // Protocol selection precedes configuration; the remaining events
         // arrive as soon as configuration ends, before any game packet.
-        let events: Vec<_> = std::iter::from_fn(|| event_rx.recv().ok())
-            .take(3)
-            .collect();
+        let PipeSession { joined, client, .. } = join_over_the_pipe().await;
         assert!(
-            matches!(events[0], NetworkEvent::ProtocolSelected { protocol } if protocol == NATIVE.protocol)
+            matches!(joined[0], NetworkEvent::ProtocolSelected { protocol } if protocol == NATIVE.protocol)
         );
-        assert!(matches!(events[1], NetworkEvent::BiomeColors { .. }));
-        assert!(matches!(events[2], NetworkEvent::Connected));
+        assert!(matches!(joined[1], NetworkEvent::BiomeColors { .. }));
+        assert!(matches!(joined[2], NetworkEvent::Connected));
 
         client.abort();
     }
@@ -1881,6 +1930,7 @@ mod tests {
             event_rx,
             packet_tx,
             client,
+            ..
         } = join_over_the_pipe().await;
         peer.writer
             .write(&disconnect_frame("Timed out"))

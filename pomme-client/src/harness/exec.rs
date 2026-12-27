@@ -39,9 +39,8 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             // `{server_port}` is the test server's own port, for a scene
             // that sends the client back to it.
             let port = std::env::var("POMME_INGAME_SERVER_PORT").unwrap_or_default();
-            connection
-                .packet_tx
-                .send_chat(text.replace("{server_port}", &port));
+            let text = text.replace("{server_port}", &port);
+            core.send_chat_message(connection, game, text);
             Ok(Value::Null)
         }
         Command::OpenInventory | Command::CloseMenu => {

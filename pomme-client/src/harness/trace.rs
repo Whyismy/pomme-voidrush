@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use winit::keyboard::KeyCode;
+
 use crate::app::core::AppCore;
 use crate::app::input::Action;
 use crate::app::phases::Gfx;
 use crate::app::phases::in_game::GameState;
 use crate::entity::components::LookDirection;
 use crate::net::connection::ConnectionHandle;
+use crate::ui::chat::ChatMethod;
 
 /// Every game frame written since the recording began, in the session's own
 /// protocol.
@@ -234,7 +237,9 @@ impl Trace {
                 _ => {}
             }
             match self.lines.pop_front().expect("checked above") {
-                Line::Command(command) => connection.packet_tx.send_chat(format!("/{command}")),
+                Line::Command(command) => {
+                    core.send_chat_message(connection, game, format!("/{command}"));
+                }
                 Line::Wait(ticks) => {
                     self.wait = ticks;
                     return Ok(());
@@ -252,7 +257,7 @@ impl Trace {
                     } else {
                         ""
                     };
-                    connection.packet_tx.send_chat(format!("/{from}{command}"));
+                    core.send_chat_message(connection, game, format!("/{from}{command}"));
                     if self.hold {
                         std::thread::sleep(HOLD);
                         self.stall += HOLD.as_secs_f32();
@@ -331,6 +336,17 @@ const KEYS: [(&str, Action); 9] = [
     ("swap", Action::SwapOffhand),
 ];
 
+/// Those a screen gets.
+const SCREEN_KEYS: [(&str, KeyCode); 7] = [
+    ("enter", KeyCode::Enter),
+    ("tab", KeyCode::Tab),
+    ("backspace", KeyCode::Backspace),
+    ("up", KeyCode::ArrowUp),
+    ("down", KeyCode::ArrowDown),
+    ("left", KeyCode::ArrowLeft),
+    ("right", KeyCode::ArrowRight),
+];
+
 fn key(core: &mut AppCore, name: &str, down: bool) -> Result<(), String> {
     let action = match name.strip_prefix("slot") {
         Some(slot) => Action::from_id(&format!("key.hotbar.{slot}")),
@@ -376,7 +392,36 @@ fn act(
             }
             Ok(())
         }
+        ["key", name @ ("chat" | "command"), state] => {
+            if state == "down" && !game.chat.is_open() && !game.menu_is_up() {
+                game.key_opened_screen = true;
+                game.open_chat(match name {
+                    "chat" => ChatMethod::Message,
+                    _ => ChatMethod::Command,
+                });
+                core.input.text_capture = true;
+            }
+            Ok(())
+        }
         ["key", name, state] => key(core, name, state == "down"),
+        // A `_` is a space.
+        ["type", text] => {
+            let text = text.replace('_', " ");
+            core.input.harness_type(None, Some(&text));
+            Ok(())
+        }
+        ["press", "escape"] => {
+            if game.escape_chat() {
+                core.apply_cursor_grab(&gfx.window, Some(game));
+            }
+            Ok(())
+        }
+        ["press", name] => {
+            let code = SCREEN_KEYS.iter().find(|(id, _)| *id == name);
+            let (_, code) = code.ok_or_else(|| format!("no key {name}"))?;
+            core.input.harness_type(Some(*code), None);
+            Ok(())
+        }
         ["mouse", button, state] => {
             core.input.on_mouse_button(
                 match button {

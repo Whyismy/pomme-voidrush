@@ -113,8 +113,6 @@ pub struct InputState {
     escape_pressed: bool,
     tab_pressed: bool,
     f5_pressed: bool,
-    up_pressed: bool,
-    down_pressed: bool,
     page_up_pressed: bool,
     page_down_pressed: bool,
     gamepad_manager: Option<Gilrs>,
@@ -229,8 +227,6 @@ impl InputState {
             escape_pressed: false,
             tab_pressed: false,
             f5_pressed: false,
-            up_pressed: false,
-            down_pressed: false,
             page_up_pressed: false,
             page_down_pressed: false,
             menu_events: Vec::new(),
@@ -443,10 +439,7 @@ impl InputState {
                         && !game.chat.is_open()
                     {
                         game.key_opened_screen = true;
-                        game.chat.open(
-                            crate::ui::chat::ChatMethod::Message,
-                            game.command_tree.as_deref(),
-                        );
+                        game.open_chat(crate::ui::chat::ChatMethod::Message);
                         // The frame flag is written at end of update; set it now
                         // so keys later in this same event batch already type.
                         self.text_capture = true;
@@ -462,10 +455,7 @@ impl InputState {
                         && !game.chat.is_open()
                     {
                         game.key_opened_screen = true;
-                        game.chat.open(
-                            crate::ui::chat::ChatMethod::Command,
-                            game.command_tree.as_deref(),
-                        );
+                        game.open_chat(crate::ui::chat::ChatMethod::Command);
                         self.text_capture = true;
                         should_apply_cursor_grab = true;
                     }
@@ -809,8 +799,6 @@ impl InputState {
                 self.on_key(code, state, false);
             }
         }
-        self.up_pressed = false;
-        self.down_pressed = false;
         self.page_up_pressed = false;
         self.page_down_pressed = false;
         self.text_events.clear();
@@ -863,6 +851,19 @@ impl InputState {
             ElementState::Released
         };
         self.on_key(code, state, false);
+    }
+
+    /// Presses `code` and lets it go at once while a screen is up, which gets
+    /// it with the `text` it types.
+    #[cfg(feature = "test-harness")]
+    pub fn harness_type(&mut self, code: Option<KeyCode>, text: Option<&str>) {
+        if let Some(code) = code {
+            self.on_key(code, ElementState::Pressed, false);
+        }
+        self.on_menu_key_press(code, text);
+        if let Some(code) = code {
+            self.on_key(code, ElementState::Released, false);
+        }
     }
 
     /// The key a harness `press` released, once.
@@ -961,8 +962,6 @@ impl InputState {
             self.escape_pressed = false;
             self.tab_pressed = false;
             self.f5_pressed = false;
-            self.up_pressed = false;
-            self.down_pressed = false;
             self.page_up_pressed = false;
             self.page_down_pressed = false;
         }
@@ -1041,10 +1040,8 @@ impl InputState {
                 KeyCode::Enter | KeyCode::NumpadEnter => self.enter_pressed = true,
                 KeyCode::Tab => self.tab_pressed = true,
                 KeyCode::F5 => self.f5_pressed = true,
-                // Chat history/scroll keys; latched here so OS key repeat
-                // works like vanilla.
-                KeyCode::ArrowUp => self.up_pressed = true,
-                KeyCode::ArrowDown => self.down_pressed = true,
+                // Scroll keys; latched here so OS key repeat works like
+                // vanilla.
                 KeyCode::PageUp => self.page_up_pressed = true,
                 KeyCode::PageDown => self.page_down_pressed = true,
                 _ => {}
@@ -1109,14 +1106,6 @@ impl InputState {
 
     pub fn f5_pressed(&mut self) -> bool {
         std::mem::take(&mut self.f5_pressed)
-    }
-
-    pub fn up_pressed(&mut self) -> bool {
-        std::mem::take(&mut self.up_pressed)
-    }
-
-    pub fn down_pressed(&mut self) -> bool {
-        std::mem::take(&mut self.down_pressed)
     }
 
     pub fn page_up_pressed(&mut self) -> bool {

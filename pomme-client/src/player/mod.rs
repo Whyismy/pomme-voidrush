@@ -413,6 +413,11 @@ impl DropThrottle {
 }
 
 impl LocalPlayer {
+    /// `Permissions.COMMANDS_ENTITY_SELECTORS`, which game masters have.
+    pub fn may_use_selectors(&self) -> bool {
+        self.permission_level >= 2
+    }
+
     pub fn new() -> Self {
         Self {
             position: Position::default(),

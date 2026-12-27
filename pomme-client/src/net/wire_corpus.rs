@@ -20,6 +20,7 @@ use pomme_protocol::{Direction, PacketTable, Phase};
 
 use super::chat::{ChatPacketError, InboundChat};
 use super::chunk_batch::ChunkBatchSizeCalculator;
+use super::commands::{CommandTree, FixedWords, SentWords, Words};
 use super::sender::PacketSender;
 use super::translate::Translation;
 use crate::world::block::BlockStateTable;
@@ -206,6 +207,7 @@ fn decode<P: ProtocolPacket + std::fmt::Debug>(frame: &[u8]) -> Result<P, String
 pub(super) struct Session {
     protocol: i32,
     pub(super) registries: RegistryHolder,
+    pub(super) words: SentWords,
     known_packs: bool,
     inbound_chat: InboundChat,
     config_less_login: bool,
@@ -228,6 +230,7 @@ impl Session {
         Self {
             protocol,
             registries: RegistryHolder::default(),
+            words: SentWords::default(),
             known_packs: false,
             inbound_chat: InboundChat::for_protocol(protocol),
             config_less_login: true,
@@ -280,8 +283,11 @@ impl Session {
                 } else {
                     p.entries
                 };
+                let names = entries.iter().map(|(id, _)| id);
+                self.words.add_entries(&p.registry_id, names);
                 super::registry_wire::append(&mut self.registries, p.registry_id, entries);
             }
+            ClientboundConfigPacket::UpdateTags(p) => self.words.add_tags(&p.tags),
             ClientboundConfigPacket::SelectKnownPacks(p) => {
                 self.known_packs =
                     !super::known_packs::select_packs(self.protocol, &p.known_packs).is_empty();
@@ -338,6 +344,11 @@ impl Session {
                 _ => None,
             });
             return Ok(());
+        }
+        // Which names there are only matters to what is typed.
+        let words = Words::new(self.protocol, FixedWords::default());
+        if let Some(tree) = CommandTree::read(&raw, &words.into()) {
+            return tree.map(drop).map_err(|e| e.to_string());
         }
         if super::dialog::handle_raw_dialog_packet(Phase::Game, &raw, &self.events) {
             return Ok(());
