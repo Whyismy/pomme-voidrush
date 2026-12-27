@@ -5,6 +5,7 @@ use azalea_registry::builtin::EntityKind;
 use glam::DVec3;
 
 use crate::physics::aabb::Aabb;
+use crate::physics::vehicle::{PROTOCOL_26_1, PROTOCOL_26_2};
 
 /// Vanilla `EntityDimensions`' width and height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,15 +18,27 @@ impl EntityDimensions {
     /// The type's standing size; types not in the table take
     /// `EntityType.Builder`'s default.
     pub fn of(kind: EntityKind) -> Self {
-        let (width, height) = SIZES
-            .binary_search_by(|(id, ..)| id.cmp(&kind.to_str()))
-            .map_or((0.6, 1.8), |i| (SIZES[i].1, SIZES[i].2));
+        Self::at(kind, crate::version::session_protocol())
+    }
+
+    fn at(kind: EntityKind, protocol: i32) -> Self {
+        let (width, height) = match kind {
+            // 26.1 brought bigger rabbits, 26.2 smaller bees.
+            EntityKind::Rabbit if protocol < PROTOCOL_26_1 => (0.4, 0.5),
+            EntityKind::Bee if protocol < PROTOCOL_26_2 => (0.7, 0.6),
+            _ => SIZES
+                .binary_search_by(|(id, ..)| id.cmp(&kind.to_str()))
+                .map_or((0.6, 1.8), |i| (SIZES[i].1, SIZES[i].2)),
+        };
         Self { width, height }
     }
 
     /// The type's standing eye height: its builder's `eyeHeight`, else
     /// `EntityType.Builder`'s default of 0.85 of its height.
     pub fn eye_height(kind: EntityKind) -> f32 {
+        if kind == EntityKind::Rabbit && crate::version::session_protocol() < PROTOCOL_26_1 {
+            return Self::of(kind).height * DEFAULT_EYE_HEIGHT_RATIO;
+        }
         EYE_HEIGHTS
             .binary_search_by(|(id, _)| id.cmp(&kind.to_str()))
             .map_or_else(
@@ -46,6 +59,17 @@ impl EntityDimensions {
                 pos.z + radius,
             ),
         )
+    }
+}
+
+/// How high the eyes of a type are in its usual pose, grown up or as a `baby`:
+/// what puts a sleeper on its bed and a spectator's camera into a mob.
+pub fn standing_eye_height(kind: EntityKind, baby: bool) -> f32 {
+    let grown = EntityDimensions::eye_height(kind);
+    match BabyDimensions::of(kind) {
+        _ if !baby => grown,
+        Some(own) => own.eye_height,
+        None => grown * baby_scale(kind),
     }
 }
 
@@ -326,6 +350,137 @@ const EYE_HEIGHTS: &[(&str, f32)] = &[
     ("minecraft:zombified_piglin", 1.79),
 ];
 
+/// `LivingEntity.getAgeScale` of a baby: how big it is next to its parents,
+/// unless its class gives it measures of its own.
+pub fn baby_scale(kind: EntityKind) -> f32 {
+    baby_scale_at(kind, crate::version::session_protocol())
+}
+
+fn baby_scale_at(kind: EntityKind, protocol: i32) -> f32 {
+    match kind {
+        EntityKind::Armadillo => 0.6,
+        EntityKind::Camel | EntityKind::CamelHusk if protocol < PROTOCOL_26_1 => 0.45,
+        EntityKind::Camel | EntityKind::CamelHusk => 0.6,
+        EntityKind::Dolphin => 0.65,
+        EntityKind::Goat if protocol >= PROTOCOL_26_1 => 0.55,
+        EntityKind::HappyGhast => 0.2375,
+        EntityKind::Turtle => 0.3,
+        _ => 0.5,
+    }
+}
+
+/// A baby's own measures, its class's `BABY_DIMENSIONS`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BabyDimensions {
+    pub size: EntityDimensions,
+    pub eye_height: f32,
+    /// How far above its feet and before its middle its rider sits.
+    pub carries: (f64, f64),
+    /// How far above its feet it sits on what carries it.
+    pub sits: f64,
+}
+
+impl BabyDimensions {
+    /// None for a baby that is the grown one at its [`baby_scale`].
+    pub fn of(kind: EntityKind) -> Option<Self> {
+        Self::at(kind, crate::version::session_protocol())
+    }
+
+    fn at(kind: EntityKind, protocol: i32) -> Option<Self> {
+        let id = kind.to_str();
+        let first = BABIES.partition_point(|row| row.0 < id);
+        let &(.., (width, height, eye_height), carries, sits) = BABIES[first..]
+            .iter()
+            .take_while(|row| row.0 == id && row.1 <= protocol)
+            .last()?;
+        Some(Self {
+            size: EntityDimensions { width, height },
+            eye_height,
+            carries,
+            sits,
+        })
+    }
+}
+
+/// `(registry id, the first protocol, (width, height, eye height), (how high
+/// and how far ahead it carries), how high it sits)`, sorted by id and
+/// protocol. 26.1 and 26.2 gave the babies models of their own.
+// TODO: before 1.21.11 only the sizes that it still had are known to be right.
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+const BABIES: &[(&str, i32, (f32, f32, f32), (f64, f64), f64)] = &[
+    ("minecraft:armadillo", 776, (0.42000002, 0.39000002, 0.21875), (0.3900000011920923, 0.0), 0.0),
+    ("minecraft:axolotl", 775, (0.5, 0.25, 0.2), (0.25, 0.0), 0.0),
+    ("minecraft:axolotl", 776, (0.375, 0.21, 0.09375), (0.1875, 0.0), 0.0),
+    ("minecraft:camel", 776, (0.95, 1.4, 1.38), (1.399999976158142, 0.0), 0.0),
+    ("minecraft:camel_husk", 776, (0.95, 1.4, 1.38), (1.399999976158142, 0.0), 0.0),
+    ("minecraft:cat", 776, (0.3, 0.35, 0.34375), (0.3125, 0.0), 0.0),
+    ("minecraft:chicken", 0, (0.2, 0.35, 0.2975), (0.35, -0.05), 0.0),
+    ("minecraft:chicken", 775, (0.3, 0.4, 0.28), (0.4000000059604645, 0.0), 0.0),
+    ("minecraft:chicken", 776, (0.3, 0.4, 0.28125), (0.375, 0.0), 0.0),
+    ("minecraft:cow", 0, (0.45, 0.7, 0.665), (0.684374988079071, 0.0), 0.0),
+    ("minecraft:cow", 776, (0.45, 0.7, 0.69), (0.75, 0.0), 0.0),
+    ("minecraft:dolphin", 776, (0.585, 0.39000002, 0.09375), (0.3125, 0.0), 0.0),
+    ("minecraft:donkey", 0, (0.6982422, 0.75, 0.7125), (0.671875, 0.0), 0.0),
+    ("minecraft:donkey", 775, (0.6982422, 0.75, 0.7125), (0.765625, -0.15625), 0.0),
+    ("minecraft:drowned", 0, (0.3, 0.975, 0.93), (1.006250023841858, 0.0), 0.3499999940395355),
+    ("minecraft:drowned", 775, (0.49, 0.99, 0.775), (0.9900000095367432, 0.0), 0.1875),
+    ("minecraft:drowned", 776, (0.49, 0.98, 0.775), (0.9800000190734863, 0.0), 0.1875),
+    ("minecraft:fox", 0, (0.3, 0.35, 0.2975), (0.31875, -0.125), 0.0),
+    ("minecraft:fox", 775, (0.36, 0.42000002, 0.2975), (0.3825000151991844, -0.15000000596046448), 0.0),
+    ("minecraft:fox", 776, (0.36, 0.42000002, 0.34375), (0.375, 0.0), 0.0),
+    ("minecraft:glow_squid", 775, (0.5, 0.63, 0.37), (0.6299999952316284, 0.0), 0.0),
+    ("minecraft:glow_squid", 776, (0.5, 0.5, 0.37), (0.5, 0.0), 0.0),
+    ("minecraft:goat", 776, (0.45, 0.65, 0.59375), (0.53125, 0.0), 0.0),
+    ("minecraft:happy_ghast", 776, (0.95, 0.95, 0.46875), (0.949999988079071, 0.0), -0.11874999850988388),
+    ("minecraft:hoglin", 776, (0.75, 0.85, 0.625), (0.875, 0.0), 0.0),
+    ("minecraft:horse", 0, (0.6982422, 0.8, 0.76), (0.862500011920929, 0.0), 0.0),
+    ("minecraft:horse", 775, (0.97753906, 1.12, 1.064), (1.03249999910593, 0.0), 0.0),
+    ("minecraft:husk", 0, (0.3, 0.975, 0.93), (1.006250023841858, 0.0), 0.3499999940395355),
+    ("minecraft:husk", 775, (0.49, 0.99, 0.825), (0.9900000095367432, 0.0), 0.1875),
+    ("minecraft:husk", 776, (0.49, 0.98, 0.825), (0.9800000190734863, 0.0), 0.1875),
+    ("minecraft:llama", 0, (0.45, 0.935, 0.88825), (0.5287500023841858, -0.15000000596046448), 0.0),
+    ("minecraft:llama", 775, (0.45, 0.935, 0.88825), (0.8100000023841858, -0.15000000596046448), 0.0),
+    ("minecraft:mooshroom", 0, (0.45, 0.7, 0.665), (0.684374988079071, 0.0), 0.0),
+    ("minecraft:mooshroom", 776, (0.45, 0.7, 0.69), (0.75, 0.0), 0.0),
+    ("minecraft:mule", 0, (0.6982422, 0.8, 0.76), (0.721875011920929, 0.0), 0.0),
+    ("minecraft:mule", 775, (0.6982422, 0.8, 0.76), (0.815625011920929, -0.15625), 0.0),
+    ("minecraft:nautilus", 776, (0.4375, 0.475, 0.13755), (0.5, 0.0), 0.0),
+    ("minecraft:ocelot", 776, (0.3, 0.35, 0.34375), (0.3125, 0.0), 0.0),
+    ("minecraft:panda", 0, (0.65, 0.625, 0.53125), (0.40625, 0.0), 0.0),
+    ("minecraft:panda", 776, (0.65, 0.625, 0.28125), (0.5625, 0.0), 0.0),
+    ("minecraft:pig", 776, (0.45, 0.45, 0.40625), (0.5, 0.0), 0.0),
+    ("minecraft:piglin", 0, (0.3, 0.975, 0.97), (1.006250023841858, 0.0), 0.3499999940395355),
+    ("minecraft:piglin", 775, (0.49, 0.99, 0.78), (0.9900000095367432, 0.0), 0.1875),
+    ("minecraft:piglin", 776, (0.49, 0.98, 0.78), (0.9800000190734863, 0.0), 0.1875),
+    ("minecraft:polar_bear", 776, (0.7, 0.7, 0.34375), (0.625, 0.0), 0.0),
+    ("minecraft:rabbit", 775, (0.24, 0.4, 0.39), (0.4000000059604645, 0.0), 0.0),
+    ("minecraft:sheep", 776, (0.45, 0.65, 0.65625), (0.5625, 0.0), 0.0),
+    ("minecraft:skeleton_horse", 0, (0.6982422, 0.8, 0.76), (0.784375011920929, 0.0), 0.0),
+    ("minecraft:skeleton_horse", 775, (0.97753906, 1.12, 1.064), (0.9450000005960462, 0.0), 0.0),
+    ("minecraft:squid", 775, (0.5, 0.63, 0.37), (0.6299999952316284, 0.0), 0.0),
+    ("minecraft:squid", 776, (0.5, 0.5, 0.37), (0.5, 0.0), 0.0),
+    ("minecraft:strider", 776, (0.45, 0.85, 0.4375), (0.65625, 0.0), 0.0),
+    ("minecraft:trader_llama", 0, (0.45, 0.935, 0.88825), (0.5287500023841858, -0.15000000596046448), 0.0),
+    ("minecraft:trader_llama", 775, (0.45, 0.935, 0.88825), (0.8100000023841858, -0.15000000596046448), 0.0),
+    ("minecraft:turtle", 0, (0.36, 0.120000005, 0.102000006), (0.120000006556511, -0.07500000298023224), 0.0),
+    ("minecraft:villager", 775, (0.49, 0.99, 0.63), (0.9900000095367432, 0.0), 0.0),
+    ("minecraft:villager", 776, (0.49, 0.98, 0.63), (0.9800000190734863, 0.0), 0.0),
+    ("minecraft:wolf", 776, (0.3, 0.425, 0.34375), (0.4375, 0.0), 0.0),
+    ("minecraft:zoglin", 776, (0.75, 0.85, 0.625), (0.875, 0.0), 0.0),
+    ("minecraft:zombie", 0, (0.3, 0.975, 0.93), (1.006250023841858, 0.0), 0.3499999940395355),
+    ("minecraft:zombie", 775, (0.49, 0.99, 0.775), (0.9900000095367432, 0.0), 0.1875),
+    ("minecraft:zombie", 776, (0.49, 0.98, 0.775), (0.9800000190734863, 0.0), 0.1875),
+    ("minecraft:zombie_horse", 0, (0.6982422, 0.8, 0.76), (0.784375011920929, 0.0), 0.0),
+    ("minecraft:zombie_horse", 775, (0.97753906, 1.12, 1.064), (0.9450000005960462, 0.0), 0.0),
+    ("minecraft:zombie_villager", 0, (0.3, 0.975, 0.93), (1.006250023841858, 0.0), 0.3499999940395355),
+    ("minecraft:zombie_villager", 775, (0.49, 0.99, 0.67), (0.9900000095367432, 0.0), 0.125),
+    ("minecraft:zombie_villager", 776, (0.49, 0.98, 0.67), (0.9800000190734863, 0.0), 0.125),
+    ("minecraft:zombified_piglin", 0, (0.3, 0.975, 0.97), (1.0, 0.0), 0.3499999940395355),
+    ("minecraft:zombified_piglin", 775, (0.49, 0.99, 0.78), (0.9900000095367432, 0.0), 0.1875),
+    ("minecraft:zombified_piglin", 776, (0.49, 0.98, 0.78), (0.9800000190734863, 0.0), 0.1875),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +489,11 @@ mod tests {
     fn sizes_are_sorted_for_lookup() {
         assert!(SIZES.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(EYE_HEIGHTS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(
+            BABIES
+                .windows(2)
+                .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
+        );
     }
 
     #[test]
@@ -361,6 +521,42 @@ mod tests {
                 width: 1.375,
                 height: 0.5625
             }
+        );
+    }
+
+    /// The size a mob has depends on the version, and most of all a baby's.
+    #[test]
+    fn every_version_has_its_own_sizes() {
+        let size = |kind, protocol| {
+            let size = EntityDimensions::at(kind, protocol);
+            (size.width, size.height)
+        };
+        assert_eq!(size(EntityKind::Rabbit, 774), (0.4, 0.5));
+        assert_eq!(size(EntityKind::Rabbit, 775), (0.49, 0.6));
+        assert_eq!(size(EntityKind::Bee, 775), (0.7, 0.6));
+        assert_eq!(size(EntityKind::Bee, 776), (0.55, 0.5));
+
+        let baby = |kind, protocol| BabyDimensions::at(kind, protocol);
+        let zombie = |protocol| baby(EntityKind::Zombie, protocol).unwrap();
+        assert_eq!(zombie(774).size.width, 0.3);
+        assert_eq!(
+            (zombie(774).sits, zombie(777).sits),
+            (0.7_f32 as f64 * 0.5, 0.1875)
+        );
+        assert_eq!(zombie(775).size.height, 0.99);
+        assert_eq!(zombie(777).size.height, 0.98);
+        // The grown pig at half its size until it got its own.
+        assert_eq!(baby(EntityKind::Pig, 775), None);
+        assert_eq!(baby(EntityKind::Pig, 777).unwrap().carries, (0.5, 0.0));
+        let camel = |protocol| {
+            (
+                baby_scale_at(EntityKind::Camel, protocol),
+                baby(EntityKind::Camel, protocol).is_some(),
+            )
+        };
+        assert_eq!(
+            [camel(774), camel(775), camel(776)],
+            [(0.45, false), (0.6, false), (0.6, true)]
         );
     }
 }

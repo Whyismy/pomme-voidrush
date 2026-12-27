@@ -130,7 +130,12 @@ pub fn tick(
     let (mut forward, mut strafe) = movement_input(
         input,
         moving_slowly.then_some(sneaking_speed),
-        use_speed_multiplier,
+        // What a rider uses doesn't slow what they ride.
+        if is_passenger {
+            1.0
+        } else {
+            use_speed_multiplier
+        },
     );
     let forward_pressed = has_forward_impulse(input);
     // 26.3 leaves a passenger where its vehicle has it.
@@ -2387,6 +2392,7 @@ mod tests {
     use winit::keyboard::KeyCode;
 
     use super::*;
+    use crate::physics::aabb::{Axis, clip_shape};
 
     fn speed_with_sprint(base: f64, sprinting: bool) -> f32 {
         (base
@@ -2548,7 +2554,7 @@ mod tests {
         );
 
         assert_eq!(player.max.z, block.min.z);
-        assert_eq!(block.clip_z_collide(&player, 0.1), 0.0);
+        assert_eq!(clip_shape(&[block], &player, 0.1, Axis::Z), 0.0);
     }
 
     #[test]
@@ -3049,6 +3055,36 @@ mod tests {
             None,
         );
         assert!(!shifted.movement_crouching);
+    }
+
+    /// `LocalPlayer.modifyInput`: a shield held up slows who walks, but no
+    /// mount.
+    #[test]
+    fn a_rider_is_not_slowed_by_what_they_use() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let mut input = InputState::released();
+        input.set_key_pressed_for_test(KeyCode::KeyW, true);
+        let pull = |vehicle| {
+            let mut player = LocalPlayer::new();
+            player.position = dvec3(8.5, 64.0, 8.5).into();
+            let world = CollisionWorld::new(&chunks, BlockStateTable::native());
+            tick(
+                &mut player,
+                &input,
+                world,
+                &BlockTags::default(),
+                0.2,
+                true,
+                vehicle,
+            );
+            player.move_forward
+        };
+        let vehicle = Vehicle {
+            jumpable: true,
+            can_sprint: false,
+        };
+        assert_eq!(pull(Some(vehicle)), INPUT_DAMPING);
+        assert_eq!(pull(None), INPUT_DAMPING * 0.2);
     }
 
     #[test]

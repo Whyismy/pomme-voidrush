@@ -432,6 +432,7 @@ pub fn tick(
         (boat.position, boat.y_rot, boat.x_rot) = (now.position, now.y_rot, now.x_rot);
     };
     let mut body = drive.body(boat.position, boat.velocity);
+    body.driven = rowed;
     // From 26.3 on (`Entity.commonTick`) before anything else in the tick.
     let glides_first = session_protocol() >= PROTOCOL_26_3;
     if glides_first {

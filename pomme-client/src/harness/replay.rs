@@ -38,6 +38,8 @@ struct Replay {
     line: Option<String>,
     /// Whether the loading screen, which ticks in its own time, is over.
     in_game: bool,
+    /// Whether the level has come in that the server sent the player to.
+    level_ready: bool,
     /// When the client began to wait for the next line.
     waiting: Option<Instant>,
     /// Where everyone was at the end of every tick.
@@ -58,6 +60,7 @@ impl Replay {
             out: folder,
             line: None,
             in_game: false,
+            level_ready: false,
             waiting: None,
         })
     }
@@ -71,6 +74,16 @@ fn fail(reason: &str) -> ! {
 /// Whether a session is being played back.
 pub fn on() -> bool {
     REPLAY.with_borrow(Option::is_some)
+}
+
+/// Whether the level the server sent the player to has yet to come in: that
+/// takes its time, so the session says when vanilla had it.
+pub fn waits_for_level() -> bool {
+    REPLAY.with_borrow_mut(|replay| {
+        replay
+            .as_mut()
+            .is_some_and(|replay| replay.in_game && !std::mem::take(&mut replay.level_ready))
+    })
 }
 
 /// The next thing the server said before the script's next line.
@@ -129,7 +142,19 @@ pub fn before_tick(
             trace::begin(connection, out.join(format!("{text}.txt")));
             Ok(())
         }
-        "E" => trace::end(core, connection),
+        "E" => trace::end(core, connection, game),
+        // The level has come in, as the next tick finds out.
+        "J" => {
+            if let Some(load) = &mut game.level_load {
+                load.finish(Instant::now());
+            }
+            REPLAY.with_borrow_mut(|replay| {
+                if let Some(replay) = replay {
+                    replay.level_ready = true;
+                }
+            });
+            Ok(())
+        }
         // A frame, in which the mouse turns whoever sits in a boat, if by
         // nothing.
         "F" => {

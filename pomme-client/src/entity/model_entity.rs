@@ -262,7 +262,7 @@ impl Guided for ModelEntity {
 
     fn gait(&self) -> Gait {
         if is_vehicle(self.kind) {
-            Gait::Even
+            Gait::even()
         } else {
             Gait::Jump
         }
@@ -601,12 +601,12 @@ impl ModelEntityStore {
         }
     }
 
-    /// Where `rider` rides vehicle `id`
-    /// (`Entity.getPassengerRidingPosition`): in the middle, but in a
+    /// Where `rider`, a mob of the kind `mob` or the player, rides vehicle
+    /// `id` (`Entity.getPassengerRidingPosition`): in the middle, but in a
     /// boat (`AbstractBoat.getPassengerAttachmentPoint`), where two sit
     /// fore and aft, an animal a little further forward, and a chest
     /// boat's one rider sits forward of its chest.
-    pub fn seat(&self, id: i32, rider: i32, animal: bool) -> Option<DVec3> {
+    pub fn seat(&self, id: i32, rider: i32, mob: Option<EntityKind>) -> Option<DVec3> {
         let vehicle = self.entities.get(&id)?;
         if !is_vehicle(vehicle.kind) {
             return None;
@@ -618,12 +618,25 @@ impl ModelEntityStore {
                 } else {
                     -0.6
                 };
-                if animal { seat + 0.2 } else { seat }
+                if mob.is_some_and(super::is_animal) {
+                    seat + 0.2
+                } else {
+                    seat
+                }
             }
             Some((_, true, _)) => 0.15_f32,
             _ => 0.0,
         };
-        let seat = DVec3::new(0.0, passenger_attachment(vehicle.kind), f64::from(forward));
+        let up = match mob {
+            // `AbstractMinecart.LOWERED_PASSENGER_ATTACHMENT`.
+            Some(EntityKind::Villager | EntityKind::WanderingTrader)
+                if boat(vehicle.kind).is_none() =>
+            {
+                0.0
+            }
+            _ => passenger_attachment(vehicle.kind),
+        };
+        let seat = DVec3::new(0.0, up, f64::from(forward));
         Some(*vehicle.position + crate::physics::vehicle::turned(seat, vehicle.y_rot))
     }
 
@@ -846,7 +859,7 @@ mod tests {
         let boat = &store.entities[&1];
         assert!((boat.position.x - 3.0).abs() < 1e-9 && (boat.y_rot + 90.0).abs() < 1e-4);
         assert_eq!(
-            store.seat(1, 7, false),
+            store.seat(1, 7, None),
             Some(DVec3::new(boat.position.x, 64.1875, 0.0))
         );
         // Hit, it tips: ten ticks of wobble, the first of them gone by the
@@ -876,8 +889,8 @@ mod tests {
         // boat faces west here, so forward is along -x... east is +x).
         store.set_passengers(1, &[7, 8]);
         let (rower, other) = (
-            store.seat(1, 7, false).unwrap(),
-            store.seat(1, 8, true).unwrap(),
+            store.seat(1, 7, None).unwrap(),
+            store.seat(1, 8, Some(EntityKind::Cow)).unwrap(),
         );
         let boat = &store.entities[&1];
         let bow = DVec3::new(
@@ -938,6 +951,19 @@ mod tests {
         assert!(ahead.z > 1.0 && ahead.y > 64.0625);
         let behind = pos_on_rail_offset(&rails, DVec3::new(0.5, 64.0, 0.9), -0.3).unwrap();
         assert!((behind - DVec3::new(0.5, 64.0625, 0.6)).length() < 1e-9);
+    }
+
+    /// Villagers sit on the floor of a minecart, everybody else on its seat,
+    /// and nobody lower than another in a boat.
+    #[test]
+    fn villagers_sit_lower_in_a_minecart() {
+        let up = |kind, mob| store_with(kind, DVec3::ZERO).seat(1, 7, mob).unwrap().y;
+        for trader in [EntityKind::Villager, EntityKind::WanderingTrader] {
+            assert_eq!(up(EntityKind::Minecart, Some(trader)), 64.0);
+            assert_eq!(up(EntityKind::OakBoat, Some(trader)), 64.1875);
+        }
+        assert_eq!(up(EntityKind::Minecart, Some(EntityKind::Pig)), 64.1875);
+        assert_eq!(up(EntityKind::Minecart, None), 64.1875);
     }
 
     fn store_with(kind: EntityKind, velocity: DVec3) -> ModelEntityStore {
@@ -1070,7 +1096,7 @@ mod tests {
         assert_eq!(store.entities[&1].bite_progress(0.0), 1.0);
 
         // Fangs aren't sat on.
-        assert!(store.seat(1, 7, false).is_none());
+        assert!(store.seat(1, 7, None).is_none());
         // Only fangs bite.
         let mut store = store_with(EntityKind::LeashKnot, DVec3::ZERO);
         assert!(store.start_bite(1).is_none());

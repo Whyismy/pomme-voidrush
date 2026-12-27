@@ -104,6 +104,7 @@ mod tests {
     use glam::dvec3;
 
     use super::*;
+    use crate::physics::aabb::{Axis, clip_shape};
     use crate::world::block::BlockStateTable;
 
     fn block(min: [f64; 3], max: [f64; 3]) -> Vec<Aabb> {
@@ -117,13 +118,12 @@ mod tests {
     /// middle at `z`, gets on its way by `by`.
     fn way(boxes: &[Aabb], z: f64, by: DVec3) -> DVec3 {
         let me = Aabb::from_center(dvec3(4.5, 64.3, z), 0.1, 0.1);
-        boxes.iter().fold(by, |by, b| {
-            dvec3(
-                b.clip_x_collide(&me, by.x),
-                b.clip_y_collide(&me, by.y),
-                b.clip_z_collide(&me, by.z),
-            )
-        })
+        let clip = |by, axis| clip_shape(boxes, &me, by, axis);
+        dvec3(
+            clip(by.x, Axis::X),
+            clip(by.y, Axis::Y),
+            clip(by.z, Axis::Z),
+        )
     }
 
     /// An extended piston's base is cut in quarters along it, soul sand in

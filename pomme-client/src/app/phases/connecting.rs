@@ -64,10 +64,11 @@ pub fn update_connecting(
         // included; the load gate waits on the light this applies.
         game.update_light();
 
-        // Vanilla keeps ticking behind the loading screen: the tracker advances
-        // and every tick is still marked with `client_tick_end`, while
-        // `LocalPlayer.tick` stays parked. Those ticks need a level, which
-        // arrives with the login that also starts the tracker.
+        // Vanilla keeps ticking behind the loading screen: the tracker
+        // advances, so does whatever the player joined on, and every tick is
+        // still marked with `client_tick_end`, while `LocalPlayer.tick` stays
+        // parked. Those ticks need a level, which arrives with the login that
+        // also starts the tracker.
         if game.level_load.is_some() {
             core.tick_accumulator += dt;
             while core.tick_accumulator >= TICK_RATE {
@@ -79,6 +80,7 @@ pub fn update_connecting(
                     // unspent so it plays out there.
                     return ConnectingUpdateResult::JoinGame;
                 }
+                core.tick_physics(&mut gfx.renderer, connection, game);
                 AppCore::send_client_tick_end(connection);
                 core.tick_accumulator -= TICK_RATE;
             }

@@ -106,6 +106,8 @@ pub struct Body {
     pub hull: Option<Hull>,
     /// `AbstractBoat.lastYd`.
     pub last_yd: f64,
+    /// How far each piston moved it, and how high it then was.
+    pub pushes: Vec<(DVec3, f64)>,
     /// Where the tick began (`oldPosition`).
     old_position: DVec3,
     movements: Vec<Movement>,
@@ -144,7 +146,8 @@ impl Pushed for Body {
         let from = self.position;
         if delta != DVec3::ZERO {
             self.let_loose();
-            self.move_by(place, delta);
+            let moved = self.move_by(place, delta);
+            self.pushes.push((moved, self.position.y));
         }
         // `moveEntityByPiston` has the blocks act on it at once.
         self.movements.clear();
@@ -235,6 +238,13 @@ fn landing_lift(
     bounciness.max(f64::from(if living { block } else { block * 0.8 }))
 }
 
+/// Whether a bubble column has a say in how fast a body goes, `driven` by this
+/// client or not: from 26.3 on (`Entity.handleOnInsideBubbleColumn`) not for
+/// what the server moves.
+fn column_moves(driven: bool, protocol: i32) -> bool {
+    driven || protocol < PROTOCOL_26_3
+}
+
 /// The cells a box spans along one axis, as vanilla's `floor(min)..ceil(max)`.
 pub(super) fn cells(min: f64, max: f64) -> std::ops::Range<i32> {
     min.floor() as i32..max.ceil() as i32
@@ -294,6 +304,7 @@ impl Body {
             driven: true,
             hull: None,
             last_yd: 0.0,
+            pushes: Vec::new(),
             old_position: position,
             movements: Vec::new(),
         }
@@ -660,11 +671,8 @@ impl Body {
     /// `Entity.move`, by the body's own speed.
     pub fn move_by_speed(&mut self, place: Place<'_>) {
         let (wanted, stuck) = (self.velocity, self.contact.stuck);
-        if self.let_loose() {
-            self.move_by(place, wanted * stuck);
-        } else {
-            self.move_by(place, wanted);
-        }
+        let held = self.let_loose();
+        self.move_by(place, if held { wanted * stuck } else { wanted });
     }
 
     /// Ends the hold of what the body is stuck in, which stops it; whether
@@ -678,8 +686,8 @@ impl Body {
         held
     }
 
-    /// The rest of `Entity.move`, by `wanted`.
-    fn move_by(&mut self, place: Place<'_>, wanted: DVec3) {
+    /// The rest of `Entity.move`, by `wanted`: how far it got.
+    fn move_by(&mut self, place: Place<'_>, wanted: DVec3) -> DVec3 {
         let world = place.world;
         let aabb = self.aabb();
         let mut others = world.entities.to_vec();
@@ -698,8 +706,8 @@ impl Body {
             self.on_ground,
             &self.collision_context(),
         );
+        let from = self.position;
         if move_counts(wanted, moved) {
-            let from = self.position;
             self.position += moved;
             self.movements.push((from, self.position, Some(wanted)));
         }
@@ -717,6 +725,7 @@ impl Body {
         let factor = f64::from(self.speed_factor(world));
         self.velocity.x *= factor;
         self.velocity.z *= factor;
+        self.position - from
     }
 
     /// `Entity.isFree` a step of `offset` away: no blocks, no fluid.
@@ -809,7 +818,7 @@ impl Body {
                 let down = data.properties().get("drag") == Some("true");
                 // `AbstractBoat.onAboveBubbleColumn` only shakes a boat on
                 // top of one: the server has it launched or pulled under.
-                if living || !open {
+                if (living || !open) && column_moves(self.driven, session_protocol()) {
                     self.velocity.y = bubble_column_speed(self.velocity.y, down, open);
                 }
                 if !open {
@@ -895,6 +904,42 @@ mod tests {
         // What lies still is nudged harder than slow lava would.
         let nudge = current_push(flow, 2, LAVA_CURRENT, true, PROTOCOL_26_3);
         assert!((nudge.x - 0.0045).abs() < 1.0e-12);
+    }
+
+    /// A column lifts what is in it, which forgets how far it fell. What the
+    /// server moves it leaves alone from 26.3 on.
+    #[test]
+    fn a_column_lifts_what_is_moved_here() {
+        let chunks = crate::world::chunk::ChunkStore::with_origin_chunk();
+        let table = BlockStateTable::native();
+        let column = table.find_state("bubble_column", &[("drag", "false")]);
+        for y in 60..63 {
+            chunks.set_block_state(8, y, 8, column, table);
+        }
+        let traits = Traits {
+            falls: Falls::Boat,
+            step: 0.0,
+            drifts: true,
+            efficiency: 0.0,
+            weaving: false,
+            stands_on_lava: false,
+            gravity: 0.04,
+            slow_falling: false,
+            air_drag: 1.0,
+            bounciness: 0.0,
+        };
+        let dims = EntityDimensions {
+            width: 0.9,
+            height: 0.5,
+        };
+        let at = DVec3::new(8.5, 60.2, 8.5);
+        let mut body = Body::new(at, DVec3::ZERO, false, dims, traits, Contact::default());
+        body.contact.fall_distance = 3.0;
+        body.apply_block_effects(CollisionWorld::new(&chunks, table));
+        assert_eq!((body.velocity.y, body.contact.fall_distance), (0.06, 0.0));
+
+        assert!(column_moves(true, PROTOCOL_26_3) && !column_moves(false, PROTOCOL_26_3));
+        assert!(column_moves(false, PROTOCOL_26_2));
     }
 
     /// Slime throws all of a fall back at a horse and four fifths at a boat,

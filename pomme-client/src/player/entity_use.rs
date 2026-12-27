@@ -100,6 +100,8 @@ pub struct Click<'a> {
 pub struct Ties {
     /// `Entity.isVehicle`: someone rides it.
     pub ridden: bool,
+    /// It can't seat the player and says so, as a camel does from 26.3 on.
+    pub refuses: bool,
     pub leash: Leash,
     /// Something is leashed to it.
     pub holds_leash: bool,
@@ -461,7 +463,17 @@ fn mob_interact(click: &Click, mob: &LivingEntity, ties: Ties) -> UseResult {
             if click.sneaking && !baby {
                 return SUCCESS;
             }
-            first([item_on_living(click, mob)], || CONSUME)
+            let food = click.in_tag(match kind {
+                K::Camel => "camel_food",
+                _ => "camel_husk_food",
+            });
+            first([item_on_living(click, mob)], || {
+                if ties.refuses && !food {
+                    UseResult::Fail
+                } else {
+                    CONSUME
+                }
+            })
         }
         K::SkeletonHorse if !tame => UseResult::Pass,
         K::Horse
@@ -562,6 +574,42 @@ fn mob_interact(click: &Click, mob: &LivingEntity, ties: Ties) -> UseResult {
     }
 }
 
+/// Whether the click has the player get on by `AbstractHorse.doPlayerRide`,
+/// which puts a rearing mount's hooves down before the server has a say. Not
+/// asked of camels and llamas: they never rear.
+pub fn mounts(click: &Click, mob: &LivingEntity, ties: Ties) -> bool {
+    use EntityKind as K;
+    let kind = mob.entity_type;
+    let opens = mob.is_tame && click.sneaking;
+    if !crate::entity::is_equine(&kind)
+        || mob.is_baby
+        || ties.ridden
+        || opens
+        || kind == K::SkeletonHorse && !mob.is_tame
+    {
+        return false;
+    }
+    if click.stack.is_none() {
+        return true;
+    }
+    // Food, what angers an untamed one, a chest and what it can wear all come
+    // first.
+    let food = kind != K::SkeletonHorse
+        && click.in_tag(match kind {
+            K::ZombieHorse => "zombie_horse_food",
+            _ => "horse_food",
+        });
+    let chested = matches!(kind, K::Donkey | K::Mule);
+    let armor = click
+        .equippable()
+        .is_some_and(|equippable| equippable.slot == EquipmentSlot::Body && fits(&equippable, mob));
+    !food
+        && mob.is_tame
+        && !(chested && !mob.has_chest && click.holds("chest"))
+        && item_on_living(click, mob) == UseResult::Pass
+        && !(armor && !worn(mob, EquipmentSlot::Body))
+}
+
 /// `Horse.mobInteract`, `AbstractChestedHorse.mobInteract` and the
 /// `AbstractHorse.mobInteract` under them.
 fn horse(click: &Click, mob: &LivingEntity, ties: Ties) -> UseResult {
@@ -624,4 +672,89 @@ fn wolf(click: &Click, mob: &LivingEntity, owner: bool, hurt: bool) -> UseResult
     first([animal(mob, food)], || {
         if owner { SUCCESS } else { UseResult::Pass }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_registry::builtin::ItemKind;
+
+    use super::*;
+    use crate::entity::components::{LookDirection, Position};
+
+    fn mob(kind: EntityKind) -> LivingEntity {
+        let mut mob = LivingEntity::new(
+            kind,
+            Position::new(0.5, 80.0, 0.5),
+            LookDirection::default(),
+            Uuid::nil(),
+        );
+        mob.is_tame = true;
+        mob
+    }
+
+    fn click<'a>(tags: &'a ItemTags, stack: Option<&'a ItemStackData>) -> Click<'a> {
+        Click {
+            tags,
+            stack,
+            main_hand: true,
+            sneaking: false,
+            game_master: false,
+            player: Uuid::nil(),
+        }
+    }
+
+    /// Whoever climbs a horse calms it at once; feeding it, looking into its
+    /// bags or sharing it doesn't.
+    #[test]
+    fn getting_on_a_horse_is_told_from_other_clicks() {
+        let tags = ItemTags::default();
+        let bare = click(&tags, None);
+        let horse = mob(EntityKind::Horse);
+        assert!(mounts(&bare, &horse, Ties::default()));
+        let stone = ItemStackData::new(ItemKind::Stone, 1);
+        assert!(mounts(&click(&tags, Some(&stone)), &horse, Ties::default()));
+
+        let sneaking = Click {
+            sneaking: true,
+            ..click(&tags, None)
+        };
+        assert!(!mounts(&sneaking, &horse, Ties::default()));
+        let ridden = Ties {
+            ridden: true,
+            ..Ties::default()
+        };
+        assert!(!mounts(&bare, &horse, ridden));
+        let chest = ItemStackData::new(ItemKind::Chest, 1);
+        let chest = click(&tags, Some(&chest));
+        assert!(mounts(&chest, &horse, Ties::default()));
+        assert!(!mounts(&chest, &mob(EntityKind::Donkey), Ties::default()));
+        assert!(!mounts(&bare, &mob(EntityKind::Pig), Ties::default()));
+
+        // An untamed one lets a bare hand on, but anything held angers it.
+        let mut wild = mob(EntityKind::Horse);
+        wild.is_tame = false;
+        assert!(mounts(&bare, &wild, Ties::default()));
+        assert!(!mounts(&click(&tags, Some(&stone)), &wild, Ties::default()));
+    }
+
+    /// The click on a camel without room is over up to 26.2; from 26.3 on the
+    /// item in hand has its turn.
+    #[test]
+    fn a_full_camel_leaves_the_click_to_the_item() {
+        let tags = ItemTags::default();
+        let camel = mob(EntityKind::Camel);
+        let full = Ties {
+            ridden: true,
+            ..Ties::default()
+        };
+        assert_eq!(mob_interact(&click(&tags, None), &camel, full), CONSUME);
+        let refused = Ties {
+            refuses: true,
+            ..full
+        };
+        assert_eq!(
+            mob_interact(&click(&tags, None), &camel, refused),
+            UseResult::Fail
+        );
+    }
 }

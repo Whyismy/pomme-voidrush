@@ -550,6 +550,11 @@ impl LocalPlayer {
         self.scale = 1.0;
         self.sleep_counter = 0;
         self.on_ground = false;
+        (self.move_forward, self.move_strafe) = (0.0, 0.0);
+        self.boat = None;
+        (self.in_lava, self.eyes_in_lava, self.lava_height) = (false, false, 0.0);
+        self.was_in_powder_snow = false;
+        self.wanted_move = None;
 
         if keep_entity_data {
             // SynchedEntityData copied by vanilla includes these Pomme-modeled
@@ -573,7 +578,7 @@ impl LocalPlayer {
             self.velocity = Velocity::default();
             self.look_dir = LookDirection::new(-180.0, 0.0);
             self.prev_look_dir = self.look_dir;
-            self.sprinting = false;
+            self.sync_shared_flags(0);
             self.crouching = false;
             self.air_supply = MAX_AIR_SUPPLY;
             self.sleeping_pos = None;
@@ -590,6 +595,16 @@ impl LocalPlayer {
         self.swimming = flags & 0x10 != 0;
         self.glowing = crate::entity::shared_flags_glowing(flags);
         self.invisible = crate::entity::shared_flags_invisible(flags);
+    }
+
+    /// The pose the server has the player in (`Entity.DATA_POSE`), which they
+    /// keep to the end of their next tick (`Player.updatePlayerPose`). It comes
+    /// late, so they may crawl that tick though they already walk again.
+    pub fn sync_pose(&mut self, pose: u32) {
+        self.swimming_pose = pose == 3;
+        // Gliding and the riptide's spin.
+        self.flat_pose = matches!(pose, 1 | 4);
+        self.crouching = pose == 5;
     }
 
     /// Vanilla `LivingEntity.setSprinting`: the flag, and the speed that goes
@@ -1282,6 +1297,35 @@ mod tests {
         assert_eq!(player.air_supply, MAX_AIR_SUPPLY);
         assert!(player.sleeping_pos.is_none());
         assert_eq!(player.sleep_counter, 0);
+    }
+
+    /// The server's pose stands until the next tick finds the player's own:
+    /// theirs is late, so whoever just got up may crawl a tick.
+    #[test]
+    fn the_servers_pose_is_worn() {
+        let mut player = LocalPlayer::new();
+        let worn =
+            |player: &LocalPlayer| (player.swimming_pose, player.flat_pose, player.crouching);
+        for (pose, expected) in [
+            (3, (true, false, false)),
+            (1, (false, true, false)),
+            (4, (false, true, false)),
+            (5, (false, false, true)),
+            (0, (false, false, false)),
+        ] {
+            player.sync_pose(pose);
+            assert_eq!(worn(&player), expected, "pose {pose}");
+        }
+    }
+
+    /// The new player of another level holds no keys yet, so a mount taken
+    /// along isn't driven by the old one's.
+    #[test]
+    fn a_respawn_lets_go_of_the_keys() {
+        let mut player = LocalPlayer::new();
+        (player.move_forward, player.move_strafe) = (1.0, -1.0);
+        player.reset_for_respawn(true);
+        assert_eq!((player.move_forward, player.move_strafe), (0.0, 0.0));
     }
 
     #[test]

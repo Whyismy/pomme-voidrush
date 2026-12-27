@@ -6,29 +6,34 @@
 use std::collections::HashMap;
 
 use azalea_inventory::components::EquipmentSlot;
-use azalea_registry::builtin::{EntityKind, ItemKind};
+use azalea_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use glam::DVec3;
 use pomme_protocol::entity::{PathStep, Relative};
 use pomme_protocol::wire::{encode_move_vehicle, encode_paddle_boat};
 
 use crate::app::core::{PlayerInputState, local_push_box};
-use crate::app::phases::in_game::{GameState, display_seat};
+use crate::app::phases::in_game::GameState;
 use crate::entity::components::{LookDirection, Position};
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::display::DisplayEntity;
 use crate::entity::glide::{Guided, Pose};
+use crate::entity::interaction::Interaction;
 use crate::entity::model_entity::{self, ModelEntity, ModelEntityStore};
+use crate::entity::name_tags::NameStore;
+use crate::entity::prop::Prop;
 use crate::entity::{
-    LivingEntity, entity_scale, is_abstract_horse, is_animal, living_entity_dimensions,
-    vehicle_attachment, wrap_degrees,
+    LivingEntity, is_abstract_horse, is_animal, living_entity_dimensions, vehicle_attachment,
+    vehicle_seat, wrap_degrees,
 };
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
 use crate::physics::boat::{self, Hull, RiderTurn};
 use crate::physics::collision::CollisionWorld;
+use crate::physics::geyser::Geyser;
 use crate::physics::movement::push_by_moving_piston;
 use crate::physics::ridden::{self, Ride, Rider};
 use crate::physics::vehicle::{Body, PROTOCOL_26_3, Place, turn_about};
+use crate::player::is_spectator;
 use crate::position::BlockPos;
 use crate::version::session_protocol;
 use crate::world::block::BlockStateTable;
@@ -119,13 +124,44 @@ impl Moved {
     }
 }
 
+/// What does nothing by itself.
+#[derive(Clone, Copy)]
+pub(super) struct Props<'a> {
+    pub displays: &'a HashMap<i32, DisplayEntity>,
+    pub interactions: &'a HashMap<i32, Interaction>,
+}
+
+impl<'a> Props<'a> {
+    pub fn get(self, id: i32) -> Option<&'a Prop> {
+        match self.displays.get(&id) {
+            Some(display) => Some(&display.prop),
+            None => self.interactions.get(&id).map(|it| &it.prop),
+        }
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (i32, &'a Prop)> {
+        let displays = (self.displays.iter()).map(|(id, display)| (*id, &display.prop));
+        displays.chain((self.interactions.iter()).map(|(id, it)| (*id, &it.prop)))
+    }
+
+    /// How big `id` is, which a display isn't at all.
+    fn size(self, id: i32) -> EntityDimensions {
+        let (width, height) =
+            (self.interactions.get(&id)).map_or((0.0, 0.0), |it| (it.width, it.height));
+        EntityDimensions { width, height }
+    }
+}
+
 /// Everything riders sit on beside the living.
 pub struct Carriers<'a> {
-    pub models: &'a ModelEntityStore,
-    pub displays: &'a HashMap<i32, DisplayEntity>,
-    pub positions: &'a HashMap<i32, Position>,
-    pub player: (i32, Position, f32),
-    pub game_time: i64,
+    models: &'a ModelEntityStore,
+    props: Props<'a>,
+    /// Where the server has everything, and what it is.
+    positions: &'a HashMap<i32, Position>,
+    names: &'a NameStore,
+    /// The local player's id, place and height.
+    player: (i32, DVec3, f64),
+    game_time: i64,
 }
 
 impl Carriers<'_> {
@@ -137,20 +173,31 @@ impl Carriers<'_> {
         rider: i32,
         living: &HashMap<i32, LivingEntity>,
     ) -> Option<DVec3> {
-        // A display's passenger attachment is its 0 x 0 box's top.
-        if let Some(display) = self.displays.get(&vehicle) {
-            return Some(display.position);
+        if let Some(prop) = self.props.get(vehicle) {
+            let height = f64::from(self.props.size(vehicle).height);
+            return Some(prop.at.position + DVec3::Y * height);
         }
-        let animal = living.get(&rider).is_some_and(|e| is_animal(e.entity_type));
+        let kind = living.get(&rider).map(|mob| mob.entity_type);
         if let Some(mount) = living.get(&vehicle) {
+            let animal = kind.is_some_and(is_animal);
             let riders = &mount.passengers;
             let index = riders.iter().position(|&id| id == rider).unwrap_or(0);
             let seat = ridden::seat(mount, index, riders.len(), animal, self.game_time);
             return Some(*mount.position + seat);
         }
-        self.models
-            .seat(vehicle, rider, animal)
-            .or_else(|| display_seat(vehicle, living, self.positions, self.player))
+        if let Some(seat) = self.models.seat(vehicle, rider, kind) {
+            return Some(seat);
+        }
+        let (player, at, height) = self.player;
+        if vehicle == player {
+            return Some(at + DVec3::Y * height);
+        }
+        // TODO: where an item, an arrow or whatever else flies by itself is by
+        // now, rather than where the server last had it.
+        let at = **self.positions.get(&vehicle)?;
+        let kind = self.names.entities.get(&vehicle).and_then(|it| it.kind);
+        let height = kind.map_or(0.0, |kind| EntityDimensions::of(kind).height);
+        Some(at + DVec3::Y * f64::from(height))
     }
 }
 
@@ -165,6 +212,7 @@ pub(super) struct Rides<'a> {
     pub hands: [Option<ItemKind>; 2],
     pub living: &'a HashMap<i32, LivingEntity>,
     pub models: &'a ModelEntityStore,
+    pub props: Props<'a>,
     pub protocol: i32,
 }
 
@@ -179,9 +227,12 @@ impl<'a> Rides<'a> {
         if id == self.player {
             return self.vehicle;
         }
-        match self.living.get(&id) {
-            Some(mob) => mob.vehicle,
-            None => self.models.entities.get(&id)?.vehicle,
+        if let Some(mob) = self.living.get(&id) {
+            return mob.vehicle;
+        }
+        match self.models.entities.get(&id) {
+            Some(entity) => entity.vehicle,
+            None => self.props.get(id)?.vehicle,
         }
     }
 
@@ -190,9 +241,10 @@ impl<'a> Rides<'a> {
         if id == self.player {
             return self.carried;
         }
-        match self.living.get(&id) {
-            Some(mob) => &mob.passengers,
-            None => self.models.passengers(id),
+        match (self.living.get(&id), self.props.get(id)) {
+            (Some(mob), _) => &mob.passengers,
+            (_, Some(prop)) => &prop.passengers,
+            _ => self.models.passengers(id),
         }
     }
 
@@ -206,7 +258,13 @@ impl<'a> Rides<'a> {
 
     /// What the player sits on, what that sits on and so on.
     fn vehicles(self) -> impl Iterator<Item = i32> + 'a {
-        std::iter::successors(self.vehicle, move |&id| self.vehicle_of(id)).take(MOST_VEHICLES)
+        self.vehicles_of(self.player)
+    }
+
+    /// The same for entity `id`.
+    pub fn vehicles_of(self, id: i32) -> impl Iterator<Item = i32> + 'a {
+        let first = self.vehicle_of(id);
+        std::iter::successors(first, move |&id| self.vehicle_of(id)).take(MOST_VEHICLES)
     }
 
     /// What player `id` has in either hand.
@@ -339,15 +397,45 @@ impl GameState {
         self.sky_state.game_time as i64
     }
 
+    pub(super) fn props(&self) -> Props<'_> {
+        Props {
+            displays: &self.display_store.displays,
+            interactions: &self.interactions.entities,
+        }
+    }
+
+    fn prop_mut(&mut self, id: i32) -> Option<&mut Prop> {
+        match self.display_store.displays.get_mut(&id) {
+            Some(display) => Some(&mut display.prop),
+            None => (self.interactions.entities.get_mut(&id)).map(|it| &mut it.prop),
+        }
+    }
+
+    pub(super) fn props_mut(&mut self) -> impl Iterator<Item = (i32, &mut Prop)> {
+        let displays = self.display_store.displays.iter_mut();
+        let interactions = self.interactions.entities.iter_mut();
+        displays
+            .map(|(id, display)| (*id, &mut display.prop))
+            .chain(interactions.map(|(id, it)| (*id, &mut it.prop)))
+    }
+
+    /// `Entity.lerpMotion`.
+    pub fn set_prop_motion(&mut self, id: i32, velocity: DVec3) {
+        if let Some(prop) = self.prop_mut(id) {
+            prop.velocity = velocity;
+        }
+    }
+
     fn carriers(&self) -> Carriers<'_> {
         Carriers {
             models: &self.model_entities,
-            displays: &self.display_store.displays,
+            props: self.props(),
             positions: &self.entity_positions,
+            names: &self.name_store,
             player: (
                 self.player.entity_id,
-                self.player.position,
-                self.player.eye_height,
+                *self.player.position,
+                self.player.height(),
             ),
             game_time: self.game_time(),
         }
@@ -362,6 +450,7 @@ impl GameState {
             hands: hands.map(|stack| stack.map(|stack| stack.kind)),
             living: &self.entity_store.living,
             models: &self.model_entities,
+            props: self.props(),
             protocol: session_protocol(),
         }
     }
@@ -370,10 +459,13 @@ impl GameState {
         if id == self.player.entity_id {
             return Some(&mut self.riding_vehicle_id);
         }
-        match self.entity_store.living.get_mut(&id) {
-            Some(mob) => Some(&mut mob.vehicle),
-            None => (self.model_entities.entities.get_mut(&id)).map(|entity| &mut entity.vehicle),
+        if self.entity_store.living.contains_key(&id) {
+            return (self.entity_store.living.get_mut(&id)).map(|mob| &mut mob.vehicle);
         }
+        if self.model_entities.entities.contains_key(&id) {
+            return (self.model_entities.entities.get_mut(&id)).map(|entity| &mut entity.vehicle);
+        }
+        self.prop_mut(id).map(|prop| &mut prop.vehicle)
     }
 
     /// `hasIndirectPassenger` of the local player.
@@ -381,21 +473,41 @@ impl GameState {
         self.rides().vehicles().any(|id| id == vehicle)
     }
 
+    /// `getRootVehicle`: whoever shares the vehicle under all others with the
+    /// player, that and the player included, if there is one.
+    pub fn on_board(&self) -> Vec<i32> {
+        let rides = self.rides();
+        let mut all = vec![rides.root_vehicle(rides.player)];
+        let mut next = 0;
+        while let Some(&id) = all.get(next) {
+            let riders = rides.riders(id).iter().filter(|rider| !all.contains(rider));
+            let riders: Vec<i32> = riders.copied().collect();
+            all.extend(riders);
+            next += 1;
+        }
+        all
+    }
+
     /// Whatever has the id `id` and glides where the server puts it.
     pub(super) fn guided(&self, id: i32) -> Option<&dyn Guided> {
-        match self.entity_store.living.get(&id) {
-            Some(mob) => Some(mob),
-            None => (self.model_entities.entities.get(&id)).map(|entity| entity as &dyn Guided),
+        if let Some(mob) = self.entity_store.living.get(&id) {
+            return Some(mob);
+        }
+        match self.model_entities.entities.get(&id) {
+            Some(entity) => Some(entity),
+            None => self.props().get(id).map(|prop| prop as &dyn Guided),
         }
     }
 
     fn guided_mut(&mut self, id: i32) -> Option<&mut dyn Guided> {
-        match self.entity_store.living.get_mut(&id) {
-            Some(mob) => Some(mob),
-            None => {
-                (self.model_entities.entities.get_mut(&id)).map(|entity| entity as &mut dyn Guided)
-            }
+        if self.entity_store.living.contains_key(&id) {
+            return (self.entity_store.living.get_mut(&id)).map(|mob| mob as &mut dyn Guided);
         }
+        if self.model_entities.entities.contains_key(&id) {
+            return (self.model_entities.entities.get_mut(&id))
+                .map(|entity| entity as &mut dyn Guided);
+        }
+        self.prop_mut(id).map(|prop| prop as &mut dyn Guided)
     }
 
     /// The player at the reins or the oars of `vehicle`, if one is.
@@ -498,6 +610,16 @@ impl GameState {
             .is_some_and(|mount| ridden::is_camel(mount.entity_type))
     }
 
+    /// `Entity.rideTick` for a player whose level has yet to come in: they go
+    /// along with their vehicle and do nothing else.
+    pub fn sit_still(&mut self) {
+        if let Some(seat) = self.riding_seat() {
+            self.player.velocity = DVec3::ZERO.into();
+            self.player.fall_distance = 0.0;
+            self.player.position = seat.into();
+        }
+    }
+
     /// `Entity.positionRider` for the local player, less their
     /// `getVehicleAttachmentPoint`.
     pub fn riding_seat(&self) -> Option<DVec3> {
@@ -506,7 +628,15 @@ impl GameState {
             self.player.entity_id,
             &self.entity_store.living,
         )?;
-        Some(seat - DVec3::Y * vehicle_attachment(EntityKind::Player))
+        // `Avatar.POSES`: somebody lying down has no seat of their own.
+        let player = &self.player;
+        let lies = player.swimming_pose || player.flat_pose || player.is_sleeping();
+        let sits = if lies {
+            0.0
+        } else {
+            vehicle_attachment(EntityKind::Player) * f64::from(player.scale)
+        };
+        Some(seat - DVec3::Y * sits)
     }
 
     /// What entity `id` bumps into that isn't a block: a boat or minecart into
@@ -641,22 +771,33 @@ impl GameState {
     /// (`Entity.positionRider`).
     pub(super) fn seat_rider(&mut self, id: i32, vehicle: i32, driven: bool) {
         let seat = self.carriers().seat(vehicle, id, &self.entity_store.living);
+        if !self.entity_store.living.contains_key(&id) {
+            let Some(seat) = seat else { return };
+            if let Some(rider) = self.model_entities.entities.get_mut(&id) {
+                rider.position = seat.into();
+            } else if let Some(prop) = self.prop_mut(id) {
+                prop.at.position = seat;
+            }
+            return;
+        }
         // `AbstractHorse.positionRider`, and a chicken's.
         let body = (self.entity_store.living.get(&vehicle))
             .filter(|mount| {
                 is_abstract_horse(mount.entity_type) || mount.entity_type == EntityKind::Chicken
             })
             .map(|mount| mount.body_y_rot_deg);
+        let across = match self.entity_store.living.get(&vehicle) {
+            Some(mount) => living_entity_dimensions(mount).width,
+            None => match self.model_entities.entities.get(&vehicle) {
+                Some(vehicle) => EntityDimensions::of(vehicle.kind).width,
+                None => self.props().size(vehicle).width,
+            },
+        };
         let Some(rider) = self.entity_store.living.get_mut(&id) else {
-            if let Some((rider, seat)) = self.model_entities.entities.get_mut(&id).zip(seat) {
-                rider.position = seat.into();
-            }
             return;
         };
         if let Some(seat) = seat {
-            let size = f64::from(rider.age_scale()) * f64::from(entity_scale(rider));
-            let height = vehicle_attachment(rider.entity_type) * size;
-            rider.position = (seat - DVec3::Y * height).into();
+            rider.position = (seat - DVec3::Y * vehicle_seat(rider, across)).into();
         }
         rider.mount.land();
         rider.body_y_rot_deg = body.unwrap_or(rider.body_y_rot_deg);
@@ -702,21 +843,73 @@ impl GameState {
                 ),
                 fast_lava: self.player.fast_lava,
             };
+            // The moving blocks let through what they push
+            // (`PistonMovingBlockEntity.NOCLIP`), and where it is gliding to.
+            let through = CollisionWorld {
+                piston_noclip: Some(piston.movement_direction()),
+                ..place.world
+            };
+            let mut pushes = Vec::new();
             let push = |body: &mut Body| {
                 body.driven = driven;
                 push_by_moving_piston(body, place, pos, piston, progress, tick);
+                pushes = std::mem::take(&mut body.pushes);
             };
             if let Some(mob) = self.entity_store.living.get_mut(&id) {
-                let from = *mob.position;
                 ridden::moved_by(mob, steered, boat, push);
-                let (at, dims) = (*mob.position, living_entity_dimensions(mob));
-                mob.glide.moved(at - from, at.y, dims, place.world);
+                let dims = living_entity_dimensions(mob);
+                for (by, y) in pushes {
+                    mob.glide.moved(by, y, dims, through);
+                }
             } else if let Some(vehicle) = self.model_entities.entities.get_mut(&id) {
-                let (from, speed) = (*vehicle.position, vehicle.velocity);
+                let (at, speed) = (*vehicle.position, vehicle.velocity);
                 let dims = EntityDimensions::of(vehicle.kind);
-                let (at, speed) = vehicle.drive.moved_by(dims, from, speed, push);
+                let (at, speed) = vehicle.drive.moved_by(dims, at, speed, push);
                 (vehicle.position, vehicle.velocity) = (at.into(), speed);
-                vehicle.glide.moved(at - from, at.y, dims, place.world);
+                for (by, y) in pushes {
+                    vehicle.glide.moved(by, y, dims, through);
+                }
+            }
+        }
+    }
+
+    /// Every geyser that erupts throws up the player, on foot, and what they
+    /// drive.
+    // TODO: items, orbs and whatever else this client moves by itself.
+    pub fn tick_geysers(&mut self) {
+        let world = CollisionWorld::new(&self.chunk_store, self.block_registry.block_state_table());
+        let border = self.world_border.bounds(1.0);
+        let geysers: Vec<Geyser> = (self.chunk_store.block_entities.iter())
+            .filter(|(_, at)| at.kind == BlockEntityKind::PotentSulfur)
+            .filter(|(pos, _)| border.contains_block(**pos))
+            .filter_map(|(pos, _)| Geyser::at(world, *pos))
+            .collect();
+        for geyser in geysers {
+            let player = &mut self.player;
+            let steady = player.flying || is_spectator(player.game_mode);
+            if self.riding_vehicle_id.is_none()
+                && !steady
+                && player.health > 0.0
+                && geyser.reach.intersects(&player.bounding_box())
+            {
+                geyser.launch(&mut player.velocity, &mut player.fall_distance);
+            }
+            let Some(root) = self.driven_root() else {
+                continue;
+            };
+            let launch = |body: &mut Body| {
+                if geyser.reach.intersects(&body.aabb()) {
+                    geyser.launch(&mut body.velocity, &mut body.contact.fall_distance);
+                }
+            };
+            if let Some(mob) = self.entity_store.living.get_mut(&root) {
+                if mob.health > 0.0 {
+                    ridden::moved_by(mob, false, None, launch);
+                }
+            } else if let Some(vehicle) = self.model_entities.entities.get_mut(&root) {
+                let dims = EntityDimensions::of(vehicle.kind);
+                let (at, speed) = (*vehicle.position, vehicle.velocity);
+                (_, vehicle.velocity) = vehicle.drive.moved_by(dims, at, speed, launch);
             }
         }
     }
@@ -726,6 +919,9 @@ impl GameState {
     pub fn board(&mut self, vehicle: i32, riders: &[i32]) {
         self.entity_store.set_passengers(vehicle, riders);
         self.model_entities.set_passengers(vehicle, riders);
+        for (id, prop) in self.props_mut() {
+            prop.board(id, vehicle, riders);
+        }
         if riders.contains(&self.player.entity_id) {
             self.player.stand_up();
         }
@@ -762,6 +958,10 @@ impl GameState {
             entity.vehicle = entity.vehicle.filter(|vehicle| !lost(vehicle));
             entity.passengers.retain(|rider| !lost(rider));
         }
+        for (_, prop) in self.props_mut() {
+            prop.vehicle = prop.vehicle.filter(|vehicle| !lost(vehicle));
+            prop.passengers.retain(|rider| !lost(rider));
+        }
         self.riding.carried.retain(|rider| !lost(rider));
         self.entity_ticks.remove(ids);
     }
@@ -777,6 +977,8 @@ impl GameState {
             mount.passengers.retain(|&id| id != rider);
         } else if let Some(entity) = self.model_entities.entities.get_mut(&vehicle) {
             entity.passengers.retain(|&id| id != rider);
+        } else if let Some(prop) = self.prop_mut(vehicle) {
+            prop.passengers.retain(|&id| id != rider);
         }
     }
 
@@ -804,9 +1006,10 @@ impl GameState {
         let Some(pose) = self.guided(id).map(|vehicle| vehicle.at()) else {
             return String::new();
         };
-        let v = match self.entity_store.living.get(&id) {
-            Some(mount) => mount.velocity,
-            None => self.model_entities.entities[&id].velocity,
+        let v = match (self.entity_store.living.get(&id), self.props().get(id)) {
+            (Some(mount), _) => mount.velocity,
+            (_, Some(prop)) => prop.velocity,
+            _ => self.model_entities.entities[&id].velocity,
         };
         let p = pose.position;
         let is = if self.riding_vehicle_id == Some(id) {
@@ -1037,6 +1240,10 @@ mod tests {
                 hands: [None; 2],
                 living,
                 models: &models,
+                props: Props {
+                    displays: &HashMap::new(),
+                    interactions: &HashMap::new(),
+                },
                 protocol,
             };
             rides.driven().collect::<Vec<_>>()

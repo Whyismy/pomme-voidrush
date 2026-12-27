@@ -10,6 +10,7 @@ use glam::DVec3;
 
 use crate::attribute::AttributeKind;
 use crate::entity::components::LookDirection;
+use crate::entity::dimensions::baby_scale;
 use crate::entity::{LivingEntity, is_abstract_horse, is_equine, wrap_degrees};
 use crate::mob_effect::ActiveMobEffects;
 use crate::physics::boat::Hull;
@@ -258,6 +259,13 @@ pub fn count_down(mount: &mut LivingEntity) {
     state.dash_cooldown = (state.dash_cooldown - 1).max(0);
 }
 
+/// The part of `AbstractHorse.doPlayerRide` the client does as well.
+pub fn calm(mount: &mut LivingEntity) {
+    mount.is_eating = false;
+    mount.is_standing = false;
+    mount.mount.stand_counter = 0;
+}
+
 /// `jumpableVehicle() != null && getJumpCooldown() == 0`: whether the
 /// mount's rider charges a jump with the jump key. The mount is known to
 /// obey them.
@@ -299,22 +307,34 @@ pub fn on_player_jump(mount: &mut LivingEntity, amount: i32) {
     state.jump_pending = jump_pending_scale(amount);
 }
 
-/// What an attribute of a mount of the kind `mount` starts with.
-fn base_value(mount: EntityKind, kind: AttributeKind) -> f64 {
-    match (kind, mount) {
-        (AttributeKind::MovementSpeed, EntityKind::Pig) => 0.25,
-        (AttributeKind::MovementSpeed, EntityKind::Strider) => f64::from(0.175_f32),
-        (AttributeKind::MovementSpeed, EntityKind::Nautilus) => 1.0,
-        (AttributeKind::MovementSpeed, EntityKind::ZombieNautilus) => f64::from(1.1_f32),
-        (AttributeKind::MovementSpeed, EntityKind::SkeletonHorse) => f64::from(0.2_f32),
-        (AttributeKind::MovementSpeed, k) if is_camel(k) => f64::from(0.09_f32),
+/// What an attribute of a mob of the kind `mob` starts with
+/// (`DefaultAttributes`): the server only tells of those it has looked at,
+/// never of the jump of a donkey nobody bred.
+fn base_value(mob: EntityKind, kind: AttributeKind) -> f64 {
+    use EntityKind::*;
+    match (kind, mob) {
+        (AttributeKind::MovementSpeed, Donkey | Mule | Llama | TraderLlama | Strider) => {
+            f64::from(0.175_f32)
+        }
+        (AttributeKind::MovementSpeed, SkeletonHorse) => f64::from(0.2_f32),
+        (AttributeKind::MovementSpeed, Camel | CamelHusk) => f64::from(0.09_f32),
+        (AttributeKind::MovementSpeed, Pig) => 0.25,
+        (AttributeKind::MovementSpeed, Nautilus) => 1.0,
+        (AttributeKind::MovementSpeed, ZombieNautilus) => f64::from(1.1_f32),
+        (AttributeKind::MovementSpeed | AttributeKind::FlyingSpeed, HappyGhast) => 0.05,
         (AttributeKind::MovementSpeed, _) => f64::from(0.225_f32),
-        (AttributeKind::JumpStrength, k) if is_equine(&k) => 0.7,
+        (AttributeKind::JumpStrength, Horse | SkeletonHorse | ZombieHorse) => 0.7,
+        (AttributeKind::JumpStrength, Donkey | Mule | Llama | TraderLlama) => 0.5,
         (AttributeKind::JumpStrength, _) => f64::from(0.42_f32),
-        (AttributeKind::StepHeight, k) if is_camel(k) => 1.5,
-        (AttributeKind::StepHeight, k) if is_equine(&k) => 1.0,
+        (AttributeKind::StepHeight, Camel | CamelHusk) => 1.5,
+        (AttributeKind::StepHeight, Creaking) => 1.0625,
+        (AttributeKind::StepHeight, ArmorStand) => 0.0,
+        (
+            AttributeKind::StepHeight,
+            Axolotl | CopperGolem | Donkey | Drowned | Enderman | Frog | Horse | IronGolem | Llama
+            | Mule | Ravager | SkeletonHorse | TraderLlama | Turtle | ZombieHorse,
+        ) => 1.0,
         (AttributeKind::StepHeight, _) => 0.6,
-        (AttributeKind::FlyingSpeed, _) => 0.05,
         (AttributeKind::Gravity, _) => 0.08,
         (AttributeKind::FrictionModifier | AttributeKind::AirDragModifier, _) => 1.0,
         _ => 0.0,
@@ -344,7 +364,7 @@ fn traits(mount: &LivingEntity, steered: bool) -> Traits {
         },
         // `LivingEntity.maxUpStep`.
         step: if steered { step.max(1.0) } else { step },
-        drifts: !is_nautilus(kind),
+        drifts: drifts(mount),
         efficiency: attribute(mount, AttributeKind::MovementEfficiency) as f32,
         weaving: mount.mount.effects.has("weaving"),
         stands_on_lava: kind == EntityKind::Strider,
@@ -356,6 +376,27 @@ fn traits(mount: &LivingEntity, steered: bool) -> Traits {
         slow_falling: mount.mount.effects.has("slow_falling"),
         air_drag: friction_under(mount, 0.98, AttributeKind::AirDragModifier),
         bounciness: attribute(mount, AttributeKind::Bounciness),
+    }
+}
+
+/// `Entity.isPushedByFluid`: whoever is at home in the water isn't.
+fn drifts(mob: &LivingEntity) -> bool {
+    match mob.entity_type {
+        EntityKind::Drowned => !mob.is_swimming,
+        EntityKind::Axolotl
+        | EntityKind::Cod
+        | EntityKind::Dolphin
+        | EntityKind::Frog
+        | EntityKind::GlowSquid
+        | EntityKind::Nautilus
+        | EntityKind::Pufferfish
+        | EntityKind::Salmon
+        | EntityKind::Squid
+        | EntityKind::Tadpole
+        | EntityKind::TropicalFish
+        | EntityKind::Turtle
+        | EntityKind::ZombieNautilus => false,
+        _ => true,
     }
 }
 
@@ -939,13 +980,15 @@ pub fn seat(
 ) -> DVec3 {
     let kind = mount.entity_type;
     let y_rot = mount.look_dir.y_rot_deg();
-    let size = crate::entity::entity_scale(mount) * if mount.is_baby { 0.5 } else { 1.0 };
+    let age = if mount.is_baby { baby_scale(kind) } else { 1.0 };
+    let scale = crate::entity::entity_scale(mount);
+    let size = scale * age;
     let on_top = crate::entity::passenger_attachment(mount);
     let point = match kind {
         EntityKind::HappyGhast => {
             // Its four seats, the last for whoever is over.
             let (x, z) = [(0.0, 1.7), (-1.7, 0.0), (0.0, -1.7), (1.7, 0.0)][index.min(3)];
-            on_top + DVec3::new(x * f64::from(size), 0.0, z * f64::from(size))
+            on_top + DVec3::new(x, 0.0, z) * f64::from(age) * f64::from(scale)
         }
         k if is_camel(k) => {
             let mut ahead = if riders > 1 && index > 0 {
@@ -1054,6 +1097,31 @@ mod tests {
         );
         mount.set_equipment(EquipmentSlot::Saddle, ItemStack::new(ItemKind::Saddle, 1));
         mount
+    }
+
+    /// What the server never tells of a mount it hasn't changed.
+    #[test]
+    fn a_donkey_isnt_a_horse_by_default() {
+        let value = |mob, kind| attribute(&mount(mob), kind);
+        use AttributeKind::*;
+        assert_eq!(value(EntityKind::Horse, JumpStrength), 0.7);
+        assert_eq!(value(EntityKind::Donkey, JumpStrength), 0.5);
+        assert_eq!(value(EntityKind::Mule, MovementSpeed), f64::from(0.175_f32));
+        assert_eq!(value(EntityKind::Camel, StepHeight), 1.5);
+        assert_eq!(value(EntityKind::Donkey, StepHeight), 1.0);
+        assert_eq!(value(EntityKind::Pig, StepHeight), 0.6);
+    }
+
+    /// Whoever climbs a rearing horse has it on its feet at once, not when
+    /// its time is up.
+    #[test]
+    fn climbing_a_rearing_horse_calms_it() {
+        let mut horse = mount(EntityKind::Horse);
+        on_player_jump(&mut horse, 100);
+        assert!(horse.is_standing && horse.mount.stand_counter > 0);
+        calm(&mut horse);
+        assert!(!horse.is_standing);
+        assert_eq!(horse.mount.stand_counter, 0);
     }
 
     /// A tick in empty air at `game_time` under `rider`'s hand, which is this

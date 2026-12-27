@@ -66,8 +66,8 @@ session is one of
 - `L`, `C` and `G` with a packet the client got during login, configuration or
   play, in hex;
 - `T`, a tick of the client's, `A` and what the script did in it, `B` and `E`
-  with a scenario's name before and after it, `J` once the loading screen is
-  gone and `Z` at the end;
+  with a scenario's name before and after it, `J` when a level has come in, as
+  the tick after it finds, and `Z` at the end;
 - `F`, a frame drawn while the player sat in a boat: the mouse turns them in
   each, if by nothing, and keeps them within the boat's reach;
 - `S` and `e`, where the player and everybody else were after that tick, and
@@ -80,7 +80,13 @@ Scripts written by hand only ask about the rules one thought of. `wild.py
 <folder> 3` writes three random rides for each mount: rough ground with
 pistons, slime and water in it, every key at any time, and a server that
 teleports the mount, slows it or takes the player off it. Recorded in one
-session and played back they find what was forgotten.
+session and played back they find what was forgotten. From the fourth ride of a
+mount on they are rougher, with mobs that walk by themselves, blows and mounts
+that die, and from the sixth on the player clicks about with things in hand.
+
+`odd.py <folder>` writes the rides nobody thinks of: a mount's inventory opened
+on the way, a portal, seats on everything that has one, mounts of every size
+and geysers.
 
 ## The one deliberate difference
 

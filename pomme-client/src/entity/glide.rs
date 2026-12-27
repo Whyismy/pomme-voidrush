@@ -110,8 +110,9 @@ pub enum Gait {
     /// `InterpolationHandler.NO_OP`: it is there at once.
     Jump,
     /// `LinearInterpolationHandler`, and before 26.3 everyone's: each tick an
-    /// even share of what is left.
-    Even,
+    /// even share of what is left, for so many ticks. With none it is there at
+    /// once, and was a tick ago.
+    Even(i32),
     /// `SteppedInterpolationHandler`: one place after another, each as many
     /// ticks from the last as the server took, or else as many as it lets
     /// pass between two moves (`EntityType.updateInterval`).
@@ -124,10 +125,15 @@ impl Gait {
         Self::of_living_in(kind, session_protocol())
     }
 
+    /// That of what has a `LinearInterpolationHandler` as it comes.
+    pub fn even() -> Self {
+        Self::Even(GLIDE_STEPS)
+    }
+
     fn of_living_in(kind: EntityKind, protocol: i32) -> Self {
         match kind {
             EntityKind::Shulker => Self::Jump,
-            _ if protocol < PROTOCOL_26_3 => Self::Even,
+            _ if protocol < PROTOCOL_26_3 => Self::even(),
             EntityKind::Allay | EntityKind::Mannequin | EntityKind::Player => Self::Stops(2),
             _ => Self::Stops(3),
         }
@@ -139,6 +145,8 @@ impl Gait {
 enum Way {
     /// It is there at once.
     There(Pose),
+    /// And was a tick ago (`Entity.snapTo`).
+    Always(Pose),
     /// It is off to there now (`Entity.onInterpolationStart`).
     New,
     /// It was going there already.
@@ -291,8 +299,12 @@ impl Glide {
         };
         match gait {
             Gait::Jump => return Way::There(to.settled()),
+            Gait::Even(0) => {
+                self.cancel();
+                return Way::Always(to);
+            }
             _ if goal == Some(to) => return Way::Same,
-            Gait::Even => self.pace = Pace::Even(GLIDE_STEPS),
+            Gait::Even(steps) => self.pace = Pace::Even(steps),
             Gait::Stops(interval) => {
                 let mut stops = match std::mem::take(&mut self.pace) {
                     Pace::Stops(stops) => stops,
@@ -426,8 +438,8 @@ impl Glide {
     }
 }
 
-/// Whatever glides where the server says: the living and what is drawn as a
-/// model of its own.
+/// Whatever glides where the server says: the living, what is drawn as a
+/// model of its own, displays and interactions.
 pub trait Guided {
     fn at(&self) -> Pose;
     fn set_at(&mut self, to: Pose);
@@ -453,6 +465,7 @@ pub trait Guided {
         let (at, gait) = (self.at(), self.gait());
         match self.glide_mut().send(at, sent, gait) {
             Way::There(there) => self.set_at(there),
+            Way::Always(there) => self.put(there),
             Way::New => self.sent_on(),
             Way::Same => {}
         }
@@ -614,10 +627,10 @@ mod tests {
     #[test]
     fn a_glide_turns_to_where_it_is_sent_next() {
         let mut glide = Glide::default();
-        glide.send(at(0.0), to(3.0), Gait::Even);
+        glide.send(at(0.0), to(3.0), Gait::even());
         let one = x_after(&mut glide, 0.0);
         assert!((one - 1.0).abs() < 1.0e-9);
-        glide.send(at(one), to(6.0), Gait::Even);
+        glide.send(at(one), to(6.0), Gait::even());
         let two = x_after(&mut glide, one);
         assert!((two - (1.0 + 5.0 / 3.0)).abs() < 1.0e-9);
         // What it moves by itself moves the goal along.
@@ -633,7 +646,7 @@ mod tests {
     fn a_glide_notices_what_else_moves_it() {
         let mut glide = Glide::default();
         assert!(!glide.strayed(at(1.0).position));
-        glide.send(at(0.0), to(3.0), Gait::Even);
+        glide.send(at(0.0), to(3.0), Gait::even());
         let x = x_after(&mut glide, 0.0);
         assert!(!glide.strayed(at(x).position));
         assert!(glide.strayed(at(x + 0.5).position));
@@ -693,8 +706,8 @@ mod tests {
             ..Sent::default()
         };
         let mut glide = Glide::default();
-        glide.send(at(0.0), to(3.0), Gait::Even);
-        glide.send(at(0.0), turn, Gait::Even);
+        glide.send(at(0.0), to(3.0), Gait::even());
+        glide.send(at(0.0), turn, Gait::even());
         let goal = glide.goal().unwrap();
         assert_eq!((goal.position.x, goal.y_rot), (3.0, 40.0));
         let shulker = Gait::of_living_in(EntityKind::Shulker, PROTOCOL_26_3);
@@ -707,7 +720,7 @@ mod tests {
     #[test]
     fn how_the_living_glide_goes_by_the_version() {
         let gait = Gait::of_living_in;
-        assert_eq!(gait(EntityKind::Horse, 776), Gait::Even);
+        assert_eq!(gait(EntityKind::Horse, 776), Gait::even());
         assert_eq!(gait(EntityKind::Horse, PROTOCOL_26_3), Gait::Stops(3));
         assert_eq!(gait(EntityKind::Player, PROTOCOL_26_3), Gait::Stops(2));
     }

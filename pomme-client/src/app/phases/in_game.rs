@@ -21,6 +21,7 @@ use crate::benchmark::{
     UploadHandle, UploadStatus, upload_result,
 };
 use crate::entity::components::{LookDirection, Position};
+use crate::entity::dimensions::standing_eye_height;
 use crate::entity::light::entity_light;
 use crate::entity::{EntityStore, ItemEntityStore, lerp_angle};
 use crate::net::connection::ConnectionHandle;
@@ -41,7 +42,7 @@ use crate::renderer::entity_model::{lerp, triangle_wave};
 use crate::renderer::pipelines::block_entity;
 use crate::renderer::pipelines::entity_renderer::{
     EntityRenderInfo, FallFlying, MAX_OVERLAYS, PackShadow, WHITE_TINT, armor_render_infos,
-    dye_color_tint, jeb_sheep_tint, standing_eye_height, wool_color_tint,
+    dye_color_tint, jeb_sheep_tint, wool_color_tint,
 };
 use crate::renderer::pipelines::entity_shadow::{ShadowCaster, ShadowScene};
 use crate::renderer::pipelines::lightmap::LightmapInfo;
@@ -3021,26 +3022,7 @@ pub fn update_game(
             .tick(&game.chunk_store, game.block_registry.block_state_table());
         game.falling_blocks
             .tick(&game.chunk_store, game.block_registry.block_state_table());
-        {
-            let living = &game.entity_store.living;
-            let positions = &game.entity_positions;
-            // The top of the local player's box (vanilla seats passengers
-            // there).
-            let player = (
-                game.player.entity_id,
-                game.player.position,
-                game.player.height() as f32,
-            );
-            game.display_store
-                .tick(|vehicle| display_seat(vehicle, living, positions, player));
-            // A display's passenger attachment is its 0 x 0 box's top.
-            let displays = &game.display_store.displays;
-            game.interactions
-                .tick(|vehicle| match displays.get(&vehicle) {
-                    Some(display) => Some(display.position),
-                    None => display_seat(vehicle, living, positions, player),
-                });
-        }
+        game.tick_props();
         if !game.deterministic {
             game.level_runtime.animate_tick(
                 &game.block_registry,
@@ -3163,8 +3145,12 @@ pub fn update_game(
                 &game.chunk_store,
                 game.block_registry.block_state_table(),
             ));
-        game.block_entity_anim.tick();
-        crate::app::core::tick_moving_pistons(game);
+        // `Level.tickBlockEntities`, which a frozen game holds too.
+        if game.tick_rate.runs_normally() {
+            game.block_entity_anim.tick();
+            crate::app::core::tick_moving_pistons(game);
+            game.tick_geysers();
+        }
         core.send_pending_changes(connection, game);
         // `ClientLevel.tick`, once its entities have: time stands still in a
         // frozen game.
@@ -7664,9 +7650,8 @@ fn build_display_renders(
     let mut head_renders = Vec::new();
     let mut heads = Vec::new();
     for display in store.displays.values_mut() {
-        let lerped = display
-            .prev_position
-            .lerp(display.position, f64::from(partial_tick));
+        let (was, at) = (display.prop.was_at.position, display.prop.at.position);
+        let lerped = was.lerp(at, f64::from(partial_tick));
         if !display.in_view_range(eye, lerped) {
             continue;
         }
@@ -10981,25 +10966,6 @@ fn build_name_tags(
             None => push(at, layout, false, out),
         }
     }
-}
-
-/// Where a display riding `vehicle` sits: `Entity.getPassengerRidingPosition`
-/// with the default attachment at the top of the vehicle's box.
-pub(crate) fn display_seat(
-    vehicle: i32,
-    living: &HashMap<i32, crate::entity::LivingEntity>,
-    positions: &HashMap<i32, Position>,
-    player: (i32, Position, f32),
-) -> Option<glam::DVec3> {
-    let (player_id, player_position, height) = player;
-    if vehicle == player_id {
-        return Some(*player_position + glam::dvec3(0.0, f64::from(height), 0.0));
-    }
-    if let Some(entity) = living.get(&vehicle) {
-        let height = crate::entity::passenger_attachment(entity).y;
-        return Some(*entity.position + glam::dvec3(0.0, height, 0.0));
-    }
-    positions.get(&vehicle).map(|position| **position)
 }
 
 #[derive(Default)]

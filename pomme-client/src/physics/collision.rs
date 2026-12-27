@@ -1,7 +1,7 @@
 use azalea_block::BlockState;
 use glam::{DVec3, dvec3};
 
-use super::aabb::Aabb;
+use super::aabb::{Aabb, Axis, clip_shape};
 use super::block_shape::{self, CollisionContext};
 use super::cells;
 use crate::entity::components::Velocity;
@@ -204,7 +204,8 @@ pub(crate) fn state_boxes(
 /// Vanilla `BlockCollisions`: scans one cell past the region so shapes that
 /// leave their cell (fences, walls) are found, keeping only those from the
 /// padding shell, and visits each block whose shape intersects the region
-/// with that whole shape, and with its cells if the `mover` is inside.
+/// with that whole shape, and with its cells if the `mover` is inside. In
+/// `Cursor3D`'s order: along x, then y, then z.
 fn for_each_block_collision(
     block_state_table: BlockStateTable,
     region: &Aabb,
@@ -218,10 +219,12 @@ fn for_each_block_collision(
     let hi = |v: f64| (v + 1.0e-7).floor() as i32 + 1;
     let (min_x, min_y, min_z) = (lo(region.min.x), lo(region.min.y), lo(region.min.z));
     let (max_x, max_y, max_z) = (hi(region.max.x), hi(region.max.y), hi(region.max.z));
+    // `Shapes.joinIsNotEmpty` passes over an overlap this thin.
+    let within = region.deflate(1.0e-7);
     let mut boxes = Vec::new();
 
-    for by in min_y..=max_y {
-        for bz in min_z..=max_z {
+    for bz in min_z..=max_z {
+        for by in min_y..=max_y {
             for bx in min_x..=max_x {
                 // `Cursor3D.getNextType`: how many axes sit on the shell.
                 let shell_axes = u8::from(bx == min_x || bx == max_x)
@@ -240,7 +243,8 @@ fn for_each_block_collision(
                 }
                 let pos = BlockPos::new(bx, by, bz);
                 boxes.clear();
-                let mut origin = Aabb::block(bx, by, bz).min;
+                let cell = Aabb::block(bx, by, bz);
+                let mut origin = cell.min;
                 if !special_boxes(state, pos, &mut boxes) {
                     state_boxes(block_state_table, state, pos, ctx, DVec3::ZERO, &mut boxes);
                     origin = block_state_data.collision_shape_position(bx, by, bz);
@@ -249,7 +253,10 @@ fn for_each_block_collision(
                     let turned = cells::turned_parts(block_state_data);
                     cells::add_cells(&mut boxes, origin, turned);
                 }
-                if boxes.iter().any(|b| b.intersects(region)) {
+                // Only of a whole block any overlap counts (`AABB.intersects`).
+                let whole = matches!(boxes[..], [b] if (b.min, b.max) == (cell.min, cell.max));
+                let touched = if whole { region } else { &within };
+                if boxes.iter().any(|b| b.intersects(touched)) {
                     visit(pos, &boxes);
                 }
             }
@@ -313,38 +320,50 @@ pub fn find_supporting_block(
     best.map(|(pos, _)| pos)
 }
 
-pub(crate) fn collide_along_axes(
-    block_aabbs: &[Aabb],
-    player_aabb: Aabb,
-    mut velocity: Velocity,
-) -> (DVec3, bool) {
+/// The shapes in the way of a move, one after the other.
+#[derive(Default)]
+struct Shapes {
+    boxes: Vec<Aabb>,
+    /// Where the boxes of each shape end.
+    ends: Vec<usize>,
+}
+
+impl Shapes {
+    fn add(&mut self, shape: &[Aabb]) {
+        if !shape.is_empty() {
+            self.boxes.extend_from_slice(shape);
+            self.ends.push(self.boxes.len());
+        }
+    }
+
+    /// Vanilla `Shapes.collide`: how far `mover` gets on its way `by` along
+    /// `axis`.
+    fn clip(&self, mover: &Aabb, mut by: f64, axis: Axis) -> f64 {
+        let mut start = 0;
+        for &end in &self.ends {
+            by = clip_shape(&self.boxes[start..end], mover, by, axis);
+            start = end;
+        }
+        by
+    }
+}
+
+fn collide_along_axes(shapes: &Shapes, player_aabb: Aabb, mut velocity: Velocity) -> (DVec3, bool) {
     let original_y = velocity.y;
 
-    for block in block_aabbs {
-        velocity.y = block.clip_y_collide(&player_aabb, velocity.y);
-    }
+    velocity.y = shapes.clip(&player_aabb, velocity.y, Axis::Y);
     let mut resolved = player_aabb.offset(dvec3(0.0, velocity.y, 0.0));
 
     let x_first = velocity.x.abs() >= velocity.z.abs();
 
     if x_first {
-        for block in block_aabbs {
-            velocity.x = block.clip_x_collide(&resolved, velocity.x);
-        }
+        velocity.x = shapes.clip(&resolved, velocity.x, Axis::X);
         resolved = resolved.offset(dvec3(velocity.x, 0.0, 0.0));
-
-        for block in block_aabbs {
-            velocity.z = block.clip_z_collide(&resolved, velocity.z);
-        }
+        velocity.z = shapes.clip(&resolved, velocity.z, Axis::Z);
     } else {
-        for block in block_aabbs {
-            velocity.z = block.clip_z_collide(&resolved, velocity.z);
-        }
+        velocity.z = shapes.clip(&resolved, velocity.z, Axis::Z);
         resolved = resolved.offset(dvec3(0.0, 0.0, velocity.z));
-
-        for block in block_aabbs {
-            velocity.x = block.clip_x_collide(&resolved, velocity.x);
-        }
+        velocity.x = shapes.clip(&resolved, velocity.x, Axis::X);
     }
 
     let on_ground = original_y < 0.0 && velocity.y != original_y;
@@ -403,14 +422,23 @@ pub fn resolve_collision(
         expanded
     };
     let entity_aabbs: Vec<Aabb> = world.entity_boxes(&entity_region).collect();
-    let mut block_aabbs = collect_block_aabbs(world, &expanded, ctx);
-    block_aabbs.extend_from_slice(&entity_aabbs);
-    if let Some(border) = world.border {
-        border.add_walls(&player_aabb, &expanded, &mut block_aabbs);
-    }
+    // `Entity.collectColliders`.
+    let in_the_way = |region: &Aabb| {
+        let mut shapes = Shapes::default();
+        for entity in &entity_aabbs {
+            shapes.add(std::slice::from_ref(entity));
+        }
+        if let Some(border) = world.border {
+            let mut walls = Vec::new();
+            border.add_walls(&player_aabb, region, &mut walls);
+            shapes.add(&walls);
+        }
+        world.for_each_block_collision(region, ctx, |_, boxes| shapes.add(boxes));
+        shapes
+    };
 
     let (movement_step, on_ground_after_collision) =
-        collide_along_axes(&block_aabbs, player_aabb, velocity);
+        collide_along_axes(&in_the_way(&expanded), player_aabb, velocity);
 
     let horizontal_blocked = movement_step.x != velocity.x || movement_step.z != velocity.z;
     let mut resolved = movement_step;
@@ -425,14 +453,10 @@ pub fn resolve_collision(
         if !on_ground_after_collision {
             step_region = step_region.expand(dvec3(0.0, -f64::from(1.0e-5_f32), 0.0));
         }
-        let mut step_aabbs = collect_block_aabbs(world, &step_region, ctx);
-        step_aabbs.extend_from_slice(&entity_aabbs);
-        if let Some(border) = world.border {
-            border.add_walls(&player_aabb, &step_region, &mut step_aabbs);
-        }
+        let steps = in_the_way(&step_region);
         let candidates = collect_candidate_step_up_heights(
             grounded_aabb,
-            &step_aabbs,
+            &steps.boxes,
             max_step_height,
             movement_step.y,
         );
@@ -441,7 +465,7 @@ pub fn resolve_collision(
 
         for candidate in candidates {
             let (step_from_ground, _) = collide_along_axes(
-                &step_aabbs,
+                &steps,
                 grounded_aabb,
                 Velocity::new(velocity.x, candidate, velocity.z),
             );
@@ -489,6 +513,23 @@ mod tests {
             |_, boxes| aabbs.extend_from_slice(boxes),
         );
         aabbs
+    }
+
+    /// Landed a hair above two blocks somebody stays there, since the second
+    /// has nothing left to stop; above a single one of however many parts
+    /// they go down to it.
+    #[test]
+    fn a_hair_above_the_ground_the_last_shape_decides() {
+        let hair = 4.5e-9;
+        let floor = |x: f64| Aabb::new(dvec3(x, 0.0, 0.0), dvec3(x + 1.0, 1.0, 1.0));
+        let feet = Aabb::from_center(dvec3(1.0, 1.0 + hair, 0.5), 0.3, 0.9);
+        let down = Velocity::new(0.1, -0.08, 0.0);
+        let mut shapes = Shapes::default();
+        shapes.add(&[floor(0.0), floor(1.0)]);
+        let (moved, on_ground) = collide_along_axes(&shapes, feet, down);
+        assert!(on_ground && (moved.y + hair).abs() < 1.0e-15 && moved.y < 0.0);
+        shapes.add(&[floor(5.0)]);
+        assert_eq!(collide_along_axes(&shapes, feet, down).0.y, 0.0);
     }
 
     #[test]

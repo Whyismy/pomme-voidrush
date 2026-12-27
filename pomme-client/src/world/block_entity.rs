@@ -70,6 +70,8 @@ fn synthesized_kind(name: &str) -> Option<BlockEntityKind> {
         // The server sends nothing for these; their books are the client's.
         .or_else(|| (name == "enchanting_table").then_some(BlockEntityKind::EnchantingTable))
         .or_else(|| (name == "lectern").then_some(BlockEntityKind::Lectern))
+        // Nor for this one, whose geyser the client looks for.
+        .or_else(|| (name == "potent_sulfur").then_some(BlockEntityKind::PotentSulfur))
 }
 
 /// Kinds [`synthesized_kind`] synthesizes entries for; used to detect entries
@@ -88,6 +90,7 @@ fn is_rendered(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::EnchantingTable
             | BlockEntityKind::Lectern
             | BlockEntityKind::CopperGolemStatue
+            | BlockEntityKind::PotentSulfur
     )
 }
 

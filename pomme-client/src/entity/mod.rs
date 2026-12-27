@@ -20,7 +20,9 @@ pub mod lightning;
 pub mod model_entity;
 pub mod name_tags;
 pub mod painting;
+pub mod prop;
 pub mod shadow;
+pub mod stature;
 pub mod status;
 pub mod thrown_item;
 pub mod villager;
@@ -32,6 +34,7 @@ use azalea_inventory::components::EquipmentSlot;
 use azalea_registry::builtin::EntityKind;
 use dimensions::EntityDimensions;
 use glam::DVec3;
+use stature::Stature;
 
 use crate::attribute::AttributeMap;
 use crate::entity::components::{LookDirection, Position};
@@ -39,9 +42,10 @@ use crate::entity::glide::{Gait, Glide, Guided, Pose, wrap_degrees_f64};
 use crate::entity::villager::{VillagerKind, VillagerProfession};
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
+use crate::physics::boat::Hull;
 use crate::physics::collision::{CollisionWorld, resolve_collision};
-use crate::physics::ridden::MountData;
-use crate::physics::vehicle::PROTOCOL_26_3;
+use crate::physics::ridden::{self, MountData};
+use crate::physics::vehicle::{PROTOCOL_26_3, Place};
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::pipelines::entity_renderer::{
     ARMOR_SLOTS, ArmorRenderInfo, armor_render_info,
@@ -994,6 +998,8 @@ pub struct LivingEntity {
     pub prev_walk_anim_speed: f32,
     pub is_baby: bool,
     pub is_crouching: bool,
+    /// The shared swimming flag (0x10).
+    pub is_swimming: bool,
     /// The shared fall-flying flag (0x80): gliding on an elytra.
     pub is_fall_flying: bool,
     /// Vanilla `fallFlyTicks`: how long it has glided.
@@ -1221,21 +1227,6 @@ pub struct LivingEntity {
     head_steps: i32,
 }
 
-/// A baby's (width, height) from the adult's: vanilla `BABY_DIMENSIONS`,
-/// explicit or scaled, else the generic half scale.
-pub(crate) fn baby_dimensions(kind: EntityKind, width: f32, height: f32) -> (f32, f32) {
-    let scale = match kind {
-        EntityKind::Squid | EntityKind::GlowSquid => return (0.5, 0.5),
-        EntityKind::Goat => return (0.45, 0.65),
-        EntityKind::Armadillo | EntityKind::Fox => 0.6,
-        // Their `getAgeScale`.
-        EntityKind::Dolphin => 0.65,
-        EntityKind::Turtle => 0.3,
-        _ => 0.5,
-    };
-    (width * scale, height * scale)
-}
-
 /// Vanilla `Player.POSES`' heights: gliding, swimming and spin attacks are
 /// 0.6 tall, sneaking 1.5, sleeping and dying 0.2.
 pub fn player_pose_height(pose: u32, crouching: bool) -> f32 {
@@ -1345,103 +1336,55 @@ fn passenger_attachment_of(kind: EntityKind) -> Option<(f64, f64)> {
 /// their models by exactly this, so a wrong height sinks or floats the whole
 /// rig. Camels and happy ghasts have several seats (`physics::ridden::seat`).
 pub fn passenger_attachment(entity: &LivingEntity) -> DVec3 {
-    let height = match entity.entity_type {
-        // They carry it on top of whatever pose they are in.
-        EntityKind::Player | EntityKind::Mannequin => {
-            player_pose_height(entity.pose, entity.is_crouching)
-        }
-        kind => EntityDimensions::of(kind).height,
+    let (up, ahead) = Stature::of(entity, entity_scale(entity)).carries;
+    DVec3::new(0.0, up, ahead)
+}
+
+/// `Entity.getVehicleAttachmentPoint`: how far above its feet it sits on
+/// something `across` blocks wide.
+pub fn vehicle_seat(entity: &LivingEntity, across: f32) -> f64 {
+    let stature = Stature::of(entity, entity.box_scale);
+    // A spider's legs reach around what is no wider than itself.
+    let above = match entity.entity_type {
+        EntityKind::Spider => 0.3125,
+        EntityKind::CaveSpider => 0.21875,
+        _ => return stature.sits,
     };
-    let (height, z) =
-        passenger_attachment_of(entity.entity_type).unwrap_or((f64::from(height), 0.0));
-    let at_size =
-        |along: f64| along * f64::from(entity.age_scale()) * f64::from(entity_scale(entity));
-    DVec3::new(0.0, at_size(height), at_size(z))
+    if across <= stature.size.width {
+        above * f64::from(entity_scale(entity))
+    } else {
+        stature.sits
+    }
 }
 
 /// Vanilla `LivingEntity.getScale`: the `scale` attribute, which sizes the
-/// box and the model alike.
+/// box and the model alike, as far as the kind allows (`sanitizeScale`).
 pub fn entity_scale(entity: &LivingEntity) -> f32 {
-    entity
+    let scale = entity
         .attributes
         .value(crate::attribute::AttributeKind::Scale)
-        .unwrap_or(1.0) as f32
+        .unwrap_or(1.0) as f32;
+    match entity.entity_type {
+        EntityKind::EnderDragon => 1.0,
+        EntityKind::HappyGhast => scale.min(1.0),
+        EntityKind::Shulker => scale.min(3.0),
+        _ => scale,
+    }
 }
 
 /// `Entity.dimensions`, the size of its box.
 pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimensions {
-    dimensions_at(entity, entity.box_scale)
+    Stature::of(entity, entity.box_scale).size
 }
 
 /// `LivingEntity.getDimensions` in the pose it is in, whether or not its box
 /// has them yet.
 pub(crate) fn posed_dimensions(entity: &LivingEntity) -> EntityDimensions {
-    dimensions_at(entity, entity_scale(entity))
-}
-
-fn dimensions_at(entity: &LivingEntity, scale: f32) -> EntityDimensions {
-    let mut dims = EntityDimensions::of(entity.entity_type);
-    // `Sniffer.DIGGING_DIMENSIONS`, then the same age scale.
-    if entity.entity_type == EntityKind::Sniffer && entity.sniffer_state == SnifferState::Digging {
-        dims.height -= 0.4;
-    }
-    if entity.is_baby {
-        (dims.width, dims.height) = baby_dimensions(entity.entity_type, dims.width, dims.height);
-    }
-    // `Avatar.POSES`: a player's box in each pose.
-    if matches!(
-        entity.entity_type,
-        EntityKind::Player | EntityKind::Mannequin
-    ) {
-        dims.height = player_pose_height(entity.pose, entity.is_crouching);
-    }
-    // `Camel.SITTING_DIMENSIONS`.
-    if crate::physics::ridden::is_camel(entity.entity_type)
-        && entity.pose == crate::physics::ridden::POSE_SITTING
-    {
-        dims.height -=
-            crate::physics::ridden::CAMEL_SITTING_DROP * if entity.is_baby { 0.5 } else { 1.0 };
-    }
-    dims.height *= entity.stand_height_scale();
-    // `ArmorStand.getDefaultDimensions`: a marker has no box, a small stand
-    // half of one.
-    if entity.entity_type == EntityKind::ArmorStand {
-        if entity.is_armor_stand_marker() {
-            return EntityDimensions {
-                width: 0.0,
-                height: 0.0,
-            };
-        }
-        if entity.armor_stand_flags & 0x01 != 0 {
-            dims.width *= 0.5;
-            dims.height *= 0.5;
-        }
-    }
-    // `Slime.getDefaultDimensions`, which magma and sulfur cubes share: the
-    // type's box times the cube's size, so a big slime is hit where it's drawn.
-    if matches!(
-        entity.entity_type,
-        EntityKind::Slime | EntityKind::MagmaCube | EntityKind::SulfurCube
-    ) {
-        let size = f32::from(entity.slime_size);
-        dims.width *= size;
-        dims.height *= size;
-    }
-    // `LivingEntity.getDimensions`: the whole box at the `scale` attribute.
-    dims.width *= scale;
-    dims.height *= scale;
-    // TODO: `Goat.getDefaultDimensions` scales by 0.7 in `Pose.LONG_JUMPING`;
-    // pomme tracks only the crouching pose.
-    dims
+    Stature::of(entity, entity_scale(entity)).size
 }
 
 fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
-    let dims = living_entity_dimensions(entity);
-    Aabb::from_center(
-        entity.position.into(),
-        f64::from(dims.width) * 0.5,
-        f64::from(dims.height) * 0.5,
-    )
+    living_entity_dimensions(entity).make_bounding_box(*entity.position)
 }
 
 /// Per-kind `pushEntities` / `doPush` overrides. Team rules, spectators and
@@ -1570,6 +1513,7 @@ impl LivingEntity {
             prev_walk_anim_speed: 0.0,
             is_baby: false,
             is_crouching: false,
+            is_swimming: false,
             is_fall_flying: false,
             fall_fly_ticks: 0,
             elytra: ElytraAnim::default(),
@@ -1754,18 +1698,6 @@ impl LivingEntity {
         )
     }
 
-    /// The type's size at its age (`LivingEntity.getAgeScale`), without its
-    /// `scale` attribute.
-    pub fn age_scale(&self) -> f32 {
-        let grown = EntityDimensions::of(self.entity_type).height;
-        let posed = matches!(self.entity_type, EntityKind::Player | EntityKind::Mannequin);
-        if grown > 0.0 && !posed {
-            dimensions_at(self, 1.0).height / grown
-        } else {
-            1.0
-        }
-    }
-
     /// `LivingEntity.refreshDimensions`: the box takes on the `scale`
     /// attribute, which it does with a new pose or age and at the end of every
     /// tick (`refreshDirtyAttributes`).
@@ -1800,11 +1732,16 @@ impl LivingEntity {
         self.prev_body_y_rot_deg = self.body_y_rot_deg;
     }
 
-    /// `LivingEntity.tick` as far as it moves one that only goes where the
-    /// server puts it: its speed wanes unless it glides.
-    pub fn tick_moved(&mut self, world: CollisionWorld<'_>) {
+    /// `LivingEntity.tick` as far as it moves one in `boat` or on its own,
+    /// that only goes where the server puts it: currents speed it up all the
+    /// same, and its speed wanes unless it glides.
+    pub fn tick_moved(&mut self, place: Place<'_>, boat: Option<Hull>) {
         self.begin_tick();
-        if !self.tick_glide(world) {
+        // From 26.3 on (`Entity.commonTick`) before anything else in the tick.
+        let first = (crate::version::session_protocol() >= PROTOCOL_26_3)
+            .then(|| self.tick_glide(place.world));
+        ridden::moved_by(self, false, boat, |body| body.base_tick(place));
+        if !first.unwrap_or_else(|| self.tick_glide(place.world)) {
             self.velocity *= 0.98;
         }
         self.turn_head();
@@ -1869,10 +1806,7 @@ impl LivingEntity {
 
     /// Vanilla `getEyePosition(partialTick)`, at the standing eye height.
     pub fn eye_position(&self, partial: f32) -> Position {
-        let eye = crate::renderer::pipelines::entity_renderer::standing_eye_height(
-            self.entity_type,
-            self.is_baby,
-        );
+        let eye = dimensions::standing_eye_height(self.entity_type, self.is_baby);
         self.prev_position.lerp(self.position, f64::from(partial))
             + DVec3::new(0.0, f64::from(eye * self.stand_height_scale()), 0.0)
     }
@@ -2638,6 +2572,7 @@ impl EntityStore {
             (_, 0, Byte(f)) => {
                 entity.is_on_fire = shared_flags_on_fire(f);
                 entity.is_sprinting = f & 0x08 != 0;
+                entity.is_swimming = f & 0x10 != 0;
                 entity.is_fall_flying = f & 0x80 != 0;
                 entity.is_invisible = shared_flags_invisible(f);
                 entity.is_glowing = shared_flags_glowing(f);
@@ -3947,7 +3882,11 @@ mod tests {
         let ids: Vec<i32> = store.living.keys().copied().collect();
         for id in ids {
             let entity = store.living.get_mut(&id).unwrap();
-            entity.tick_moved(CollisionWorld::new(&chunks, table));
+            let place = Place {
+                world: CollisionWorld::new(&chunks, table),
+                fast_lava: false,
+            };
+            entity.tick_moved(place, None);
             store.tick_living(id, &chunks, table, Position::default(), 10, 0);
         }
     }
@@ -3968,8 +3907,12 @@ mod tests {
         assert_eq!(seat(&store, 4), up(1.7));
         store.living.get_mut(&2).unwrap().is_baby = true;
         store.living.get_mut(&3).unwrap().is_baby = true;
-        assert_eq!(seat(&store, 2), DVec3::new(0.0, 0.685, -0.15));
-        assert_eq!(seat(&store, 3), up(1.36875) * 0.5);
+        // Their young have seats of their own.
+        assert_eq!(
+            seat(&store, 2),
+            DVec3::new(0.0, 0.8100000023841858, -0.15000000596046448)
+        );
+        assert_eq!(seat(&store, 3), up(0.75));
     }
 
     /// Who boards something else gets off, and stands up.

@@ -8,10 +8,12 @@ use glam::DVec3;
 use crate::app::core::local_push_box;
 use crate::app::phases::in_game::GameState;
 use crate::app::riding::{MOST_VEHICLES, Rides, is_pushable, world_of};
-use crate::entity::{LivingEntity, model_entity};
+use crate::entity::prop::Prop;
+use crate::entity::{EntityStore, ItemEntityStore, LivingEntity, model_entity};
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
 use crate::physics::ridden;
+use crate::physics::vehicle::Place;
 use crate::player::tab_list::TabList;
 use crate::position::ChunkPos;
 use crate::ui::hud::Scoreboard;
@@ -69,9 +71,12 @@ impl Turns {
     fn new(rides: Rides<'_>, order: &[i32], frozen: bool, idle: impl Fn(i32) -> bool) -> Self {
         let mut all = Vec::with_capacity(order.len());
         for &id in order {
+            if !has_turns(rides, id, 0) {
+                continue;
+            }
             let vehicle = rides.vehicle_of(id);
             // Whoever rides something that ticks has their turn after it.
-            if vehicle.is_some_and(|vehicle| has_turns(rides, vehicle)) || idle(id) {
+            if vehicle.is_some_and(|vehicle| has_turns(rides, vehicle, 0)) || idle(id) {
                 continue;
             }
             let first = all.len();
@@ -110,22 +115,56 @@ fn add_turns(
     }
     let vehicle = Some(turn.id);
     for &id in rides.riders(turn.id) {
-        if has_turns(rides, id) && !idle(id) {
+        if has_turns(rides, id, depth) && !idle(id) {
             add_turns(rides, Turn { id, vehicle }, idle, depth + 1, all);
         }
     }
 }
 
-/// Whether `id` is in the tick list at all, rather than a display or
-/// something else that ticks elsewhere.
-fn has_turns(rides: Rides<'_>, id: i32) -> bool {
+/// Whether `id` ticks one by one: displays and interactions only do if they
+/// carry somebody who does (`tick_props`), and items, arrows and the like, for
+/// which it matters less, tick elsewhere.
+// TODO: whoever rides one of those is a tick behind it.
+fn has_turns(rides: Rides<'_>, id: i32, depth: usize) -> bool {
     let vehicle = |id| rides.models.entities.get(id).map(|entity| entity.kind);
+    let carries = |prop: &Prop| {
+        depth < MOST_VEHICLES
+            && (prop.passengers.iter()).any(|&rider| has_turns(rides, rider, depth + 1))
+    };
     id == rides.player
         || rides.living.contains_key(&id)
         || vehicle(&id).is_some_and(model_entity::is_vehicle)
+        || rides.props.get(id).is_some_and(carries)
 }
 
 impl GameState {
+    /// A level goes with everybody in it, whether or not the server says so
+    /// (`Minecraft.setLevel`).
+    pub fn forget_entities(&mut self) {
+        self.entity_store = EntityStore::new();
+        self.entity_ticks.clear();
+        self.item_entity_store = ItemEntityStore::new();
+        self.falling_blocks.clear();
+        self.interactions.clear();
+        self.end_crystals.clear();
+        self.item_frames.clear();
+        self.lightning.clear();
+        self.experience_orbs.clear();
+        self.thrown_items.clear();
+        self.model_entities.clear();
+        self.paintings.clear();
+        self.effect_clouds.clear();
+        self.leashes.clear();
+        self.firework_twinkles.clear();
+        self.arrows.clear();
+        self.fishing_hooks.clear();
+        self.display_store.clear();
+        self.name_store.clear();
+        self.entity_positions.clear();
+        self.silent_entities.clear();
+        self.riding.carried.clear();
+    }
+
     /// Who ticks now, and in which order.
     pub fn entity_turns(&self) -> Turns {
         let frozen = !self.tick_rate.runs_normally();
@@ -169,8 +208,10 @@ impl GameState {
             let driven = driven.contains(&id);
             if self.entity_store.living.contains_key(&id) {
                 self.tick_mob(id, vehicle, driven);
-            } else {
+            } else if self.model_entities.entities.contains_key(&id) {
                 self.tick_vehicle(id, vehicle, driven, sender);
+            } else {
+                self.tick_prop(id);
             }
             if let Some(push_box) = &push_box {
                 self.push_player(id, push_box, local_name);
@@ -196,15 +237,19 @@ impl GameState {
             self.tick_mount(id, driven);
         } else {
             let obstacles = self.bumps_into(id, false);
-            let world = world_of(
-                &self.chunk_store,
-                self.block_registry.block_state_table(),
-                &self.block_entity_anim,
-                &self.world_border,
-                &obstacles,
-            );
+            let boat = vehicle.and_then(|vehicle| self.hull(vehicle));
+            let place = Place {
+                world: world_of(
+                    &self.chunk_store,
+                    self.block_registry.block_state_table(),
+                    &self.block_entity_anim,
+                    &self.world_border,
+                    &obstacles,
+                ),
+                fast_lava: self.player.fast_lava,
+            };
             if let Some(mob) = self.entity_store.living.get_mut(&id) {
-                mob.tick_moved(world);
+                mob.tick_moved(place, boat);
             }
         }
         let game_time = self.game_time();
@@ -216,6 +261,62 @@ impl GameState {
             self.server_simulation_distance,
             game_time,
         );
+    }
+
+    /// The turn of a display or an interaction that carries somebody.
+    fn tick_prop(&mut self, id: i32) {
+        let world = world_of(
+            &self.chunk_store,
+            self.block_registry.block_state_table(),
+            &self.block_entity_anim,
+            &self.world_border,
+            &[],
+        );
+        let prop = if let Some(display) = self.display_store.displays.get_mut(&id) {
+            display.tick(world);
+            &mut display.prop
+        } else if let Some(interaction) = self.interactions.entities.get_mut(&id) {
+            interaction.prop.tick(world);
+            &mut interaction.prop
+        } else {
+            return;
+        };
+        prop.ticked = true;
+    }
+
+    /// The ticks of all other displays and interactions: nobody can tell when
+    /// in the tick they come, only that whoever rides something comes after
+    /// it.
+    pub fn tick_props(&mut self) {
+        let world = world_of(
+            &self.chunk_store,
+            self.block_registry.block_state_table(),
+            &self.block_entity_anim,
+            &self.world_border,
+            &[],
+        );
+        if self.tick_rate.runs_normally() {
+            for display in self.display_store.displays.values_mut() {
+                if !display.prop.ticked {
+                    display.tick(world);
+                }
+            }
+        }
+        let props = self.props();
+        let mut riding: Vec<(usize, i32, i32)> = (props.iter())
+            .filter(|(_, prop)| !prop.ticked)
+            .filter_map(|(id, prop)| {
+                let below = std::iter::successors(prop.vehicle, |&id| props.get(id)?.vehicle);
+                Some((below.take(MOST_VEHICLES).count(), id, prop.vehicle?))
+            })
+            .collect();
+        riding.sort_unstable();
+        for (_, id, vehicle) in riding {
+            self.seat_rider(id, vehicle, false);
+        }
+        for (_, prop) in self.props_mut() {
+            prop.ticked = false;
+        }
     }
 
     /// `LivingEntity.pushEntities` and the end of `AbstractBoat.tick`: entity
@@ -274,7 +375,9 @@ mod tests {
     use azalea_registry::builtin::EntityKind;
 
     use super::*;
+    use crate::app::riding::Props;
     use crate::entity::components::{LookDirection, Position};
+    use crate::entity::interaction::InteractionStore;
     use crate::entity::model_entity::ModelEntityStore;
 
     /// The player, 1, in a boat, 2, with a pig, 3, and a cow, 4, by itself: who
@@ -300,9 +403,45 @@ mod tests {
             hands: [None; 2],
             living: &living,
             models: &models,
+            props: Props {
+                displays: &HashMap::new(),
+                interactions: &HashMap::new(),
+            },
             protocol: crate::physics::vehicle::PROTOCOL_26_3,
         };
         Turns::new(rides, order, frozen, |id| idle.contains(&id))
+    }
+
+    /// Interactions 5 to 7: the player, 1, sits on 6, which sits on 5, and 7
+    /// has only a display, 8, on it.
+    #[test]
+    fn what_carries_somebody_ticks_before_them() {
+        let mut interactions = InteractionStore::default();
+        for id in [5, 6, 7] {
+            interactions.spawn(id, DVec3::ZERO, LookDirection::default());
+        }
+        for (id, it) in &mut interactions.entities {
+            for (vehicle, riders) in [(5, [6]), (6, [1]), (7, [8])] {
+                it.prop.board(*id, vehicle, &riders);
+            }
+        }
+        let rides = Rides {
+            player: 1,
+            vehicle: Some(6),
+            carried: &[],
+            hands: [None; 2],
+            living: &HashMap::new(),
+            models: &ModelEntityStore::default(),
+            props: Props {
+                displays: &HashMap::new(),
+                interactions: &interactions.entities,
+            },
+            protocol: crate::physics::vehicle::PROTOCOL_26_3,
+        };
+        let turns = Turns::new(rides, &[1, 7, 6, 5], false, |_| false);
+        assert_eq!((ids(&turns.before), turns.player), (vec![5, 6], true));
+        assert_eq!(turns.before[1].vehicle, Some(5));
+        assert_eq!(rides.root_vehicle(1), 5);
     }
 
     fn ids(turns: &[Turn]) -> Vec<i32> {

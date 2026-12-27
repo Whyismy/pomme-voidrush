@@ -24,7 +24,7 @@ use crate::app::input::{self, InputState};
 use crate::attribute::{AttributeKind, AttributeMap};
 use crate::audio::{AudioEngine, CATEGORY_BLOCKS, CATEGORY_PLAYERS, SoundRef};
 use crate::entity::components::{LookDirection, Position};
-use crate::entity::{EntityStore, living_entity_dimensions};
+use crate::entity::{EntityStore, LivingEntity, living_entity_dimensions};
 use crate::mob_effect::{ActiveMobEffects, MINING_FATIGUE};
 use crate::net::sender::{EntityClick, PacketSender};
 use crate::particle::ParticleStore;
@@ -2446,6 +2446,8 @@ pub struct Pickable {
 pub struct Pickables {
     pub things: Vec<Pickable>,
     pub passed_over: Vec<i32>,
+    /// Whoever is on the same vehicle as the player, that included.
+    pub on_board: Vec<i32>,
 }
 
 /// Vanilla `LocalPlayer.pick`: what is under the crosshair within the
@@ -2483,8 +2485,21 @@ fn pick_in_reach(
         .unwrap_or(max_dist * max_dist);
     let to = from + look * block_dist_sq.sqrt();
 
-    if let Some(hit) = nearest_entity_hit(from, entities, pickables, |aabb| {
-        clip_entity_box(aabb, from, to)
+    // `ProjectileUtil.getEntityHitResult`: who is on board with the player is
+    // only hit from inside, which a sulfur cube with a block in it can't be.
+    let hits = |id: i32, aabb: &Aabb| {
+        if aabb.contains(from) {
+            let full = |cube: &LivingEntity| {
+                cube.entity_type == EntityKind::SulfurCube
+                    && cube.equipment(components::EquipmentSlot::Body).is_some()
+            };
+            !entities.living.get(&id).is_some_and(full)
+        } else {
+            !pickables.on_board.contains(&id)
+        }
+    };
+    if let Some(hit) = nearest_entity_hit(from, entities, pickables, |id, aabb| {
+        clip_entity_box(aabb, from, to).filter(|_| hits(id, aabb))
     }) {
         let dist_sq = hit.location.distance_squared(from);
         if dist_sq < block_dist_sq {
@@ -2553,7 +2568,7 @@ fn pick_in_attack_range(
     let from = eye + look * min;
     let to = block_hit.map_or(eye + look * reach, |hit| hit.hit_point);
     let margin = f64::from(range.hitbox_margin);
-    let entity = nearest_entity_hit(eye, entities, pickables, |aabb| {
+    let entity = nearest_entity_hit(eye, entities, pickables, |_, aabb| {
         clip_entity_box_within(aabb, from, to, margin, |from, to| {
             clip(from, to).map_or(to, |hit| hit.hit_point)
         })
@@ -2598,7 +2613,7 @@ fn nearest_entity_hit(
     eye: DVec3,
     entities: &EntityStore,
     pickables: &Pickables,
-    clip: impl Fn(&Aabb) -> Option<DVec3>,
+    clip: impl Fn(i32, &Aabb) -> Option<DVec3>,
 ) -> Option<EntityHitResult> {
     // `ArmorStand.isPickable`: never a marker.
     let living = entities
@@ -2620,7 +2635,7 @@ fn nearest_entity_hit(
     let mut nearest_dist_sq = f64::MAX;
     let mut nearest = None;
     for (entity_id, aabb, entity_pos, thing, lands) in living.chain(others) {
-        let Some(location) = clip(&aabb) else {
+        let Some(location) = clip(entity_id, &aabb) else {
             continue;
         };
         let dist_sq = location.distance_squared(eye);

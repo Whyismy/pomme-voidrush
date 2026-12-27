@@ -73,6 +73,13 @@ impl LevelLoadTracker {
         }
     }
 
+    /// The level is ready, whatever has come in of it: a session played back
+    /// says so.
+    #[cfg(feature = "test-harness")]
+    pub fn finish(&mut self, now: Instant) {
+        self.state = ClientState::ClientLevelReady { ready_at: now };
+    }
+
     fn is_ready(now: Instant, timeout_after: Instant, inputs: &ReadyInputs) -> bool {
         if now > timeout_after {
             tracing::warn!(

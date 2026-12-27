@@ -11,6 +11,10 @@ use azalea_registry::builtin::EntityKind;
 use glam::{DVec3, EulerRot, Mat4, Quat, Vec3};
 
 use crate::entity::MetaValue;
+use crate::entity::components::LookDirection;
+use crate::entity::glide::Gait;
+use crate::entity::prop::Prop;
+use crate::physics::collision::CollisionWorld;
 use crate::ui::text::TextSpan;
 
 /// A display entity's non-scalar synched value.
@@ -106,7 +110,6 @@ impl Transformation {
 struct Synced {
     interpolation_delay: i32,
     interpolation_duration: i32,
-    pos_rot_interpolation_duration: i32,
     transformation: Transformation,
     billboard: Billboard,
     /// `Brightness.pack`, -1 for none.
@@ -131,7 +134,6 @@ impl Default for Synced {
         Self {
             interpolation_delay: 0,
             interpolation_duration: 0,
-            pos_rot_interpolation_duration: 0,
             transformation: Transformation::IDENTITY,
             billboard: Billboard::Fixed,
             brightness: -1,
@@ -215,28 +217,10 @@ pub struct ItemDisplayRender {
     pub foil: bool,
 }
 
-/// The entity's own position and rotation lerp, `InterpolationHandler`.
-#[derive(Clone, Copy, Debug)]
-struct Lerp {
-    position: DVec3,
-    y_rot: f32,
-    x_rot: f32,
-    steps: i32,
-}
-
 #[derive(Debug)]
 pub struct DisplayEntity {
     pub kind: DisplayKind,
-    pub position: DVec3,
-    pub prev_position: DVec3,
-    pub y_rot: f32,
-    pub x_rot: f32,
-    pub prev_y_rot: f32,
-    pub prev_x_rot: f32,
-    /// Where the server last put it; move deltas apply to this.
-    server_position: DVec3,
-    lerp: Option<Lerp>,
-    pub vehicle: Option<i32>,
+    pub prop: Prop,
     shared_flags: u8,
     tick_count: i64,
     synced: Synced,
@@ -257,18 +241,10 @@ pub struct DisplayEntity {
 }
 
 impl DisplayEntity {
-    fn new(kind: DisplayKind, position: DVec3, y_rot: f32, x_rot: f32) -> Self {
+    fn new(kind: DisplayKind, position: DVec3, look: LookDirection) -> Self {
         Self {
             kind,
-            position,
-            prev_position: position,
-            y_rot,
-            x_rot,
-            prev_y_rot: y_rot,
-            prev_x_rot: x_rot,
-            server_position: position,
-            lerp: None,
-            vehicle: None,
+            prop: Prop::new(position, look, Gait::Even(0)),
             shared_flags: 0,
             tick_count: 0,
             synced: Synced::default(),
@@ -302,7 +278,7 @@ impl DisplayEntity {
                 s.interpolation_duration = v;
                 self.update_duration = true;
             }
-            (_, 10, MetaValue::Int(v)) => s.pos_rot_interpolation_duration = v,
+            (_, 10, MetaValue::Int(v)) => self.prop.gait = Gait::Even(v),
             (_, 15, MetaValue::Byte(v)) => {
                 s.billboard = Billboard::from_id(v);
                 self.update_render_state = true;
@@ -359,10 +335,8 @@ impl DisplayEntity {
     }
 
     /// `ClientLevel.tickNonPassenger` then `Display.tick`.
-    fn tick(&mut self) {
-        self.prev_position = self.position;
-        self.prev_y_rot = self.y_rot;
-        self.prev_x_rot = self.x_rot;
+    pub fn tick(&mut self, world: CollisionWorld<'_>) {
+        self.prop.tick(world);
         self.tick_count += 1;
 
         if self.update_start_tick {
@@ -389,18 +363,6 @@ impl DisplayEntity {
                 brightness: self.synced.brightness,
             });
             self.update_sub_state(interpolating, progress);
-        }
-
-        if let Some(lerp) = &mut self.lerp {
-            // `InterpolationHandler.interpolate`.
-            let step = 1.0 / f64::from(lerp.steps);
-            self.position = self.position.lerp(lerp.position, step);
-            self.y_rot = rot_lerp(step as f32, self.y_rot, lerp.y_rot);
-            self.x_rot += (lerp.x_rot - self.x_rot) * step as f32;
-            lerp.steps -= 1;
-            if lerp.steps <= 0 {
-                self.lerp = None;
-            }
         }
     }
 
@@ -434,40 +396,6 @@ impl DisplayEntity {
                 });
                 self.text_layout = None;
             }
-        }
-    }
-
-    /// `InterpolationHandler.interpolateTo`, or a snap with no duration.
-    fn move_to(&mut self, position: DVec3, rotation: Option<(f32, f32)>) {
-        self.server_position = position;
-        let (y_rot, x_rot) = rotation.unwrap_or((self.y_rot, self.x_rot));
-        // A passenger sits where its vehicle puts it every tick
-        // (`positionRider`), so where the server has it never shows: a snap
-        // here would draw it sliding back from there until the next tick
-        // (worn wings, seated by the server's packet but moved only to stay
-        // tracked).
-        if self.vehicle.is_some() {
-            self.y_rot = y_rot;
-            self.x_rot = x_rot;
-            return;
-        }
-        let steps = self.synced.pos_rot_interpolation_duration;
-        if steps > 0 {
-            self.lerp = Some(Lerp {
-                position,
-                y_rot,
-                x_rot,
-                steps,
-            });
-        } else {
-            // `Entity.snapTo` also resets the old position and rotation.
-            self.lerp = None;
-            self.position = position;
-            self.prev_position = position;
-            self.y_rot = y_rot;
-            self.x_rot = x_rot;
-            self.prev_y_rot = y_rot;
-            self.prev_x_rot = x_rot;
         }
     }
 
@@ -522,8 +450,9 @@ impl DisplayEntity {
     pub fn pose(&self, partial_tick: f32, camera_rot: (f32, f32)) -> Option<Mat4> {
         let render = self.render.as_ref()?;
         let progress = self.interpolation_progress(partial_tick);
-        let y_rot = rot_lerp(partial_tick, self.prev_y_rot, self.y_rot);
-        let x_rot = self.prev_x_rot + (self.x_rot - self.prev_x_rot) * partial_tick;
+        let (was, at) = (self.prop.was_at, self.prop.at);
+        let y_rot = rot_lerp(partial_tick, was.y_rot, at.y_rot);
+        let x_rot = was.x_rot + (at.x_rot - was.x_rot) * partial_tick;
         let (camera_y, camera_x) = camera_rot;
         let (yaw, pitch) = match render.billboard {
             Billboard::Fixed => (-y_rot, x_rot),
@@ -627,9 +556,9 @@ pub struct DisplayStore {
 }
 
 impl DisplayStore {
-    pub fn spawn(&mut self, id: i32, kind: DisplayKind, position: DVec3, y_rot: f32, x_rot: f32) {
+    pub fn spawn(&mut self, id: i32, kind: DisplayKind, position: DVec3, look: LookDirection) {
         self.displays
-            .insert(id, DisplayEntity::new(kind, position, y_rot, x_rot));
+            .insert(id, DisplayEntity::new(kind, position, look));
     }
 
     pub fn remove(&mut self, ids: &[i32]) {
@@ -653,91 +582,23 @@ impl DisplayStore {
             display.apply_value(index, value);
         }
     }
-
-    pub fn move_delta(&mut self, id: i32, delta: DVec3, rotation: Option<(f32, f32)>) {
-        if let Some(display) = self.displays.get_mut(&id) {
-            let position = display.server_position + delta;
-            display.move_to(position, rotation);
-        }
-    }
-
-    pub fn rotate(&mut self, id: i32, y_rot: f32, x_rot: f32) {
-        if let Some(display) = self.displays.get_mut(&id) {
-            display.move_to(display.server_position, Some((y_rot, x_rot)));
-        }
-    }
-
-    pub fn teleport(&mut self, id: i32, position: DVec3, y_rot: f32, x_rot: f32) {
-        if let Some(display) = self.displays.get_mut(&id) {
-            display.move_to(position, Some((y_rot, x_rot)));
-        }
-    }
-
-    /// `ClientboundSetPassengersPacket`: `passengers` now ride `vehicle`.
-    pub fn set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
-        for (id, display) in &mut self.displays {
-            if passengers.contains(id) {
-                display.vehicle = Some(vehicle);
-            } else if display.vehicle == Some(vehicle) {
-                display.vehicle = None;
-            }
-        }
-    }
-
-    /// Ticks every display; riders follow `vehicle`'s riding position
-    /// (`Entity.positionRider`), displays being vehicles too.
-    pub fn tick(&mut self, vehicle: impl Fn(i32) -> Option<DVec3>) {
-        let riding: Vec<(i32, DVec3)> = self
-            .displays
-            .iter()
-            .filter_map(|(id, display)| {
-                let vehicle_id = display.vehicle?;
-                let seat = match self.displays.get(&vehicle_id) {
-                    // A display's passenger attachment is its 0 x 0 box's top.
-                    Some(vehicle) => vehicle.position,
-                    None => vehicle(vehicle_id)?,
-                };
-                Some((*id, seat))
-            })
-            .collect();
-        for display in self.displays.values_mut() {
-            display.tick();
-        }
-        for (id, seat) in riding {
-            if let Some(display) = self.displays.get_mut(&id) {
-                display.lerp = None;
-                display.position = seat;
-                display.server_position = seat;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::block::BlockStateTable;
+    use crate::world::chunk::ChunkStore;
 
-    fn spawned(kind: DisplayKind) -> DisplayEntity {
-        let mut display = DisplayEntity::new(kind, DVec3::ZERO, 0.0, 0.0);
-        display.tick();
-        display
+    fn tick(display: &mut DisplayEntity) {
+        let chunks = ChunkStore::new(2);
+        display.tick(CollisionWorld::new(&chunks, BlockStateTable::native()));
     }
 
-    /// The server moving a seated display (to keep it tracked) neither
-    /// moves it nor resets where it's drawn from: its seat places it.
-    #[test]
-    fn a_passenger_ignores_server_moves() {
-        let mut store = DisplayStore::default();
-        store.displays.insert(7, spawned(DisplayKind::Block));
-        store.set_passengers(1, &[7]);
-        let seat = |at: f64| move |_| Some(DVec3::new(at, 0.0, 0.0));
-        store.tick(seat(1.0));
-        store.tick(seat(2.0));
-        store.teleport(7, DVec3::new(-3.0, 0.0, 0.0), 0.0, 0.0);
-        store.move_delta(7, DVec3::new(0.5, 0.0, 0.0), None);
-        let display = &store.displays[&7];
-        assert_eq!(display.prev_position, DVec3::new(1.0, 0.0, 0.0));
-        assert_eq!(display.position, DVec3::new(2.0, 0.0, 0.0));
+    fn spawned(kind: DisplayKind) -> DisplayEntity {
+        let mut display = DisplayEntity::new(kind, DVec3::ZERO, LookDirection::default());
+        tick(&mut display);
+        display
     }
 
     #[test]
@@ -758,7 +619,7 @@ mod tests {
         display.apply_scalar(9, MetaValue::Int(10));
         display.apply_scalar(8, MetaValue::Int(0));
         display.apply_value(11, DisplayValue::Vector3(Vec3::new(10.0, 0.0, 0.0)));
-        display.tick();
+        tick(&mut display);
         let pose = |d: &DisplayEntity, partial| {
             d.pose(partial, (0.0, 0.0))
                 .unwrap()
@@ -767,11 +628,11 @@ mod tests {
         // Start tick: progress 0 at partial 0, halfway five ticks on.
         assert!(pose(&display, 0.0).x.abs() < 1e-5);
         for _ in 0..5 {
-            display.tick();
+            tick(&mut display);
         }
         assert!((pose(&display, 0.0).x - 5.0).abs() < 1e-4);
         for _ in 0..10 {
-            display.tick();
+            tick(&mut display);
         }
         assert!((pose(&display, 0.0).x - 10.0).abs() < 1e-4);
     }
@@ -780,7 +641,7 @@ mod tests {
     fn no_interpolation_duration_snaps() {
         let mut display = spawned(DisplayKind::Item);
         display.apply_value(12, DisplayValue::Vector3(Vec3::splat(3.0)));
-        display.tick();
+        tick(&mut display);
         let m = display.pose(0.5, (0.0, 0.0)).unwrap();
         assert!((m.transform_vector3(Vec3::X).x - 3.0).abs() < 1e-5);
     }
@@ -789,7 +650,7 @@ mod tests {
     fn center_billboard_faces_the_camera() {
         let mut display = spawned(DisplayKind::Text);
         display.apply_scalar(15, MetaValue::Byte(3));
-        display.tick();
+        tick(&mut display);
         // Camera looking south (yaw 0): the text's +z faces back north.
         let m = display.pose(0.0, (0.0, 0.0)).unwrap();
         let facing = m.transform_vector3(Vec3::Z);
@@ -797,20 +658,11 @@ mod tests {
     }
 
     #[test]
-    fn teleport_duration_lerps_and_zero_snaps() {
+    fn the_server_says_how_long_a_display_glides() {
         let mut display = spawned(DisplayKind::Block);
-        display.move_to(DVec3::new(4.0, 0.0, 0.0), None);
-        assert_eq!(display.position.x, 4.0);
-        assert_eq!(display.prev_position.x, 4.0);
-
+        assert_eq!(display.prop.gait, Gait::Even(0));
         display.apply_scalar(10, MetaValue::Int(4));
-        display.move_to(DVec3::new(8.0, 0.0, 0.0), None);
-        display.tick();
-        assert_eq!(display.position.x, 5.0);
-        for _ in 0..3 {
-            display.tick();
-        }
-        assert_eq!(display.position.x, 8.0);
+        assert_eq!(display.prop.gait, Gait::Even(4));
     }
 
     #[test]
@@ -820,11 +672,11 @@ mod tests {
         assert_eq!(display.text_background(0.0, 0.25), 0x4000_0000);
         let mut faint = spawned(DisplayKind::Text);
         faint.apply_scalar(26, MetaValue::Byte(2));
-        faint.tick();
+        tick(&mut faint);
         // Font.adjustColor: alpha under 4 draws opaque.
         assert_eq!(faint.text_color(0.0), 0xFFFF_FFFF);
         faint.apply_scalar(26, MetaValue::Byte(0x80));
-        faint.tick();
+        tick(&mut faint);
         assert_eq!(faint.text_color(0.0), 0x80FF_FFFF);
     }
 
@@ -832,7 +684,7 @@ mod tests {
     fn brightness_override_unpacks_block_and_sky() {
         let mut display = spawned(DisplayKind::Block);
         display.apply_scalar(16, MetaValue::Int(15 << 4 | 7 << 20));
-        display.tick();
+        tick(&mut display);
         assert_eq!(display.brightness_override(), Some((7, 15)));
     }
 }

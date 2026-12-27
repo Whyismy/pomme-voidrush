@@ -36,6 +36,9 @@ pub fn record(frame: &[u8]) {
 thread_local! {
     /// The scenario being played, run from inside the frame's tick loop.
     static CURRENT: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
+    /// The keys and buttons held down.
+    static HELD: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Plays `trace` from the next client tick on.
@@ -124,9 +127,13 @@ pub(super) fn begin(connection: &ConnectionHandle, out: PathBuf) {
     }));
 }
 
-/// Ends what [`begin`] began, and lets go of every key.
-pub(super) fn end(core: &mut AppCore, connection: &ConnectionHandle) -> Result<(), String> {
-    release_all(core);
+/// Ends what [`begin`] began.
+pub(super) fn end(
+    core: &mut AppCore,
+    connection: &ConnectionHandle,
+    game: &mut GameState,
+) -> Result<(), String> {
+    release_all(core, game);
     connection.packet_tx.trace(false);
     let asked = std::time::Instant::now();
     while RECORDING.load(Ordering::Acquire) != 2 {
@@ -340,7 +347,7 @@ impl Trace {
                 }
                 Line::End(_) => {
                     connection.packet_tx.trace(false);
-                    release_all(core);
+                    release_all(core, game);
                     self.stopped = Some(0);
                     return Ok(());
                 }
@@ -443,7 +450,25 @@ fn key(core: &mut AppCore, name: &str, down: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn release_all(core: &mut AppCore) {
+/// Whether a key or button changes: vanilla's test input holds each once,
+/// however often a script says so.
+fn changes(name: &str, down: bool) -> bool {
+    HELD.with_borrow_mut(|held| {
+        if down {
+            held.insert(name.to_owned())
+        } else {
+            held.remove(name)
+        }
+    })
+}
+
+/// Lets go of every key and closes the screen, as vanilla's recorder does
+/// after a scenario.
+fn release_all(core: &mut AppCore, game: &mut GameState) {
+    HELD.with_borrow_mut(|held| held.clear());
+    if game.inventory_open || game.open_container.is_some() {
+        game.close_inventory();
+    }
     for (name, _) in KEYS {
         let _ = key(core, name, false);
     }
@@ -465,7 +490,13 @@ pub(super) fn act(
     words: &[String],
 ) -> Result<(), String> {
     use winit::event::{ElementState, MouseButton};
-    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    if let ["key" | "mouse", name, state] = words[..]
+        && !changes(name, state == "down")
+    {
+        return Ok(());
+    }
+    match words[..] {
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {

@@ -2058,6 +2058,7 @@ impl AppCore {
                 NetworkEvent::DimensionName { name } => {
                     if name != game.dimension {
                         game.interaction.enter_level();
+                        game.forget_entities();
                         game.entity_ticks.add_first(game.player.entity_id);
                     }
                     game.dimension = name;
@@ -2199,10 +2200,11 @@ impl AppCore {
                     if !here(&vehicle) {
                         continue;
                     }
-                    passengers.retain(|id| here(id) && *id != vehicle);
+                    // Nor does anybody board what sits on them
+                    // (`Entity.startRiding`).
+                    let under: Vec<i32> = game.rides().vehicles_of(vehicle).collect();
+                    passengers.retain(|id| here(id) && *id != vehicle && !under.contains(id));
                     let aboard = game.rides_on(vehicle);
-                    game.display_store.set_passengers(vehicle, &passengers);
-                    game.interactions.set_passengers(vehicle, &passengers);
                     game.board(vehicle, &passengers);
                     // Everyone gets off it and back on, which frees the
                     // player's hands (`LocalPlayer.removeVehicle`).
@@ -3148,7 +3150,9 @@ impl AppCore {
                         }
                     }
                     if entity_type == azalea_registry::builtin::EntityKind::Interaction {
-                        game.interactions.spawn(id, position);
+                        let look = LookDirection::new(y_rot_deg, x_rot_deg);
+                        game.interactions.spawn(id, *position, look);
+                        game.entity_ticks.add(id);
                     }
                     if entity_type == azalea_registry::builtin::EntityKind::EndCrystal {
                         game.end_crystals.spawn(id, position);
@@ -3233,8 +3237,9 @@ impl AppCore {
                             .spawn_item(id, uuid, position, velocity);
                     }
                     if let Some(kind) = crate::entity::display::DisplayKind::of(entity_type) {
-                        game.display_store
-                            .spawn(id, kind, *position, y_rot_deg, x_rot_deg);
+                        let look = LookDirection::new(y_rot_deg, x_rot_deg);
+                        game.display_store.spawn(id, kind, *position, look);
+                        game.entity_ticks.add(id);
                     }
                     game.name_store.spawn(id, entity_type, uuid);
                 }
@@ -3249,12 +3254,7 @@ impl AppCore {
                     if let Some((y_rot, x_rot)) = rotation {
                         game.arrows.rotate(id, y_rot, x_rot);
                     }
-                    let Some(delta) = delta else {
-                        if let Some((y_rot, x_rot)) = rotation {
-                            game.display_store.rotate(id, y_rot, x_rot);
-                        }
-                        continue;
-                    };
+                    let Some(delta) = delta else { continue };
                     let (dx, dy, dz) = (delta.x, delta.y, delta.z);
                     game.item_entity_store.move_delta(id, dx, dy, dz, on_ground);
                     game.thrown_items.move_delta(id, delta);
@@ -3262,10 +3262,8 @@ impl AppCore {
                     game.arrows.move_delta(id, delta);
                     game.fishing_hooks.move_delta(id, delta);
                     game.falling_blocks.move_delta(id, delta, on_ground);
-                    game.interactions.move_delta(id, delta);
                     game.experience_orbs.move_delta(id, delta);
                     game.end_crystals.move_delta(id, delta);
-                    game.display_store.move_delta(id, delta, rotation);
                     if let Some(pos) = game.entity_positions.get_mut(&id) {
                         *pos = there.map_or(*pos + delta, Position::from);
                         self.audio.update_entity_sound_position(id, *pos);
@@ -3284,6 +3282,7 @@ impl AppCore {
                         game.thrown_items.set_motion(id, velocity);
                         game.model_entities.set_motion(id, velocity);
                         game.entity_store.set_living_motion(id, velocity);
+                        game.set_prop_motion(id, velocity);
                     }
                 }
                 NetworkEvent::ProjectilePower { id, power } => {
@@ -3413,7 +3412,6 @@ impl AppCore {
                     game.item_entity_store
                         .teleport(id, position, velocity, on_ground);
                     game.falling_blocks.teleport(id, position, velocity);
-                    game.interactions.teleport(id, position);
                     game.end_crystals.teleport(id, position);
                     game.experience_orbs.teleport(id, position);
                     game.item_frames.teleport(id, position);
@@ -3426,8 +3424,6 @@ impl AppCore {
                         game.thrown_items.set_motion(id, velocity);
                         game.arrows.set_motion(id, velocity);
                     }
-                    game.display_store
-                        .teleport(id, *position, y_rot_deg, x_rot_deg);
                     game.entity_positions.insert(id, position);
                     self.audio.update_entity_sound_position(id, position);
                 }
@@ -3636,6 +3632,9 @@ impl AppCore {
                 } => {
                     game.entity_store.set_crouching(id, is_crouching);
                     game.entity_store.set_pose(id, pose);
+                    if id == game.player.entity_id {
+                        game.player.sync_pose(pose);
+                    }
                 }
                 NetworkEvent::VehicleMoved {
                     position,
@@ -4012,10 +4011,13 @@ impl AppCore {
                     sync_respawn_attributes(&mut game.player, keep_attribute_modifiers);
                     game.interaction.reset_player_transients_for_respawn();
                     // A fresh LocalPlayer gets a fresh KeyboardInput and packet
-                    // baselines even when bit 2 keeps its entity data, so a kept
-                    // sprint flag re-sends START_SPRINTING next tick as vanilla does.
-                    game.last_sent_input = PlayerInputState::default();
-                    game.was_sprinting = false;
+                    // baselines, but with bit 2 it knows which keys and sprint
+                    // the old one told of (`MultiPlayerGameMode.createPlayer`),
+                    // and tells of them again only when they change.
+                    if !keep_entity_data {
+                        game.last_sent_input = PlayerInputState::default();
+                    }
+                    game.was_sprinting = game.player.sprinting;
                     game.last_sent_pos = Position::default();
                     game.last_sent_look_dir = LookDirection::default();
                     game.last_sent_on_ground = false;
@@ -4069,32 +4071,12 @@ impl AppCore {
                     tracing::info!("Server re-entered configuration");
                     game.block_registry.clear_tags();
                     self.audio.stop_all_sounds();
-                    game.entity_store = crate::entity::EntityStore::new();
-                    game.entity_ticks.clear();
-                    game.item_entity_store = crate::entity::ItemEntityStore::new();
-                    game.falling_blocks.clear();
-                    game.interactions.clear();
-                    game.end_crystals.clear();
-                    game.item_frames.clear();
-                    game.lightning.clear();
-                    game.experience_orbs.clear();
-                    game.thrown_items.clear();
-                    game.model_entities.clear();
-                    game.paintings.clear();
-                    game.effect_clouds.clear();
-                    game.leashes.clear();
-                    game.firework_twinkles.clear();
+                    game.forget_entities();
                     game.block_breaking.clear();
                     // A level has its own border, which the server names anew.
                     game.world_border = Default::default();
                     game.tick_rate = Default::default();
                     game.pot_wobbles.clear();
-                    game.arrows.clear();
-                    game.fishing_hooks.clear();
-                    game.display_store.clear();
-                    game.name_store.clear();
-                    game.entity_positions.clear();
-                    game.silent_entities.clear();
                     game.action_bar = None;
                     game.waypoints = crate::world::waypoints::WaypointMap::default();
                     // `ServerReconfigScreen` replaces any dialog; the server
@@ -4243,6 +4225,11 @@ impl AppCore {
         connection: &ConnectionHandle,
         game: &mut GameState,
     ) {
+        // A session played back says itself when the level was ready.
+        #[cfg(feature = "test-harness")]
+        if crate::harness::replay::waits_for_level() {
+            return;
+        }
         // Taken for the tick so the readiness inputs can borrow `game`; put
         // back below unless the level is ready, which is vanilla clearing
         // `levelLoadTracker`.
@@ -4394,6 +4381,10 @@ impl AppCore {
         if !game.client_loaded {
             self.input.clear_click_counts();
             self.input.clear_just_pressed_actions();
+            game.tick_entities_before(turns, &connection.packet_tx, &self.user.username);
+            if turns.player {
+                game.sit_still();
+            }
             return;
         }
 
@@ -4689,10 +4680,13 @@ impl AppCore {
         let player_id = game.player.entity_id;
         let game_master = game.interaction.game_master;
         let tags = game.recipe_book.item_tags();
+        let mounted = std::cell::Cell::new(None);
         let use_entity =
             |hit: &crate::player::interaction::EntityHitResult,
              hand: crate::player::interaction::InteractionHand| {
-                use crate::player::entity_use::{Click, Leash, Ties, use_living, use_thing};
+                use crate::player::entity_use::{
+                    Click, Leash, Ties, mounts, use_living, use_thing,
+                };
                 let click = Click {
                     tags,
                     stack: hand_stacks[hand as usize],
@@ -4713,19 +4707,31 @@ impl AppCore {
                         _ => Leash::Other,
                     },
                 };
+                let riders = usize::from(game.riding_vehicle_id == Some(hit.entity_id))
+                    + game
+                        .entity_store
+                        .living
+                        .values()
+                        .filter(|e| e.vehicle == Some(hit.entity_id))
+                        .count();
+                let baby =
+                    (game.entity_store.living.get(&hit.entity_id)).is_some_and(|e| e.is_baby);
                 let ties = Ties {
-                    ridden: game.riding_vehicle_id == Some(hit.entity_id)
-                        || game
-                            .entity_store
-                            .living
-                            .values()
-                            .any(|e| e.vehicle == Some(hit.entity_id)),
+                    ridden: riders > 0,
+                    refuses: (riders > 1 || baby)
+                        && crate::version::session_protocol()
+                            >= crate::physics::vehicle::PROTOCOL_26_3,
                     leash,
                     holds_leash: game.leashes.holders.values().any(|h| *h == hit.entity_id),
                 };
                 match (hit.thing, game.entity_store.living.get(&hit.entity_id)) {
                     (Some(thing), _) => use_thing(&click, thing, ties),
-                    (None, Some(entity)) => use_living(&click, entity, ties),
+                    (None, Some(entity)) => {
+                        if mounts(&click, entity, ties) {
+                            mounted.set(Some(hit.entity_id));
+                        }
+                        use_living(&click, entity, ties)
+                    }
                     (None, None) => {
                         use_thing(&click, crate::player::entity_use::Thing::Inert, ties)
                     }
@@ -4775,6 +4781,11 @@ impl AppCore {
             legacy_mining,
             &mut effects,
         );
+        if let Some(mount) = mounted.get()
+            && let Some(mount) = game.entity_store.living.get_mut(&mount)
+        {
+            crate::physics::ridden::calm(mount);
+        }
         game.interaction.tick_using_item(
             hand_stacks,
             &connection.packet_tx,
@@ -5581,28 +5592,16 @@ fn near_entities(game: &GameState) -> Vec<crate::player::block_use::NearEntity> 
 }
 
 /// The non-living entities the crosshair can pick, and the living it can't:
-/// spectators, and whatever shares the player's ride.
+/// spectators.
 fn pickables(game: &GameState) -> crate::player::interaction::Pickables {
     use crate::player::entity_use::Thing;
     use crate::player::interaction::{Pickable, Pickables};
 
     let living = &game.entity_store.living;
-    // `Entity.getRootVehicle`.
-    let root = |mut id: i32| {
-        for _ in 0..living.len() {
-            match living.get(&id).and_then(|e| e.vehicle) {
-                Some(vehicle) => id = vehicle,
-                None => break,
-            }
-        }
-        id
-    };
-    let own_root = game.riding_vehicle_id.map(root);
     let passed_over = living
         .iter()
-        .filter(|&(&id, e)| {
-            own_root.is_some_and(|own| root(id) == own)
-                || e.entity_type == azalea_registry::builtin::EntityKind::EnderDragon
+        .filter(|&(_, e)| {
+            e.entity_type == azalea_registry::builtin::EntityKind::EnderDragon
                 || e.player_uuid
                     .and_then(|uuid| game.tab_list.players.get(&uuid))
                     .is_some_and(|info| crate::player::is_spectator(info.game_mode))
@@ -5612,7 +5611,7 @@ fn pickables(game: &GameState) -> crate::player::interaction::Pickables {
     let interactions = game.interactions.entities.iter().map(|(&id, e)| Pickable {
         id,
         aabb: e.bounding_box(),
-        position: e.position.into(),
+        position: e.prop.at.position,
         thing: Thing::Interaction {
             response: e.response,
         },
@@ -5635,23 +5634,16 @@ fn pickables(game: &GameState) -> crate::player::interaction::Pickables {
                 holds: frame.item.is_some(),
             },
         });
-    // Boats and minecarts, but for the one the player is in
-    // (`ProjectileUtil.getEntityHitResult` passes over its own vehicle).
-    let riding = game.riding_vehicle_id;
-    let vehicles = game
-        .model_entities
-        .entities
-        .iter()
-        .filter(move |(id, _)| Some(**id) != riding)
-        .filter_map(|(&id, vehicle)| {
-            let (aabb, thing) = vehicle.pick_box()?;
-            Some(Pickable {
-                id,
-                aabb,
-                position: *vehicle.position,
-                thing,
-            })
-        });
+    // Boats and minecarts.
+    let vehicles = (game.model_entities.entities.iter()).filter_map(|(&id, vehicle)| {
+        let (aabb, thing) = vehicle.pick_box()?;
+        Some(Pickable {
+            id,
+            aabb,
+            position: *vehicle.position,
+            thing,
+        })
+    });
     let paintings = game.paintings.paintings.iter().filter_map(|(&id, p)| {
         Some(Pickable {
             id,
@@ -5701,6 +5693,7 @@ fn pickables(game: &GameState) -> crate::player::interaction::Pickables {
             .chain(dragons)
             .collect(),
         passed_over,
+        on_board: game.on_board(),
     }
 }
 

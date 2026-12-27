@@ -4,6 +4,7 @@
 use azalea_registry::builtin::EntityKind;
 
 use super::LivingEntity;
+use super::dimensions::baby_scale;
 use crate::attribute::{AttributeKind, AttributeMap};
 
 /// `ItemEntityRenderer`: radius 0.15, strength 0.75.
@@ -63,7 +64,12 @@ pub fn shadow(kind: EntityKind, entity: &ShadowInputs) -> (f32, f32) {
     // `LivingEntityRenderer` scales by the `scale` attribute, `MobRenderer`
     // also by the age scale.
     let living = |base: f32| base * entity.scale;
-    let mob = |base: f32| living(base) * age_scale(kind, entity.is_baby);
+    let age = if entity.is_baby {
+        baby_scale(kind)
+    } else {
+        1.0
+    };
+    let mob = |base: f32| living(base) * age;
     let baby = |radius: f32, factor: f32| {
         if entity.is_baby {
             radius * factor
@@ -154,21 +160,6 @@ pub fn shadow(kind: EntityKind, entity: &ShadowInputs) -> (f32, f32) {
         _ => 0.0,
     };
     (radius, 1.0)
-}
-
-/// Vanilla `getAgeScale`.
-fn age_scale(kind: EntityKind, is_baby: bool) -> f32 {
-    if !is_baby {
-        return 1.0;
-    }
-    match kind {
-        EntityKind::Dolphin => 0.65,
-        EntityKind::Camel | EntityKind::CamelHusk | EntityKind::Armadillo => 0.6,
-        EntityKind::Goat => 0.55,
-        EntityKind::Turtle => 0.3,
-        EntityKind::HappyGhast => 0.2375,
-        _ => 0.5,
-    }
 }
 
 #[cfg(test)]

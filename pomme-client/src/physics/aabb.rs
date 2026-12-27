@@ -116,24 +116,8 @@ impl Aabb {
         Self { min, max }
     }
 
-    pub fn clip_x_collide(&self, other: &Aabb, dx: f64) -> f64 {
-        self.clip_axis(other, dx, Axis::X)
-    }
-
-    pub fn clip_y_collide(&self, other: &Aabb, dy: f64) -> f64 {
-        self.clip_axis(other, dy, Axis::Y)
-    }
-
-    pub fn clip_z_collide(&self, other: &Aabb, dz: f64) -> f64 {
-        self.clip_axis(other, dz, Axis::Z)
-    }
-
-    fn clip_axis(&self, other: &Aabb, mut delta: f64, axis: Axis) -> f64 {
-        // Vanilla `Shapes.collide` zeroes sub-epsilon motion.
-        if delta.abs() < EPSILON {
-            return 0.0;
-        }
-
+    /// How far `other` gets on its way `delta` along `axis`, `ahead` or back.
+    fn clip_axis(&self, other: &Aabb, delta: f64, ahead: bool, axis: Axis) -> f64 {
         let (c1, c2) = axis.cross_axes();
 
         // `VoxelShape.collideX` samples the cross axes EPSILON inside the box.
@@ -145,20 +129,31 @@ impl Aabb {
             }
         }
 
-        if delta > 0.0 {
+        if ahead {
             let clip = component(self.min, axis) - component(other.max, axis);
-            if clip >= -EPSILON && clip < delta {
-                delta = clip;
+            if clip >= -EPSILON {
+                return delta.min(clip);
             }
-        } else if delta < 0.0 {
+        } else {
             let clip = component(self.max, axis) - component(other.min, axis);
-            if clip <= EPSILON && clip > delta {
-                delta = clip;
+            if clip <= EPSILON {
+                return delta.max(clip);
             }
         }
-
         delta
     }
+}
+
+/// Vanilla `VoxelShape.collide`: how far `mover` gets on its way `delta` along
+/// `axis` before the shape of `boxes` stops it.
+pub fn clip_shape(boxes: &[Aabb], mover: &Aabb, delta: f64, axis: Axis) -> f64 {
+    // Next to nothing left to go is nothing, but only when it comes to
+    // another shape: what the last one leaves stands.
+    if delta.abs() < EPSILON {
+        return 0.0;
+    }
+    let clip = |left, part: &Aabb| part.clip_axis(mover, left, delta > 0.0, axis);
+    boxes.iter().fold(delta, clip)
 }
 
 /// The face of a box a ray entered through: the axis it lies on plus whether
@@ -293,11 +288,15 @@ mod tests {
         let block = Aabb::block(0, 0, 0);
         let touching = Aabb::new(dvec3(-0.6, 0.0, 0.0), dvec3(0.0, 1.0, 1.0));
 
-        assert_eq!(block.clip_x_collide(&touching, 0.5e-7), 0.0);
-        assert_eq!(block.clip_x_collide(&touching, 1.5e-7), 0.0);
+        let clip = |mover: &Aabb, by| clip_shape(&[block], mover, by, Axis::X);
+        assert_eq!(clip(&touching, 0.5e-7), 0.0);
+        assert_eq!(clip(&touching, 1.5e-7), 0.0);
 
         let separated = touching.offset(dvec3(-1.5e-7, 0.0, 0.0));
-        assert_eq!(block.clip_x_collide(&separated, 2.0e-7), 1.5e-7);
+        assert_eq!(clip(&separated, 2.0e-7), 1.5e-7);
+        // Nor does a shape of two parts turn a sliver of a way into none.
+        let gap = touching.offset(dvec3(-0.5e-7, 0.0, 0.0));
+        assert_eq!(clip_shape(&[block, block], &gap, 1.0, Axis::X), 0.5e-7);
     }
 
     #[test]
