@@ -29,15 +29,12 @@ pub fn translate(key: &str) -> Option<&'static str> {
 
 pub fn item_display_name(kind: ItemKind) -> String {
     let bare = item_resource_name(kind);
-    let block_key = format!("block.minecraft.{bare}");
-    if let Some(name) = translate(&block_key) {
-        return name.to_string();
-    }
-    let item_key = format!("item.minecraft.{bare}");
-    if let Some(name) = translate(&item_key) {
-        return name.to_string();
-    }
-    title_case_snake(&bare)
+    // An item that shares its name with a block it isn't the item of (wheat)
+    // has one of its own.
+    ["item", "block"]
+        .iter()
+        .find_map(|kind| translate(&format!("{kind}.minecraft.{bare}")))
+        .map_or_else(|| title_case_snake(&bare), str::to_string)
 }
 
 pub(crate) fn title_case_snake(s: &str) -> String {

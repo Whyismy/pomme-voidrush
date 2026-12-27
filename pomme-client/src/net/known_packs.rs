@@ -99,7 +99,7 @@ pub fn filled_holder(registry: &str) -> azalea_core::registry_holder::RegistryHo
     let filled = fill_known_entries(native, &registry_id, sent)
         .unwrap_or_else(|e| panic!("{registry}: {e}"));
     let mut holder = azalea_core::registry_holder::RegistryHolder::default();
-    holder.append(registry_id, filled);
+    super::registry_wire::append(&mut holder, registry_id, filled);
     holder
 }
 

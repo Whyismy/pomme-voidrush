@@ -82,6 +82,8 @@ pub struct ModelEntity {
     bubble_time: i32,
     bubble_multiplier: f32,
     bubble_angle: [f32; 2],
+    /// A cushion's `DyeColor` id.
+    pub color: u8,
 }
 
 impl ModelEntity {
@@ -146,6 +148,8 @@ pub fn boat(kind: EntityKind) -> Option<(&'static str, bool, bool)> {
         EntityKind::OakChestBoat => ("oak", true, false),
         EntityKind::PaleOakBoat => ("pale_oak", false, false),
         EntityKind::PaleOakChestBoat => ("pale_oak", true, false),
+        EntityKind::PoplarBoat => ("poplar", false, false),
+        EntityKind::PoplarChestBoat => ("poplar", true, false),
         EntityKind::SpruceBoat => ("spruce", false, false),
         EntityKind::SpruceChestBoat => ("spruce", true, false),
         EntityKind::BambooRaft => ("bamboo", false, true),
@@ -191,11 +195,13 @@ pub fn is_vehicle(kind: EntityKind) -> bool {
 }
 
 /// `getPassengerAttachmentPoint`'s height for a vehicle: a third of a
-/// boat's box, eight ninths of a raft's, and a minecart's 0.1875.
+/// boat's box, eight ninths of a raft's, a minecart's 0.1875, and the top of
+/// a cushion.
 fn passenger_attachment(kind: EntityKind) -> f64 {
     match boat(kind) {
         Some((.., true)) => f64::from(0.5625_f32 * 0.888_888_9),
         Some(_) => 0.1875,
+        None if kind == EntityKind::Cushion => 0.25,
         None => 0.1875,
     }
 }
@@ -210,6 +216,7 @@ pub fn is_model_entity(kind: EntityKind) -> bool {
             | EntityKind::EvokerFangs
             | EntityKind::LeashKnot
             | EntityKind::DragonFireball
+            | EntityKind::Cushion
     ) || is_vehicle(kind)
 }
 
@@ -334,6 +341,11 @@ impl ModelEntity {
             EntityKind::ShulkerBullet => {
                 let aabb = Aabb::from_center(*self.position, 0.15625, 0.15625);
                 return Some((aabb, Thing::Inert));
+            }
+            EntityKind::Cushion => {
+                let ridden = !self.passengers.is_empty();
+                let aabb = Aabb::from_center(*self.position, 0.5, 0.125);
+                return Some((aabb, Thing::Cushion { ridden }));
             }
             _ => {}
         }
@@ -562,6 +574,7 @@ impl ModelEntityStore {
                 bubble_multiplier: 0.0,
                 bubble_angle: [0.0; 2],
                 paddle: [0.0; 2],
+                color: 0,
             },
         );
     }
@@ -608,7 +621,7 @@ impl ModelEntityStore {
     /// boat's one rider sits forward of its chest.
     pub fn seat(&self, id: i32, rider: i32, mob: Option<EntityKind>) -> Option<DVec3> {
         let vehicle = self.entities.get(&id)?;
-        if !is_vehicle(vehicle.kind) {
+        if !is_vehicle(vehicle.kind) && vehicle.kind != EntityKind::Cushion {
             return None;
         }
         let forward = match boat(vehicle.kind) {
@@ -662,6 +675,12 @@ impl ModelEntityStore {
         let Some(entity) = self.entities.get_mut(&id) else {
             return;
         };
+        // `Cushion.DATA_COLOR`.
+        if entity.kind == EntityKind::Cushion
+            && let (8, super::MetaValue::Int(color)) = (index, value)
+        {
+            entity.color = color.clamp(0, 15) as u8;
+        }
         // `VehicleEntity.DATA_ID_HURT`, `_HURTDIR` and `_DAMAGE`, and a
         // minecart's display offset.
         if is_vehicle(entity.kind) {
@@ -928,6 +947,32 @@ mod tests {
     /// A cart on flat rails sits a sixteenth above the block's floor on
     /// the rail's line, on a slope climbs with it, and off the rails has
     /// no place.
+    #[test]
+    fn a_cushion_seats_one_on_its_top() {
+        use crate::player::entity_use::Thing;
+
+        let mut store = ModelEntityStore::default();
+        store.spawn(
+            1,
+            EntityKind::Cushion,
+            DVec3::new(0.5, 64.5, 0.5).into(),
+            DVec3::ZERO,
+            90.0,
+            0.0,
+        );
+        store.apply_entity_data(1, 8, super::super::MetaValue::Int(14));
+        assert_eq!(store.entities[&1].color, 14);
+        assert_eq!(store.seat(1, 7, None), Some(DVec3::new(0.5, 64.75, 0.5)));
+        let (aabb, thing) = store.entities[&1].pick_box().unwrap();
+        assert_eq!(aabb.min, DVec3::new(0.0, 64.5, 0.0));
+        assert_eq!(aabb.max, DVec3::new(1.0, 64.75, 1.0));
+        assert_eq!(thing, Thing::Cushion { ridden: false });
+        store.set_passengers(1, &[7]);
+        let (_, thing) = store.entities[&1].pick_box().unwrap();
+        assert_eq!(thing, Thing::Cushion { ridden: true });
+        assert!(store.entities[&1].boat_box().is_none());
+    }
+
     #[test]
     fn carts_find_their_place_on_the_rails() {
         let rails = |[x, y, z]: [i32; 3]| match (x, y, z) {

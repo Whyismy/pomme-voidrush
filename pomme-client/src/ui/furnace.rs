@@ -3,16 +3,13 @@
 //! inventory 3..29, hotbar 30..38. Covers the furnace, blast furnace, and
 //! smoker, which differ only in textures.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 
 use super::common::FONT_SIZE;
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_clipped_sprite,
-    push_cursor_stack, push_panel_offset, resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_clipped_sprite, push_cursor_stack,
+    push_panel_offset,
 };
-use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
 const SLOT_INGREDIENT: u16 = 0;
@@ -28,7 +25,7 @@ const DATA_LIT_DURATION: usize = 1;
 const DATA_COOKING_PROGRESS: usize = 2;
 const DATA_COOKING_TOTAL_TIME: usize = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FurnaceVariant {
     Furnace,
     BlastFurnace,
@@ -97,8 +94,6 @@ pub fn build_furnace(
     data: &[i16],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     x_offset: f32,
     deferred_cursor: Option<&mut ItemStack>,
@@ -110,15 +105,7 @@ pub fn build_furnace(
     panel.label(elements, title_x, 6.0, title);
     panel.label(elements, 8.0, 72.0, "Inventory");
 
-    let mut ctx = SlotCtx::new(
-        elements,
-        &panel,
-        cursor,
-        ContainerKind::Furnace,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &panel, cursor, input);
 
     ctx.player_rows(slots, SLOT_MAIN_BASE, SLOT_HOTBAR_BASE, 84.0);
 
@@ -127,7 +114,7 @@ pub fn build_furnace(
     ctx.slot(56.0, 53.0, item(SLOT_FUEL), None, SLOT_FUEL);
     ctx.slot(116.0, 35.0, item(SLOT_RESULT), None, SLOT_RESULT);
 
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
 
     if let Some(out) = deferred_cursor {
         *out = shown_cursor;
@@ -135,24 +122,7 @@ pub fn build_furnace(
         push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
     }
 
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        ContainerKind::Furnace,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-
-    ContainerResult {
-        clicked_outside,
-        ops,
-        button: None,
-        hovered,
-    }
+    result
 }
 
 /// The flame (remaining fuel, bottom-anchored) and arrow (cook progress,

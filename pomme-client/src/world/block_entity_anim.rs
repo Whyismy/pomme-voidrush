@@ -97,6 +97,15 @@ impl BlockEntityAnimStore {
         entry.opening = count > 0;
     }
 
+    /// The containers whose lid went on opening in the last tick, with how
+    /// far it was and is open.
+    pub fn opening(&self) -> impl Iterator<Item = (BlockPos, f32, f32)> + '_ {
+        self.containers
+            .iter()
+            .filter(|(_, anim)| anim.opening && anim.openness > anim.prev_openness)
+            .map(|(&pos, anim)| (pos, anim.prev_openness, anim.openness))
+    }
+
     pub fn container(&self, pos: &BlockPos) -> Option<&ContainerAnim> {
         self.containers.get(pos)
     }

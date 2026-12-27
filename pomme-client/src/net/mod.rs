@@ -23,9 +23,14 @@ pub mod item_codec;
 pub mod known_packs;
 mod lifecycle_wire;
 mod map_wire;
+#[cfg(test)]
+mod menu_corpus;
+#[cfg(test)]
+mod outbound_corpus;
 mod player_info_wire;
 mod player_wire;
 mod recipe_wire;
+mod registry_wire;
 pub mod resolve;
 mod scoreboard_wire;
 pub mod sender;
@@ -68,7 +73,7 @@ pub struct PacketLightData {
 fn read_raw_packet<P>(
     packet_id: u32,
     payload: &[u8],
-    read: fn(
+    read: impl FnOnce(
         &str,
         &mut pomme_protocol::codec::Reader,
     ) -> Option<pomme_protocol::codec::DecodeResult<P>>,
@@ -124,7 +129,46 @@ pub struct DimensionInfo {
     pub environment: Box<crate::world::environment::Environment>,
 }
 
+/// The events `next` hands out, those that came [`NetworkEvent::Together`]
+/// singly as well.
+pub struct OneByOne<F> {
+    next: F,
+    rest: std::vec::IntoIter<NetworkEvent>,
+}
+
+impl<F: FnMut() -> Option<NetworkEvent>> OneByOne<F> {
+    pub fn new(next: F) -> Self {
+        Self {
+            next,
+            rest: Vec::new().into_iter(),
+        }
+    }
+}
+
+impl<F: FnMut() -> Option<NetworkEvent>> Iterator for OneByOne<F> {
+    type Item = NetworkEvent;
+
+    fn next(&mut self) -> Option<NetworkEvent> {
+        loop {
+            if let Some(event) = self.rest.next() {
+                return Some(event);
+            }
+            match (self.next)()? {
+                NetworkEvent::Together(events) => self.rest = events.into_iter(),
+                event => return Some(event),
+            }
+        }
+    }
+}
+
 pub enum NetworkEvent {
+    /// Everything one packet did, or a whole bundle of them, which no tick may
+    /// fall into: vanilla handles a packet, and a `ClientboundBundlePacket`,
+    /// in one go. Read by way of [`OneByOne`].
+    Together(Vec<NetworkEvent>),
+    /// A reply found on the network thread that vanilla gives from the main
+    /// one, in turn with the packets around it.
+    Answer(sender::Outbound),
     /// Ordered before login/configuration events on both transports.
     ProtocolSelected {
         protocol: i32,
@@ -135,6 +179,8 @@ pub enum NetworkEvent {
     /// and again whenever a tag update replaces the dialog tags.
     DialogRegistry(Arc<crate::ui::server_dialog::DialogRegistry>),
     ItemTags(crate::recipe::ItemTags),
+    /// The enchantments' tags, by protocol id.
+    EnchantmentTags(std::collections::HashMap<String, Vec<usize>>),
     BlockTags {
         tags: Vec<(String, Vec<i32>)>,
     },
@@ -418,14 +464,22 @@ pub enum NetworkEvent {
         name: String,
     },
     CommandTree {
-        tree: Arc<crate::net::commands::CommandTree>,
+        tree: commands::CommandTree,
     },
+    /// The names of the registries and their tags changed.
+    CommandWords(Arc<commands::Words>),
     CommandSuggestions {
         id: u32,
-        /// Offset into the command string (as sent, including the leading `/`)
-        /// where the completed range begins.
+        /// The range they complete, in the text as sent (its leading `/`
+        /// included) and in UTF-16 code units.
         start: usize,
+        length: usize,
         options: Vec<crate::ui::chat::ChatSuggestion>,
+    },
+    /// `ClientSuggestionProvider.modifyCustomCompletions`.
+    CustomChatCompletions {
+        action: azalea_protocol::packets::game::c_custom_chat_completions::Action,
+        entries: Vec<String>,
     },
     BlockUpdate {
         pos: BlockPos,
@@ -792,6 +846,8 @@ pub enum NetworkEvent {
         hardcore: bool,
         show_death_screen: bool,
         online_mode: bool,
+        /// The ids of the levels the server has.
+        levels: Vec<String>,
     },
     SecureChatEnforced {
         enforced: bool,
@@ -809,6 +865,11 @@ pub enum NetworkEvent {
     PlayerRespawned {
         keep_entity_data: bool,
         keep_attribute_modifiers: bool,
+    },
+    /// `CommonPlayerSpawnInfo.portalCooldown`: how long the portals of the
+    /// level the player joins do nothing.
+    PortalCooldown {
+        ticks: u32,
     },
     PlayerDied {
         player_id: i32,

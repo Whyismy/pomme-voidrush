@@ -1,6 +1,7 @@
 use azalea_protocol::packets::game::ServerboundGamePacket;
 use tokio::sync::mpsc;
 
+use super::commands::CommandTree;
 use crate::recipe::{RecipeBookType, RecipeDisplayId};
 
 /// An outbound game packet: either an azalea-serialized packet or bytes
@@ -12,8 +13,7 @@ pub enum Outbound {
     Raw(Vec<u8>),
     /// A click on an entity, which wire versions tell differently.
     EntityClick(EntityClick),
-    /// Typed chat, or a command with its leading `/`.
-    ChatInput(String),
+    ChatInput(ChatInput),
     /// Vanilla `handleLogin`'s chat reset.
     ChatLogin {
         online_mode: bool,
@@ -28,6 +28,28 @@ pub enum Outbound {
     /// Starts or stops the harness recording what is written.
     #[cfg(feature = "test-harness")]
     Trace(bool),
+}
+
+/// Typed chat, or a command with its leading `/`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatInput {
+    pub text: String,
+    /// The arguments of a command that are to be signed, by name.
+    pub signed: Vec<(String, String)>,
+}
+
+impl ChatInput {
+    /// Reads a command by those of `tree`, for a player who may use
+    /// `selectors` or may not.
+    pub fn new(text: String, tree: &CommandTree, selectors: bool) -> Self {
+        let signed = text
+            .strip_prefix('/')
+            .map(|command| tree.signable_arguments(command, selectors));
+        Self {
+            signed: signed.unwrap_or_default(),
+            text,
+        }
+    }
 }
 
 /// Vanilla `MultiPlayerGameMode.attack`, and `interactAt` with `interact`.
@@ -94,8 +116,8 @@ impl PacketSender {
         self.queue(Outbound::EntityClick(click));
     }
 
-    pub fn send_chat(&self, input: String) {
-        if crate::frame_log::handle_chat(&input) {
+    pub fn send_chat(&self, input: ChatInput) {
+        if crate::frame_log::handle_chat(&input.text) {
             return;
         }
         self.queue(Outbound::ChatInput(input));
@@ -175,7 +197,7 @@ impl PacketSender {
         true
     }
 
-    fn queue(&self, out: Outbound) {
+    pub(crate) fn queue(&self, out: Outbound) {
         if let Err(e) = self.tx.send(out) {
             tracing::error!("Failed to queue outbound packet: {e}");
         }

@@ -7,6 +7,7 @@ pub mod chat;
 pub mod chest;
 pub mod common;
 pub mod container;
+pub mod container_mouse;
 pub mod crafter;
 pub mod crafting_table;
 pub mod creative_inventory;

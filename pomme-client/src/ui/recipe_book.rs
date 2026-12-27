@@ -555,6 +555,8 @@ pub struct RecipeBookFrame {
     pub panel_scale: f32,
     pub consumed_left_click: bool,
     pub consumed_right_click: bool,
+    /// Its button was pressed (`onRecipeBookButtonClick`).
+    pub toggled: bool,
 }
 
 #[derive(Clone)]
@@ -769,7 +771,9 @@ pub fn handle_input(
         gs,
         main_x_offset(book, spec.kind, screen_w, gs),
     );
-    if !consumed && click == Some(Click::Left) && hit_test(cursor, toggle_rect(spec, &main)) {
+    let toggled =
+        !consumed && click == Some(Click::Left) && hit_test(cursor, toggle_rect(spec, &main));
+    if toggled {
         let open = !visible(book, spec.kind);
         state.set_book_open(book, sender, spec.kind, open);
         consumed = true;
@@ -810,6 +814,7 @@ pub fn handle_input(
         panel_scale: main_panel(spec, screen_w, screen_h, gs, main_x_offset).scale,
         consumed_left_click: consumed && click == Some(Click::Left),
         consumed_right_click: consumed && click == Some(Click::Right),
+        toggled,
     }
 }
 
@@ -1136,31 +1141,29 @@ fn lang_or(key: &str, fallback: &str) -> String {
     crate::lang::translate(key).unwrap_or(fallback).to_owned()
 }
 
-pub fn click_hits_book(
+/// Where beside its panel a press isn't outside the screen
+/// (`RecipeBookComponent.hasClickedOutside`): the strip of an open book, and
+/// its selected tab.
+pub fn beside(
+    state: &RecipeBookUiState,
     book: &RecipeBookState,
-    kind: RecipeBookType,
+    spec: RecipeBookScreenSpec,
     screen_w: f32,
     screen_h: f32,
     gs: f32,
-    cursor: (f32, f32),
-) -> bool {
-    if !visible(book, kind) {
-        return false;
+) -> Vec<[f32; 4]> {
+    if !visible(book, spec.kind) {
+        return Vec::new();
     }
-    let narrow = width_too_narrow(screen_w, gs);
-    if narrow {
-        return true;
-    }
-    let (bx, by, scale) = book_origin(screen_w, screen_h, gs, false);
-    hit_test(
-        cursor,
-        [
-            bx - 30.0 * scale,
-            by,
-            (BOOK_W + 30.0) * scale,
-            BOOK_H * scale,
-        ],
-    )
+    let x_offset = main_x_offset(book, spec.kind, screen_w, gs);
+    let main = main_panel(spec, screen_w, screen_h, gs, x_offset);
+    let strip = BOOK_W * main.scale;
+    let mut rects = vec![[main.x - strip, main.y, strip, spec.panel_h * main.scale]];
+    let layout = BookLayout::new(screen_w, screen_h, gs, width_too_narrow(screen_w, gs));
+    let mut tabs = state.view.iter().flat_map(|view| &view.tabs);
+    let selected = tabs.position(|tab| tab.category == state.selected_tab);
+    rects.extend(selected.map(|index| layout.tab(index)));
+    rects
 }
 
 fn tabs_for(kind: RecipeBookType) -> &'static [TabInfo] {
@@ -1999,7 +2002,9 @@ fn slot_stacks(slot: &SlotDisplay, book: &RecipeBookState) -> Vec<ResolvedSlotSt
     };
     match slot {
         SlotDisplay::Empty => Vec::new(),
-        SlotDisplay::AnyFuel => vanilla_fuel_items(book.item_tags())
+        SlotDisplay::AnyFuel => book
+            .item_tags()
+            .fuel()
             .into_iter()
             .filter_map(basic)
             .collect(),
@@ -2177,105 +2182,6 @@ enum GhostSlotRole {
     Result {
         big: bool,
     },
-}
-
-fn vanilla_fuel_items(tags: &ItemTags) -> Vec<u32> {
-    use azalea_registry::builtin::ItemKind as I;
-
-    fn push_item(out: &mut Vec<u32>, seen: &mut HashSet<u32>, item: I) {
-        let id = item.to_u32();
-        if seen.insert(id) {
-            out.push(id);
-        }
-    }
-
-    fn push_tag(out: &mut Vec<u32>, seen: &mut HashSet<u32>, tags: &ItemTags, tag: &str) {
-        if let Some(items) = tags.ordered(tag) {
-            for &id in items {
-                if seen.insert(id) {
-                    out.push(id);
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    push_item(&mut out, &mut seen, I::LavaBucket);
-    push_item(&mut out, &mut seen, I::CoalBlock);
-    push_item(&mut out, &mut seen, I::BlazeRod);
-    push_item(&mut out, &mut seen, I::Coal);
-    push_item(&mut out, &mut seen, I::Charcoal);
-    push_tag(&mut out, &mut seen, tags, "minecraft:logs");
-    push_tag(&mut out, &mut seen, tags, "minecraft:bamboo_blocks");
-    push_tag(&mut out, &mut seen, tags, "minecraft:planks");
-    push_item(&mut out, &mut seen, I::BambooMosaic);
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_stairs");
-    push_item(&mut out, &mut seen, I::BambooMosaicStairs);
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_slabs");
-    push_item(&mut out, &mut seen, I::BambooMosaicSlab);
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_trapdoors");
-    push_tag(
-        &mut out,
-        &mut seen,
-        tags,
-        "minecraft:wooden_pressure_plates",
-    );
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_shelves");
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_fences");
-    push_tag(&mut out, &mut seen, tags, "minecraft:fence_gates");
-    push_item(&mut out, &mut seen, I::NoteBlock);
-    push_item(&mut out, &mut seen, I::Bookshelf);
-    push_item(&mut out, &mut seen, I::ChiseledBookshelf);
-    push_item(&mut out, &mut seen, I::Lectern);
-    push_item(&mut out, &mut seen, I::Jukebox);
-    push_item(&mut out, &mut seen, I::Chest);
-    push_item(&mut out, &mut seen, I::TrappedChest);
-    push_item(&mut out, &mut seen, I::CraftingTable);
-    push_item(&mut out, &mut seen, I::DaylightDetector);
-    push_tag(&mut out, &mut seen, tags, "minecraft:banners");
-    push_item(&mut out, &mut seen, I::Bow);
-    push_item(&mut out, &mut seen, I::FishingRod);
-    push_item(&mut out, &mut seen, I::Ladder);
-    push_tag(&mut out, &mut seen, tags, "minecraft:signs");
-    push_tag(&mut out, &mut seen, tags, "minecraft:hanging_signs");
-    push_item(&mut out, &mut seen, I::WoodenShovel);
-    push_item(&mut out, &mut seen, I::WoodenSword);
-    push_item(&mut out, &mut seen, I::WoodenSpear);
-    push_item(&mut out, &mut seen, I::WoodenHoe);
-    push_item(&mut out, &mut seen, I::WoodenAxe);
-    push_item(&mut out, &mut seen, I::WoodenPickaxe);
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_doors");
-    push_tag(&mut out, &mut seen, tags, "minecraft:boats");
-    push_tag(&mut out, &mut seen, tags, "minecraft:wool");
-    push_tag(&mut out, &mut seen, tags, "minecraft:wooden_buttons");
-    push_item(&mut out, &mut seen, I::Stick);
-    push_tag(&mut out, &mut seen, tags, "minecraft:saplings");
-    push_item(&mut out, &mut seen, I::Bowl);
-    push_tag(&mut out, &mut seen, tags, "minecraft:wool_carpets");
-    push_item(&mut out, &mut seen, I::DriedKelpBlock);
-    push_item(&mut out, &mut seen, I::Crossbow);
-    push_item(&mut out, &mut seen, I::Bamboo);
-    push_item(&mut out, &mut seen, I::DeadBush);
-    push_item(&mut out, &mut seen, I::ShortDryGrass);
-    push_item(&mut out, &mut seen, I::TallDryGrass);
-    push_item(&mut out, &mut seen, I::Scaffolding);
-    push_item(&mut out, &mut seen, I::Loom);
-    push_item(&mut out, &mut seen, I::Barrel);
-    push_item(&mut out, &mut seen, I::CartographyTable);
-    push_item(&mut out, &mut seen, I::FletchingTable);
-    push_item(&mut out, &mut seen, I::SmithingTable);
-    push_item(&mut out, &mut seen, I::Composter);
-    push_item(&mut out, &mut seen, I::Azalea);
-    push_item(&mut out, &mut seen, I::FloweringAzalea);
-    push_item(&mut out, &mut seen, I::MangroveRoots);
-    push_item(&mut out, &mut seen, I::LeafLitter);
-
-    if let Some(non_flammable) = tags.get("minecraft:non_flammable_wood") {
-        out.retain(|id| !non_flammable.contains(id));
-    }
-    out
 }
 
 fn push_book_stack(
@@ -3166,24 +3072,6 @@ mod tests {
         assert!(!width_too_narrow(758.0, 2.0));
     }
 
-    #[test]
-    fn vanilla_fuel_items_preserve_tag_order_and_exclude_non_flammable_wood() {
-        use azalea_registry::builtin::ItemKind as I;
-
-        let oak = I::OakLog.to_u32();
-        let mangrove = I::MangroveLog.to_u32();
-        let crimson = I::CrimsonStem.to_u32();
-        let tags = ItemTags::from_entries([
-            ("minecraft:logs".into(), vec![mangrove, oak, crimson]),
-            ("minecraft:non_flammable_wood".into(), vec![crimson]),
-        ]);
-
-        let fuels = vanilla_fuel_items(&tags);
-        let mangrove_pos = fuels.iter().position(|id| *id == mangrove).unwrap();
-        let oak_pos = fuels.iter().position(|id| *id == oak).unwrap();
-        assert!(mangrove_pos < oak_pos);
-        assert!(!fuels.contains(&crimson));
-    }
     #[test]
     fn crafting_search_collections_follow_vanilla_category_order() {
         let mut book = RecipeBookState::default();

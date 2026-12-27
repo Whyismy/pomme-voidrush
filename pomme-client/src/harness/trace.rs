@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use winit::keyboard::KeyCode;
+
 use crate::app::core::AppCore;
 use crate::app::input::Action;
 use crate::app::phases::Gfx;
 use crate::app::phases::in_game::GameState;
 use crate::entity::components::LookDirection;
 use crate::net::connection::ConnectionHandle;
+use crate::ui::chat::ChatMethod;
 
 /// Every game frame written since the recording began, in the session's own
 /// protocol.
@@ -36,7 +39,7 @@ pub fn record(frame: &[u8]) {
 thread_local! {
     /// The scenario being played, run from inside the frame's tick loop.
     static CURRENT: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
-    /// The keys and buttons held down.
+    /// The keys and buttons held down, as `key right` and `mouse right`.
     static HELD: std::cell::RefCell<std::collections::BTreeSet<String>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
@@ -316,7 +319,7 @@ impl Trace {
             }
             match self.lines.pop_front().expect("checked above") {
                 Line::Command(command) => {
-                    connection.packet_tx.send_chat(format!("/{command}"));
+                    core.send_chat_message(connection, game, format!("/{command}"));
                     if self.step && !matches!(self.lines.front(), Some(Line::Command(_))) {
                         self.hear_answers(connection);
                     }
@@ -338,12 +341,12 @@ impl Trace {
                     } else {
                         ""
                     };
-                    connection.packet_tx.send_chat(format!("/{from}{command}"));
+                    core.send_chat_message(connection, game, format!("/{from}{command}"));
                     self.hear_answers(connection);
                 }
                 Line::Act(_, words) => {
                     act(core, gfx, connection, game, &words)?;
-                    self.asks |= matches!(words[0].as_str(), "key" | "mouse");
+                    self.asks |= matches!(words[0].as_str(), "key" | "mouse" | "type" | "press");
                 }
                 Line::End(_) => {
                     connection.packet_tx.trace(false);
@@ -439,6 +442,17 @@ const KEYS: [(&str, Action); 9] = [
     ("swap", Action::SwapOffhand),
 ];
 
+/// Those a screen gets.
+const SCREEN_KEYS: [(&str, KeyCode); 7] = [
+    ("enter", KeyCode::Enter),
+    ("tab", KeyCode::Tab),
+    ("backspace", KeyCode::Backspace),
+    ("up", KeyCode::ArrowUp),
+    ("down", KeyCode::ArrowDown),
+    ("left", KeyCode::ArrowLeft),
+    ("right", KeyCode::ArrowRight),
+];
+
 fn key(core: &mut AppCore, name: &str, down: bool) -> Result<(), String> {
     let action = match name.strip_prefix("slot") {
         Some(slot) => Action::from_id(&format!("key.hotbar.{slot}")),
@@ -452,12 +466,13 @@ fn key(core: &mut AppCore, name: &str, down: bool) -> Result<(), String> {
 
 /// Whether a key or button changes: vanilla's test input holds each once,
 /// however often a script says so.
-fn changes(name: &str, down: bool) -> bool {
+fn changes(kind: &str, name: &str, down: bool) -> bool {
+    let what = format!("{kind} {name}");
     HELD.with_borrow_mut(|held| {
         if down {
-            held.insert(name.to_owned())
+            held.insert(what)
         } else {
-            held.remove(name)
+            held.remove(&what)
         }
     })
 }
@@ -466,8 +481,12 @@ fn changes(name: &str, down: bool) -> bool {
 /// after a scenario.
 fn release_all(core: &mut AppCore, game: &mut GameState) {
     HELD.with_borrow_mut(|held| held.clear());
-    if game.inventory_open || game.open_container.is_some() {
-        game.close_inventory();
+    if game.chat.is_open() {
+        game.chat
+            .close(crate::ui::chat::ChatExitReason::Interrupted);
+    }
+    if game.menu_is_up() {
+        game.leave_menu();
     }
     for (name, _) in KEYS {
         let _ = key(core, name, false);
@@ -491,8 +510,8 @@ pub(super) fn act(
 ) -> Result<(), String> {
     use winit::event::{ElementState, MouseButton};
     let words: Vec<_> = words.iter().map(String::as_str).collect();
-    if let ["key" | "mouse", name, state] = words[..]
-        && !changes(name, state == "down")
+    if let [kind @ ("key" | "mouse"), name, state] = words[..]
+        && !changes(kind, name, state == "down")
     {
         return Ok(());
     }
@@ -500,8 +519,8 @@ pub(super) fn act(
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {
-                if game.inventory_open || game.open_container.is_some() {
-                    game.close_inventory();
+                if game.menu_is_up() {
+                    game.leave_menu();
                 } else if game.rides_inventory_holder() {
                     game.ask_for_ride_inventory(&connection.packet_tx);
                 } else {
@@ -511,7 +530,36 @@ pub(super) fn act(
             }
             Ok(())
         }
+        ["key", name @ ("chat" | "command"), state] => {
+            if state == "down" && !game.chat.is_open() && !game.menu_is_up() {
+                game.key_opened_screen = true;
+                game.open_chat(match name {
+                    "chat" => ChatMethod::Message,
+                    _ => ChatMethod::Command,
+                });
+                core.input.text_capture = true;
+            }
+            Ok(())
+        }
         ["key", name, state] => key(core, name, state == "down"),
+        // A `_` is a space.
+        ["type", text] => {
+            let text = text.replace('_', " ");
+            core.input.harness_type(None, Some(&text));
+            Ok(())
+        }
+        ["press", "escape"] => {
+            if game.escape_chat() {
+                core.apply_cursor_grab(&gfx.window, Some(game));
+            }
+            Ok(())
+        }
+        ["press", name] => {
+            let code = SCREEN_KEYS.iter().find(|(id, _)| *id == name);
+            let (_, code) = code.ok_or_else(|| format!("no key {name}"))?;
+            core.input.harness_type(Some(*code), None);
+            Ok(())
+        }
         ["mouse", button, state] => {
             core.input.on_mouse_button(
                 match button {

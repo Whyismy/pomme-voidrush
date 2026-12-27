@@ -5,6 +5,7 @@ pub mod entity_ticks;
 pub mod input;
 mod install;
 pub mod level_load;
+pub mod menu;
 pub mod phases;
 pub mod riding;
 mod sniffer;
@@ -905,7 +906,7 @@ impl ApplicationHandler for App {
                                             .key_bindings
                                             .matches_key(Action::Close, code) =>
                                         {
-                                            game.close_creative_inventory();
+                                            game.leave_menu();
                                             self.core
                                                 .input
                                                 .clear_action(crate::app::input::Action::OpenMenu);

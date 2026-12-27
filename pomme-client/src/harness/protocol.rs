@@ -4,9 +4,11 @@
 use std::path::PathBuf;
 
 use azalea_inventory::ItemStack;
+use azalea_inventory::operations::ClickType;
 use serde::{Deserialize, Serialize};
 
 use crate::app::phases::in_game::GameState;
+use crate::player::menu_click::MenuClick;
 use crate::renderer::pipelines::entity_renderer::{
     CAT_VARIANT_ORDER, CHICKEN_VARIANT_ORDER, COW_VARIANT_ORDER, WOLF_VARIANT_ORDER,
 };
@@ -166,8 +168,8 @@ pub struct Bind {
     pub keys: Option<Vec<String>>,
 }
 
-/// A creative item-tab cell: one of `slot` (hotbar, 36-44) or `catalog`,
-/// optionally `offset` GUI pixels from its centre.
+/// A slot of the creative inventory: one of `slot` (the player's, 36-44 on an
+/// item tab) or `catalog`, optionally `offset` GUI pixels from its centre.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hover {
@@ -198,22 +200,13 @@ pub enum ClickKind {
 }
 
 impl Click {
-    pub fn operation(self) -> azalea_inventory::operations::ClickOperation {
-        use azalea_inventory::operations::{
-            ClickOperation, PickupClick, QuickMoveClick, SwapClick,
-        };
-        let slot = self.slot;
+    pub fn menu_click(self) -> MenuClick {
+        let slot = self.slot as i16;
         match self.op {
-            ClickKind::PickupLeft => ClickOperation::Pickup(PickupClick::Left { slot: Some(slot) }),
-            ClickKind::PickupRight => {
-                ClickOperation::Pickup(PickupClick::Right { slot: Some(slot) })
-            }
-            ClickKind::QuickMove => QuickMoveClick::Left { slot }.into(),
-            ClickKind::Swap { hotbar } => SwapClick {
-                source_slot: slot,
-                target_slot: hotbar,
-            }
-            .into(),
+            ClickKind::PickupLeft => MenuClick::new(slot, 0, ClickType::Pickup),
+            ClickKind::PickupRight => MenuClick::new(slot, 1, ClickType::Pickup),
+            ClickKind::QuickMove => MenuClick::new(slot, 0, ClickType::QuickMove),
+            ClickKind::Swap { hotbar } => MenuClick::swap(self.slot, usize::from(hotbar)),
         }
     }
 }

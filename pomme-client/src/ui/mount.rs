@@ -3,18 +3,24 @@
 //! three rows of its chest's columns.
 // TODO: the mount itself, drawn in the frame beside its slots.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 use azalea_registry::builtin::EntityKind;
 
 use super::chest::build_slots;
 use super::common::SLOT_STRIDE;
-use super::container::{
-    ContainerInput, ContainerResult, DragState, push_clipped_sprite, push_panel,
-};
-use crate::player::menu_click::{ContainerKind, MountArmor};
+use super::container::{ContainerInput, ContainerResult, push_clipped_sprite, push_panel};
+use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
+
+/// What a mount can wear in its inventory's armor slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountArmor {
+    None,
+    Horse,
+    /// A llama's carpet.
+    Llama,
+    Nautilus,
+}
 
 /// Where a slot this mount has no use of is put: nowhere on screen.
 const NOWHERE: (f32, f32) = (-10_000.0, -10_000.0);
@@ -49,8 +55,7 @@ pub fn kind_name(kind: EntityKind) -> String {
     name
 }
 
-/// `shape` is the mount's columns, whether it takes a saddle, what it
-/// wears, and whether it is a nautilus.
+/// The inventory of a `mount` whose chest has `columns`, if it has one.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     elements: &mut Vec<MenuElement>,
@@ -60,13 +65,11 @@ pub fn build(
     input: &ContainerInput,
     slots: &[ItemStack],
     title: &str,
-    shape: (u8, bool, MountArmor, bool),
+    (columns, mount): (u8, EntityKind),
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
-    let (columns, saddle, armor, nautilus) = shape;
+    let (saddle, armor, nautilus) = slots_of(mount).unwrap_or((false, MountArmor::None, false));
     let panel = push_panel(
         elements,
         screen_w,
@@ -119,11 +122,7 @@ pub fn build(
         &panel,
         cursor,
         input,
-        ContainerKind::Mount {
-            columns,
-            saddle,
-            armor,
-        },
+        ContainerKind::Mount { columns, mount },
         84.0,
         &|slot| match slot {
             0 if saddle => (8.0, 18.0),
@@ -140,8 +139,6 @@ pub fn build(
         },
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
@@ -177,8 +174,7 @@ mod tests {
         // inventory.
         let donkey = ContainerKind::Mount {
             columns: 5,
-            saddle: true,
-            armor: MountArmor::None,
+            mount: EntityKind::Donkey,
         };
         assert_eq!((donkey.inv_start(), donkey.slot_count()), (17, 53));
     }

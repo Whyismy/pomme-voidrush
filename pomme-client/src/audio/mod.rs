@@ -384,6 +384,11 @@ impl AudioEngine {
         self.send(AudioCommand::ReloadAssets);
     }
 
+    /// The ids of the sound events the client and its packs have.
+    pub fn sound_names(&self) -> std::sync::Arc<[String]> {
+        self.sounds.names()
+    }
+
     /// Forgets the sounds the worker is about to drop without reporting
     /// completion. `play_menu_track` parks the delay at `i32::MAX` and waits
     /// for that report, so the delay has to be re-rolled here or menu music

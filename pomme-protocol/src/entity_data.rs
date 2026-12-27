@@ -193,8 +193,8 @@ macro_rules! serializers_26_2 {
     // BlockPos
     S::Skip(Long),
     S::OptionalBlockPos,
-    // Direction
-    S::Skip(ENUM),
+    // Direction: an idMapper VarInt, read like INT.
+    S::Int,
     // OPTIONAL_LIVING_ENTITY_REFERENCE: EntityReference.java:34
     S::OptionalUuid,
     S::BlockState,
@@ -248,7 +248,7 @@ macro_rules! serializers_26_2 {
 pub static SERIALIZERS_26_2: &[Serializer] = serializers_26_2!();
 
 /// 26.3 appended `DYE_COLOR` (`DyeColor.STREAM_CODEC`, an `idMapper` enum).
-pub static SERIALIZERS_26_3: &[Serializer] = serializers_26_2!(S::Skip(ENUM));
+pub static SERIALIZERS_26_3: &[Serializer] = serializers_26_2!(S::Int);
 
 impl ItemCodec {
     /// `ClientboundSetEntityDataPacket.unpack`: entries up to the end marker.

@@ -134,8 +134,10 @@ License: MIT.
 
 `pomme-block` is a data-free shim patched in place of azalea-block, keeping its
 public types so the rest of azalea compiles while block semantics come from
-Pomme's own per-version tables. Azalea itself remains a dependency for the
-typed protocol layer.
+Pomme's own per-version tables. `third_party/azalea` holds copies of
+azalea-registry, azalea-inventory and azalea-entity with the items, blocks and
+entities of 26.3 added. Azalea itself remains a dependency for the typed
+protocol layer.
 
 Source: <https://github.com/azalea-rs/azalea>
 

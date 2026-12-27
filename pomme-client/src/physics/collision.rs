@@ -274,8 +274,18 @@ pub fn collect_block_aabbs(
     aabbs
 }
 
+/// Vanilla `CollisionGetter.noCollision`: no block, solid entity or wall of
+/// the world border stands in `aabb`.
 pub fn no_collision(world: CollisionWorld<'_>, aabb: &Aabb, ctx: &CollisionContext) -> bool {
-    collect_block_aabbs(world, aabb, ctx).is_empty() && world.entity_boxes(aabb).next().is_none()
+    let mut walls = Vec::new();
+    if let Some(border) = world.border {
+        border.add_walls(aabb, aabb, &mut walls);
+    }
+    // `Shapes.joinIsNotEmpty` passes over an overlap this thin.
+    let within = aabb.deflate(1.0e-7);
+    !walls.iter().any(|wall| wall.intersects(&within))
+        && collect_block_aabbs(world, aabb, ctx).is_empty()
+        && world.entity_boxes(aabb).next().is_none()
 }
 
 /// Vanilla `CollisionGetter.collidesWithSuffocatingBlock`.
@@ -666,6 +676,25 @@ mod tests {
                 .shulker_lid(state, pos)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_border_stands_in_the_way_of_what_is_inside_it() {
+        let chunks = ChunkStore::new(2);
+        let mut border = crate::world::border::WorldBorder::default();
+        border.apply(crate::world::border::BorderUpdate::Size { size: 10.0 });
+        let world = CollisionWorld {
+            border: Some(&border),
+            ..CollisionWorld::new(&chunks, BlockStateTable::native())
+        };
+        let free = |x: f64| {
+            let aabb = Aabb::from_center(dvec3(x, 64.0, 0.0), 0.3, 0.9);
+            no_collision(world, &aabb, &CollisionContext::EMPTY)
+        };
+        assert!(free(0.0) && free(4.7));
+        assert!(!free(4.71) && !free(5.0));
+        // Well outside, the walls let everything through.
+        assert!(free(40.0));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use azalea_inventory::ItemStackData;
 use azalea_inventory::components::{CustomName, EquipmentSlot, Equippable, MaxDamage};
 use azalea_registry::builtin::EntityKind;
 use azalea_registry::{HolderSet, Registry};
+use glam::DVec3;
 use uuid::Uuid;
 
 use super::interaction::stack_component;
@@ -70,6 +71,10 @@ pub enum Thing {
     /// block, primed TNT, a projectile a hit sends back.
     Unhurt,
     LeashKnot,
+    /// `Cushion`, by whether someone sits on it.
+    Cushion {
+        ridden: bool,
+    },
 }
 
 impl Thing {
@@ -78,7 +83,11 @@ impl Thing {
     pub fn lands(self) -> bool {
         !matches!(
             self,
-            Self::Interaction { .. } | Self::Frame { .. } | Self::Unhurt | Self::LeashKnot
+            Self::Interaction { .. }
+                | Self::Frame { .. }
+                | Self::Unhurt
+                | Self::LeashKnot
+                | Self::Cushion { .. }
         )
     }
 }
@@ -93,6 +102,8 @@ pub struct Click<'a> {
     pub sneaking: bool,
     pub game_master: bool,
     pub player: Uuid,
+    /// Where the player's feet are.
+    pub position: DVec3,
 }
 
 /// What ties the clicked entity to others.
@@ -191,6 +202,8 @@ pub fn use_thing(click: &Click, thing: Thing, ties: Ties) -> EntityUse {
         Thing::Interaction { response } => UseResult::Success { swing: response },
         Thing::Inert | Thing::Unhurt => UseResult::Pass,
         Thing::LeashKnot => SUCCESS,
+        Thing::Cushion { ridden } if click.sneaking || ridden => UseResult::Pass,
+        Thing::Cushion { .. } => CONSUME,
         Thing::Frame { holds } if holds || click.stack.is_some() => SUCCESS,
         Thing::Frame { .. } => UseResult::Pass,
         Thing::Boat { chest } => first([click.leash(ties), click.leash_end(ties)], || {
@@ -438,12 +451,13 @@ fn mob_interact(click: &Click, mob: &LivingEntity, ties: Ties) -> UseResult {
         ),
         K::Sheep if click.holds("shears") => CONSUME,
         K::Sheep => simple("sheep_food"),
-        // TODO: a dancing one also takes an amethyst shard while it holds
-        // something; dancing isn't tracked.
         K::Allay => {
             let carries = worn(mob, EquipmentSlot::Mainhand);
+            // A server from before the tag takes the one item in it.
+            let shard = click.in_tag("duplicates_allays") || click.holds("amethyst_shard");
+            let duplicates = mob.allay.dancing && !mob.allay.has_duplicated && shard;
             when(
-                (!carries && !empty) || (carries && click.main_hand && empty),
+                duplicates || (!carries && !empty) || (carries && click.main_hand && empty),
                 UseResult::Pass,
             )
         }
@@ -530,8 +544,13 @@ fn mob_interact(click: &Click, mob: &LivingEntity, ties: Ties) -> UseResult {
             first([animal(mob, food)], || SUCCESS)
         }
         // `Ocelot.isTrusting`.
-        // TODO: only within three blocks, which `use_living` isn't told.
-        K::Ocelot => when(!tame && click.in_tag("ocelot_food"), simple("ocelot_food")),
+        K::Ocelot => {
+            let near = click.position.distance_squared(mob.position.into()) < 9.0;
+            when(
+                !tame && near && click.in_tag("ocelot_food"),
+                simple("ocelot_food"),
+            )
+        }
         K::Parrot => when(
             (!tame && click.in_tag("parrot_food"))
                 || click.in_tag("parrot_poisonous_food")
@@ -700,6 +719,7 @@ mod tests {
             sneaking: false,
             game_master: false,
             player: Uuid::nil(),
+            position: DVec3::ZERO,
         }
     }
 

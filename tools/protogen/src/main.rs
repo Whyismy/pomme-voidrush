@@ -294,29 +294,7 @@ fn generate(
     Ok(())
 }
 
-/// The static registries whose numeric ids reach the client over the wire
-/// and can shift between versions, whether remapped or only named for decoding.
-const CLIENT_REGISTRIES: [&str; 17] = [
-    "attribute",
-    "block_entity_type",
-    "command_argument_type",
-    "consume_effect_type",
-    "data_component_type",
-    "debug_subscription",
-    "entity_type",
-    "game_event",
-    "item",
-    "menu",
-    "number_format_type",
-    "particle_type",
-    "position_source_type",
-    "recipe_display",
-    "recipe_serializer",
-    "slot_display",
-    "sound_event",
-];
-
-/// Emits the ordered names (id == index) of `CLIENT_REGISTRIES` from the
+/// Emits the ordered names (id == index) of every registry in the
 /// data-generator report, alongside the version/protocol pair.
 fn generate_registries(root: &Path, version: &str, out_path: &str) -> Result<(), Error> {
     let report_path = root.join("generated/reports/registries.json");
@@ -325,18 +303,14 @@ fn generate_registries(root: &Path, version: &str, out_path: &str) -> Result<(),
     let report: serde_json::Value = serde_json::from_str(&report)?;
     let protocol = resolve_protocol_number(&root.join("decompiled"), None)?;
 
+    let report = report.as_object().ok_or("the report has no registries")?;
     let mut registries = serde_json::Map::new();
-    for name in CLIENT_REGISTRIES {
-        // Absent registries (data_component_type before 1.20.5) are skipped;
-        // the remap layer treats them as empty.
-        let Some(entries) = report
-            .get(format!("minecraft:{name}"))
-            .and_then(|r| r.get("entries"))
+    for (name, registry) in report {
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        let entries = registry
+            .get("entries")
             .and_then(|e| e.as_object())
-        else {
-            eprintln!("warning: {name} absent from this version's report, skipping");
-            continue;
-        };
+            .ok_or_else(|| format!("{name} has no entries"))?;
         let mut ordered: Vec<(&str, u64)> = entries
             .iter()
             .map(|(key, v)| {

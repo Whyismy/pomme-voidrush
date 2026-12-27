@@ -10,6 +10,7 @@ pub mod block;
 pub mod capture;
 pub mod chunk;
 pub mod codec;
+pub mod component_hash;
 pub mod container;
 pub mod entity;
 pub mod entity_data;

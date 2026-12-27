@@ -20,6 +20,7 @@ use pomme_protocol::{Direction, PacketTable, Phase};
 
 use super::chat::{ChatPacketError, InboundChat};
 use super::chunk_batch::ChunkBatchSizeCalculator;
+use super::commands::{CommandTree, FixedWords, SentWords, Words};
 use super::sender::PacketSender;
 use super::translate::Translation;
 use crate::world::block::BlockStateTable;
@@ -28,10 +29,6 @@ use crate::world::block::BlockStateTable;
 /// drops, and open bugs marked `TODO:`. A gap must still fail on every version
 /// it names, so a fix forces its entry out.
 const KNOWN_GAPS: &[Gap] = &[
-    // TODO: one 26.3 registry element doesn't decode; `update_recipes`
-    // is dropped (see `translate_update_recipes_777`).
-    gap("26.3", "26.3", "registry_data", "an element"),
-    gap("26.3", "26.3", "update_recipes", "dropped"),
     gap("1.20.1", "1.21.1", "recipe", "no native equivalent"),
     gap(
         "1.20.1",
@@ -172,6 +169,8 @@ fn replay(version: &ProtocolVersion) -> Vec<(String, String)> {
     let records = pomme_protocol::capture::records(&bytes).expect("fixture records");
 
     let protocol = version.protocol;
+    // The raw readers consult the session protocol, as on a live connection.
+    crate::version::set_session_protocol(protocol);
     let wire = PacketTable::for_protocol(protocol).expect("wire table");
     let translation = Translation::for_protocol(protocol);
     let mut session = Session::new(protocol);
@@ -191,6 +190,7 @@ fn replay(version: &ProtocolVersion) -> Vec<(String, String)> {
             failures.push((packet, error));
         }
     }
+    crate::version::clear_session_protocol();
     let pre_1_20_5 = protocol <= ProtocolVersion::from_name("1.20.4").unwrap().protocol;
     if pre_1_20_5 && session.secure_chat.is_none() {
         failures.push(("server_data's secure-chat flag".into(), "not read".into()));
@@ -204,16 +204,17 @@ fn decode<P: ProtocolPacket + std::fmt::Debug>(frame: &[u8]) -> Result<P, String
 }
 
 /// The connection state the readers consult, built up as the frames arrive.
-struct Session {
+pub(super) struct Session {
     protocol: i32,
-    registries: RegistryHolder,
+    pub(super) registries: RegistryHolder,
+    pub(super) words: SentWords,
     known_packs: bool,
     inbound_chat: InboundChat,
     config_less_login: bool,
     sender: PacketSender,
     batches: ChunkBatchSizeCalculator,
     events: crossbeam_channel::Sender<super::NetworkEvent>,
-    events_rx: crossbeam_channel::Receiver<super::NetworkEvent>,
+    pub(super) events_rx: crossbeam_channel::Receiver<super::NetworkEvent>,
     /// The login dimension's section count, which every chunk must carry.
     sections: Option<u32>,
     /// The secure-chat flag a pre-1.20.5 `server_data` carried.
@@ -223,12 +224,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(protocol: i32) -> Self {
+    pub(super) fn new(protocol: i32) -> Self {
         let (out_tx, outbound) = tokio::sync::mpsc::unbounded_channel();
         let (events, events_rx) = crossbeam_channel::unbounded();
         Self {
             protocol,
             registries: RegistryHolder::default(),
+            words: SentWords::default(),
             known_packs: false,
             inbound_chat: InboundChat::for_protocol(protocol),
             config_less_login: true,
@@ -250,7 +252,11 @@ impl Session {
         decode::<ClientboundLoginPacket>(&frame).map(drop)
     }
 
-    fn config(&mut self, translation: Option<&Translation>, frame: &[u8]) -> Result<(), String> {
+    pub(super) fn config(
+        &mut self,
+        translation: Option<&Translation>,
+        frame: &[u8],
+    ) -> Result<(), String> {
         let frames = match translation {
             Some(t) => t.translate_config_frame(frame.into()),
             None => vec![frame.into()],
@@ -266,7 +272,7 @@ impl Session {
 
     /// The registry state `connection.rs`'s config loop keeps.
     fn configure(&mut self, frame: &[u8]) -> Result<(), String> {
-        match decode::<ClientboundConfigPacket>(frame)? {
+        match super::registry_wire::read_config(frame).map_err(|e| e.to_string())? {
             ClientboundConfigPacket::RegistryData(p) => {
                 let entries = if self.known_packs {
                     super::known_packs::fill_known_entries(
@@ -277,8 +283,11 @@ impl Session {
                 } else {
                     p.entries
                 };
-                self.registries.append(p.registry_id, entries);
+                let names = entries.iter().map(|(id, _)| id);
+                self.words.add_entries(&p.registry_id, names);
+                super::registry_wire::append(&mut self.registries, p.registry_id, entries);
             }
+            ClientboundConfigPacket::UpdateTags(p) => self.words.add_tags(&p.tags),
             ClientboundConfigPacket::SelectKnownPacks(p) => {
                 self.known_packs =
                     !super::known_packs::select_packs(self.protocol, &p.known_packs).is_empty();
@@ -288,7 +297,11 @@ impl Session {
         Ok(())
     }
 
-    fn game(&mut self, translation: Option<&Translation>, frame: &[u8]) -> Result<(), String> {
+    pub(super) fn game(
+        &mut self,
+        translation: Option<&Translation>,
+        frame: &[u8],
+    ) -> Result<(), String> {
         // 1.20.1 carries the registries in its first game frame, `login`.
         if let Some(t) = translation.filter(|t| t.no_config_phase())
             && std::mem::take(&mut self.config_less_login)
@@ -331,6 +344,11 @@ impl Session {
                 _ => None,
             });
             return Ok(());
+        }
+        // Which names there are only matters to what is typed.
+        let words = Words::new(self.protocol, FixedWords::default());
+        if let Some(tree) = CommandTree::read(&raw, &words.into()) {
+            return tree.map(drop).map_err(|e| e.to_string());
         }
         if super::dialog::handle_raw_dialog_packet(Phase::Game, &raw, &self.events) {
             return Ok(());

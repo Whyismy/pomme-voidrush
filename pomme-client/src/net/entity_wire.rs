@@ -5,9 +5,9 @@
 use azalea_registry::Registry;
 use azalea_registry::builtin::EntityKind;
 use crossbeam_channel::Sender;
+use pomme_protocol::ClientRegistry;
 use pomme_protocol::codec::DecodeResult;
 use pomme_protocol::entity::{self, EntityPacket};
-use pomme_protocol::{ClientRegistry, RegistryTable};
 
 use super::NetworkEvent;
 use super::handler::send_ordered;
@@ -190,39 +190,6 @@ fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
 /// The wire entity type in the native registry; translated sessions remap
 /// it from their version's ids.
 fn native_entity_type(id: u32) -> Option<EntityKind> {
-    let native = super::translate::native_id(ClientRegistry::EntityType, id)
-        .or_else(|| stand_in(crate::version::session_protocol(), id))?;
+    let native = super::translate::native_id(ClientRegistry::EntityType, id)?;
     EntityKind::from_u32(native)
-}
-
-/// The native type that stands in for one the native version lacks: a boat of
-/// a wood it doesn't know (26.3's poplar) must be rowed all the same, and
-/// looks like an oak one.
-// TODO: the cushion, 26.3's other seat, which stays unknown.
-fn stand_in(protocol: i32, id: u32) -> Option<u32> {
-    let kind = ClientRegistry::EntityType;
-    let table = RegistryTable::for_protocol(protocol)?;
-    let like = match table.name_of(kind, id)? {
-        "poplar_boat" => "oak_boat",
-        "poplar_chest_boat" => "oak_chest_boat",
-        _ => return None,
-    };
-    RegistryTable::native().id_of(kind, like)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_poplar_boat_rows_like_an_oak_one() {
-        let table = RegistryTable::for_protocol(777).unwrap();
-        let known = |name| {
-            let id = table.id_of(ClientRegistry::EntityType, name).unwrap();
-            stand_in(777, id).and_then(EntityKind::from_u32)
-        };
-        assert_eq!(known("poplar_boat"), Some(EntityKind::OakBoat));
-        assert_eq!(known("poplar_chest_boat"), Some(EntityKind::OakChestBoat));
-        assert_eq!(known("cushion"), None);
-    }
 }

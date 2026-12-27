@@ -10,6 +10,7 @@ use pomme_protocol::item::ItemCodec;
 use pomme_protocol::{Direction, PacketTable, Phase};
 
 use super::handler::send_ordered;
+use super::translate::Translation;
 use crate::net::NetworkEvent;
 use crate::player::inventory::item_resource_name;
 use crate::recipe::{
@@ -21,7 +22,9 @@ use crate::ui::toast::RecipeToastEntry;
 
 const MAX_COLLECTION: usize = 65_536;
 
-pub fn item_tags(tags: &TagMap) -> ItemTags {
+/// The item tags of an `update_tags` packet that came through `translation`,
+/// which leaves their items by the server's numbers.
+pub fn item_tags(tags: &TagMap, translation: Option<&Translation>) -> ItemTags {
     let Some(items) = tags
         .iter()
         .find(|(registry, _)| registry.to_string() == "minecraft:item")
@@ -36,7 +39,7 @@ pub fn item_tags(tags: &TagMap) -> ItemTags {
             .iter()
             .filter_map(|id| {
                 let id = u32::try_from(*id).ok()?;
-                match super::translate::active() {
+                match translation {
                     Some(translation) => translation.remap_item_to_native(id),
                     None => Some(id),
                 }

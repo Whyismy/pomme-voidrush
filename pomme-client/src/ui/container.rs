@@ -1,59 +1,64 @@
 //! Shared pieces for container screens (survival inventory, crafting table,
-//! furnace): the click/drag gesture state machine and per-frame slot drawing.
-
-use std::collections::HashMap;
-use std::time::Instant;
+//! furnace): the panel and per-frame slot drawing. What the mouse does over
+//! the slots is [`super::container_mouse`]'s.
 
 use azalea_inventory::ItemStack;
-use azalea_inventory::operations::{
-    ClickOperation, CloneClick, PickupAllClick, PickupClick, QuickCraftClick, QuickCraftKind,
-    QuickCraftStatus, QuickMoveClick, SwapClick, ThrowClick,
-};
 
 use super::common::{
-    FONT_SIZE, SLOT_LABEL_COLOR, SLOT_SIZE, SLOT_STRIDE, WHITE, hit_test, push_gradient_overlay,
+    FONT_SIZE, SLOT_LABEL_COLOR, SLOT_SIZE, SLOT_STRIDE, WHITE, push_gradient_overlay,
     push_item_icon,
 };
-use crate::player::menu_click::{self, ContainerKind};
-use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
+use super::container_mouse::{DragPreview, SlotLayout, Widget};
+use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
 
-const DOUBLE_CLICK_MS: u128 = 250;
-
-/// Active click-drag: which button, and the slots covered so far.
-pub type DragState = (QuickCraftKind, Vec<u16>);
-
-/// What a container screen's frame produced.
+/// Where a container screen's frame put things.
+#[derive(Default)]
 pub struct ContainerResult {
-    pub clicked_outside: bool,
-    /// Container-click operations to send this frame (usually 0-1; a drag
-    /// release emits a start/add.../end sequence).
-    pub ops: Vec<ClickOperation>,
-    /// Menu button clicked this frame (`ServerboundContainerButtonClick`),
-    /// e.g. an enchantment option.
-    pub button: Option<u32>,
-    /// Slot under the cursor this frame, for bundle mouse actions/tooltips.
+    /// For the mouse; a lectern's book has no slots to click.
+    pub layout: Option<SlotLayout>,
+    /// Slot under the cursor this frame, for keys, bundles and tooltips.
     pub hovered: Option<u16>,
 }
 
+impl ContainerResult {
+    /// A panel with nothing on it to click.
+    pub fn bare(panel: &Panel) -> Self {
+        Self {
+            layout: Some(SlotLayout {
+                panel: panel.rect(),
+                ..SlotLayout::default()
+            }),
+            hovered: None,
+        }
+    }
+
+    /// The screen's panel, where its slots are on a part of it.
+    pub fn on_panel(mut self, panel: &Panel) -> Self {
+        if let Some(layout) = &mut self.layout {
+            layout.panel = panel.rect();
+        }
+        self
+    }
+
+    /// A part of the screen that takes presses, at a pixel rectangle.
+    pub fn add_widget(&mut self, rect: [f32; 4], widget: Widget) {
+        if let Some(layout) = &mut self.layout {
+            layout.widgets.push((rect, widget));
+        }
+    }
+}
+
 /// Input for a container screen this frame.
+#[derive(Default)]
 pub struct ContainerInput {
     pub left_pressed: bool,
-    pub right_pressed: bool,
-    pub middle_pressed: bool,
     pub left_held: bool,
-    pub right_held: bool,
-    pub shift: bool,
-    /// Hotbar digit pressed this frame (vanilla `keyHotbarSlots` swap).
-    pub hotbar_swap: Option<u8>,
-    /// F pressed: swap the hovered slot with the offhand.
-    pub swap_offhand: bool,
-    /// Q pressed: throw from the hovered slot.
-    pub throw: bool,
-    /// Ctrl held with Q: throw the whole stack.
-    pub throw_all: bool,
+    /// What a drag over the slots shows in them.
+    pub preview: Option<DragPreview>,
 }
 
 /// The centered container panel's placement on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panel {
     pub scale: f32,
     pub ox: f32,
@@ -66,8 +71,33 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn contains(&self, cursor: (f32, f32)) -> bool {
-        hit_test(cursor, [self.ox, self.oy, self.w, self.h])
+    /// A panel of `w` by `h` GUI units in the middle of the screen.
+    pub fn centered(screen: (f32, f32), gs: f32, (w, h): (f32, f32)) -> Self {
+        let scale = panel_scale(screen.0, screen.1, gs, w, h);
+        let (w, h) = (w * scale, h * scale);
+        Self {
+            scale,
+            ox: (screen.0 - w) / 2.0,
+            oy: (screen.1 - h) / 2.0,
+            w,
+            h,
+            screen,
+            gs,
+        }
+    }
+
+    pub(super) fn rect(&self) -> [f32; 4] {
+        [self.ox, self.oy, self.w, self.h]
+    }
+
+    /// A rectangle in GUI units, in pixels.
+    pub fn pixels(&self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        [
+            self.ox + x * self.scale,
+            self.oy + y * self.scale,
+            w * self.scale,
+            h * self.scale,
+        ]
     }
 
     /// A dark, unshadowed menu label at GUI-unit position.
@@ -129,23 +159,15 @@ pub fn push_backdrop(
     panel_w: f32,
     panel_h: f32,
 ) -> Panel {
-    let scale = panel_scale(screen_w, screen_h, gs, panel_w, panel_h);
-    let w = panel_w * scale;
-    let h = panel_h * scale;
-    let ox = (screen_w - w) / 2.0;
-    let oy = (screen_h - h) / 2.0;
-
     push_transparent_background(elements, screen_w, screen_h);
+    Panel::centered((screen_w, screen_h), gs, (panel_w, panel_h))
+}
 
-    Panel {
-        scale,
-        ox,
-        oy,
-        w,
-        h,
-        screen: (screen_w, screen_h),
-        gs,
-    }
+/// The tooltip of a stack, whatever screen it is on.
+pub fn stack_tooltip(stack: &ItemStack, advanced: bool) -> Vec<TooltipLine> {
+    use crate::ui::chat::{item_tooltip_lines, stack_tooltip_value};
+    stack_tooltip_value(stack)
+        .map_or_else(Vec::new, |value| item_tooltip_lines(&value, None, advanced))
 }
 
 /// The dimmed backdrop and the centered 176 x `panel_h` container background
@@ -199,16 +221,15 @@ pub fn push_clipped_sprite(
 }
 
 /// Per-frame slot drawing context: positions slots in GUI units, substitutes
-/// the live drag preview, and accumulates the hovered slot.
+/// the live drag preview, and notes where each is and which is hovered.
 pub struct SlotCtx<'e> {
     elements: &'e mut Vec<MenuElement>,
     scale: f32,
     ox: f32,
     oy: f32,
     cursor: (f32, f32),
-    /// What each drag-covered slot would receive and the remainder left on the
-    /// cursor. Read-only; the real change happens on release.
-    preview: Option<(HashMap<u16, ItemStack>, ItemStack)>,
+    preview: Option<&'e DragPreview>,
+    layout: SlotLayout,
     hovered: Option<u16>,
     /// What the hovered slot shows, for its tooltip.
     hovered_item: Option<ItemStack>,
@@ -221,23 +242,19 @@ impl<'e> SlotCtx<'e> {
         elements: &'e mut Vec<MenuElement>,
         panel: &Panel,
         cursor: (f32, f32),
-        kind: ContainerKind,
-        slots: &[ItemStack],
-        cursor_item: &ItemStack,
-        drag: &Option<DragState>,
+        input: &'e ContainerInput,
     ) -> Self {
-        let preview = drag.as_ref().map(|(drag_kind, covered)| {
-            let (changed, remainder) =
-                menu_click::drag_distribution(kind, slots, cursor_item, drag_kind, covered);
-            (changed.into_iter().collect(), remainder)
-        });
         Self {
             elements,
             scale: panel.scale,
             ox: panel.ox,
             oy: panel.oy,
             cursor,
-            preview,
+            preview: input.preview.as_ref(),
+            layout: SlotLayout {
+                panel: panel.rect(),
+                ..SlotLayout::default()
+            },
             hovered: None,
             hovered_item: None,
             screen: panel.screen,
@@ -275,12 +292,12 @@ impl<'e> SlotCtx<'e> {
     ) {
         let shown = self
             .preview
-            .as_ref()
-            .and_then(|(m, _)| m.get(&num))
+            .and_then(|preview| preview.slots.get(&num))
             .unwrap_or(item);
         let px = self.ox + x * self.scale;
         let py = self.oy + y * self.scale;
         let size = SLOT_SIZE * self.scale;
+        self.layout.add_slot(num, px, py, self.scale);
         if super::common::push_slot_with_owner(
             self.elements,
             px,
@@ -333,19 +350,29 @@ impl<'e> SlotCtx<'e> {
         }
     }
 
-    /// Ends slot drawing: the hovered slot, and the stack that should ride the
-    /// cursor (the un-distributed drag remainder while dragging).
+    /// Ends slot drawing: where it put things, and the stack that should ride
+    /// the cursor (the un-distributed drag remainder while dragging).
     ///
     /// Vanilla `AbstractContainerScreen.renderTooltip`: with nothing carried,
     /// the hovered slot's stack shows its tooltip at the cursor.
-    pub fn finish(self, cursor_item: &ItemStack) -> (Option<u16>, ItemStack) {
+    pub fn finish(self, cursor_item: &ItemStack) -> (ContainerResult, ItemStack) {
+        self.finish_with(cursor_item, |_, stack| stack_tooltip(stack, false))
+    }
+
+    /// As [`Self::finish`], with `tooltip` for what is said of the stack in a
+    /// slot. A bundle has a tooltip of its own (`bundle::push_hovered`).
+    pub fn finish_with(
+        self,
+        cursor_item: &ItemStack,
+        tooltip: impl FnOnce(u16, &ItemStack) -> Vec<TooltipLine>,
+    ) -> (ContainerResult, ItemStack) {
         if cursor_item.is_empty()
-            && let Some(item @ ItemStack::Present(_)) = &self.hovered_item
+            && let (Some(slot), Some(item)) = (self.hovered, &self.hovered_item)
+            && item
+                .as_present()
+                .is_some_and(|data| !super::bundle::is_bundle(data))
         {
-            let lines = match crate::ui::chat::stack_tooltip_value(item) {
-                Some(value) => crate::ui::chat::item_tooltip_lines(&value, None, false),
-                None => Vec::new(),
-            };
+            let lines = tooltip(slot, item);
             if !lines.is_empty() {
                 super::common::push_tooltip_lines(
                     self.elements,
@@ -359,9 +386,13 @@ impl<'e> SlotCtx<'e> {
         }
         let shown = self
             .preview
-            .map(|(_, r)| r)
-            .unwrap_or_else(|| cursor_item.clone());
-        (self.hovered, shown)
+            .map_or(cursor_item, |preview| &preview.carried)
+            .clone();
+        let result = ContainerResult {
+            layout: Some(self.layout),
+            hovered: self.hovered,
+        };
+        (result, shown)
     }
 }
 
@@ -383,188 +414,4 @@ pub fn push_cursor_stack(
             data,
         );
     }
-}
-
-/// Keyboard shortcuts on the hovered slot, vanilla
-/// `AbstractContainerScreen.keyPressed`: with an empty cursor, F / 1-9 swap it
-/// with the offhand / a hotbar slot; over an item, middle-click CLONEs and
-/// Q THROWs (Ctrl = whole stack).
-fn resolve_key_ops(
-    input: &ContainerInput,
-    hovered: Option<u16>,
-    slots: &[ItemStack],
-    cursor_item: &ItemStack,
-) -> Vec<ClickOperation> {
-    let mut ops = Vec::new();
-    let Some(slot) = hovered else {
-        return ops;
-    };
-    if cursor_item.is_empty() {
-        if input.swap_offhand {
-            ops.push(ClickOperation::Swap(SwapClick {
-                source_slot: slot,
-                target_slot: 40,
-            }));
-        } else if let Some(i) = input.hotbar_swap {
-            ops.push(ClickOperation::Swap(SwapClick {
-                source_slot: slot,
-                target_slot: i,
-            }));
-        }
-    }
-    if slots.get(slot as usize).is_some_and(ItemStack::is_present) {
-        if input.middle_pressed {
-            ops.push(ClickOperation::Clone(CloneClick { slot }));
-        } else if input.throw {
-            ops.push(ClickOperation::Throw(if input.throw_all {
-                ThrowClick::All { slot }
-            } else {
-                ThrowClick::Single { slot }
-            }));
-        }
-    }
-    ops
-}
-
-/// Turns this frame's input + hover into container-click operations, driving
-/// the drag state machine. The server applies and resyncs, so no local
-/// prediction. Returns the ops and whether an empty-handed click landed
-/// outside the panel (a close request).
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_gesture(
-    input: &ContainerInput,
-    hovered: Option<u16>,
-    panel: &Panel,
-    cursor: (f32, f32),
-    kind: ContainerKind,
-    slots: &[ItemStack],
-    cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
-) -> (Vec<ClickOperation>, bool) {
-    let carrying = cursor_item.is_present();
-    let outside = !panel.contains(cursor);
-    let mut ops = resolve_key_ops(input, hovered, slots, cursor_item);
-
-    if let Some((drag_kind, covered)) = drag {
-        let held = matches!(
-            (&drag_kind, input.left_held, input.right_held),
-            (QuickCraftKind::Left, true, _) | (QuickCraftKind::Right, _, true)
-        );
-        if held {
-            // Match vanilla's accumulation so our slot set (and split) equals the
-            // server's: only eligible slots, and only while items remain to share.
-            if let Some(slot) = hovered
-                && !covered.contains(&slot)
-                && (cursor_item.count() as usize) > covered.len()
-                && menu_click::drag_slot_eligible(kind, slots, cursor_item, slot)
-            {
-                covered.push(slot);
-            }
-            return (ops, false);
-        }
-        // Released: distribute across 2+ slots; one covered slot converts to a
-        // normal click (vanilla quickCraftToSlots), none falls back to a click
-        // wherever the cursor is now (vanilla mouseReleased, -999 outside).
-        let drag_kind = drag_kind.clone();
-        let covered = std::mem::take(covered);
-        *drag = None;
-        if covered.len() >= 2 {
-            ops.push(quick_craft(&drag_kind, QuickCraftStatus::Start));
-            for s in covered {
-                ops.push(quick_craft(&drag_kind, QuickCraftStatus::Add { slot: s }));
-            }
-            ops.push(quick_craft(&drag_kind, QuickCraftStatus::End));
-        } else if let Some(&s) = covered.first() {
-            ops.push(pickup(&drag_kind, Some(s)));
-        } else if carrying {
-            // Vanilla only falls back to a click while still carrying.
-            if let Some(s) = hovered {
-                ops.push(pickup(&drag_kind, Some(s)));
-            } else if outside {
-                ops.push(pickup(&drag_kind, None));
-            }
-        }
-        return (ops, false);
-    }
-
-    if !(input.left_pressed || input.right_pressed) {
-        return (ops, false);
-    }
-    let click_kind = if input.left_pressed {
-        QuickCraftKind::Left
-    } else {
-        QuickCraftKind::Right
-    };
-
-    if outside {
-        // Outside click: drop the cursor stack, else request a close.
-        // TODO: vanilla keeps the screen open and sends a THROW click at
-        // slot -999 even with an empty cursor (`AbstractContainerScreen.
-        // mouseClicked`); changing it needs a Peel capture.
-        if carrying {
-            ops.push(pickup(&click_kind, None));
-            return (ops, false);
-        }
-        return (ops, input.left_pressed);
-    }
-
-    let Some(slot) = hovered else {
-        // Panel background: no-op, but a carrying press still enters the drag
-        // state machine like vanilla (with no slots covered yet).
-        if carrying {
-            *drag = Some((click_kind, Vec::new()));
-        }
-        return (ops, false);
-    };
-
-    // Timing-based like vanilla; the server only gathers if it has a cursor item
-    // (avoids depending on the round-trip-lagged local carried state).
-    let double = input.left_pressed
-        && matches!(last_click, Some((s, t)) if *s == slot && t.elapsed().as_millis() <= DOUBLE_CLICK_MS);
-
-    if input.shift {
-        ops.push(ClickOperation::QuickMove(match click_kind {
-            QuickCraftKind::Left => QuickMoveClick::Left { slot },
-            _ => QuickMoveClick::Right { slot },
-        }));
-    } else if double {
-        ops.push(ClickOperation::PickupAll(PickupAllClick {
-            slot,
-            reversed: false,
-        }));
-        *last_click = None;
-    } else {
-        if carrying {
-            // Start a drag; only an eligible slot joins the covered set (vanilla
-            // gates every quick-craft slot on mayPlace). A single-slot or empty
-            // set resolves to a normal click on release.
-            let covered = if menu_click::drag_slot_eligible(kind, slots, cursor_item, slot) {
-                vec![slot]
-            } else {
-                Vec::new()
-            };
-            *drag = Some((click_kind, covered));
-        } else {
-            ops.push(pickup(&click_kind, Some(slot)));
-        }
-        if input.left_pressed {
-            *last_click = Some((slot, Instant::now()));
-        }
-    }
-    (ops, false)
-}
-
-fn pickup(kind: &QuickCraftKind, slot: Option<u16>) -> ClickOperation {
-    ClickOperation::Pickup(match kind {
-        QuickCraftKind::Left => PickupClick::Left { slot },
-        _ => PickupClick::Right { slot },
-    })
-}
-
-fn quick_craft(kind: &QuickCraftKind, status: QuickCraftStatus) -> ClickOperation {
-    ClickOperation::QuickCraft(QuickCraftClick {
-        kind: kind.clone(),
-        status,
-    })
 }

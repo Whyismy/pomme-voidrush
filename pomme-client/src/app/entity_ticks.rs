@@ -5,7 +5,7 @@
 
 use glam::DVec3;
 
-use crate::app::core::local_push_box;
+use crate::app::core::{local_push_box, push_by_lids};
 use crate::app::phases::in_game::GameState;
 use crate::app::riding::{MOST_VEHICLES, Rides, is_pushable, world_of};
 use crate::entity::prop::Prop;
@@ -208,6 +208,11 @@ impl GameState {
             let driven = driven.contains(&id);
             if self.entity_store.living.contains_key(&id) {
                 self.tick_mob(id, vehicle, driven);
+                let lids = std::mem::take(&mut self.entity_store.lid_pushes);
+                // A passenger moves with its vehicle.
+                if self.position_set && self.riding_vehicle_id.is_none() {
+                    push_by_lids(self, lids);
+                }
             } else if self.model_entities.entities.contains_key(&id) {
                 self.tick_vehicle(id, vehicle, driven, sender);
             } else {

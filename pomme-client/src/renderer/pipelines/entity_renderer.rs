@@ -1919,6 +1919,16 @@ fn vehicle_definitions() -> Vec<MobDef> {
             tex_table!("chest_boat" => "pale_oak"),
         ),
         boat(
+            EntityKind::PoplarBoat,
+            exported_data::BOAT,
+            tex_table!("boat" => "poplar"),
+        ),
+        boat(
+            EntityKind::PoplarChestBoat,
+            exported_data::CHEST_BOAT,
+            tex_table!("chest_boat" => "poplar"),
+        ),
+        boat(
             EntityKind::SpruceBoat,
             exported_data::BOAT,
             tex_table!("boat" => "spruce"),
@@ -3712,6 +3722,36 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
                 "minecraft/textures/entity/lead_knot.png",
             ]],
         ),
+        // `CushionRenderer`, by `DyeColor`.
+        MobDef {
+            kind: EntityKind::Cushion,
+            anim: AnimationType::Static,
+            adult: vec![opaque(
+                entity_model::bake_cushion_model(),
+                tex_table!(
+                    "cushion" => "white_cushion",
+                    "orange_cushion",
+                    "magenta_cushion",
+                    "light_blue_cushion",
+                    "yellow_cushion",
+                    "lime_cushion",
+                    "pink_cushion",
+                    "gray_cushion",
+                    "light_gray_cushion",
+                    "cyan_cushion",
+                    "purple_cushion",
+                    "blue_cushion",
+                    "brown_cushion",
+                    "green_cushion",
+                    "red_cushion",
+                    "black_cushion",
+                ),
+                64,
+            )],
+            baby: None,
+            adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
         // `ThrownTridentRenderer`; an enchanted one glints
         // (`EntityRenderInfo::foil`).
         still(

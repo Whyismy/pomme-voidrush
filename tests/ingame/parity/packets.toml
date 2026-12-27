@@ -53,6 +53,15 @@ trace = "bubble"
 trace = "bucket"
 
 [[step]]
+trace = "chat_walk"
+
+[[step]]
+trace = "chest_sprint"
+
+[[step]]
+trace = "chest_walk"
+
+[[step]]
 trace = "cow"
 
 [[step]]
@@ -234,6 +243,9 @@ trace = "sneak_jump"
 
 [[step]]
 trace = "spear"
+
+[[step]]
+trace = "spear_sweep"
 
 [[step]]
 trace = "spectate_cow"

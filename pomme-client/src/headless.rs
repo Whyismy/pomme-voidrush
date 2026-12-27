@@ -174,8 +174,9 @@ fn drive(
         }
 
         let t_net = Instant::now();
-        while let Ok(event) = connection.event_rx.try_recv() {
+        for event in crate::net::OneByOne::new(|| connection.event_rx.try_recv().ok()) {
             match event {
+                NetworkEvent::Answer(answer) => connection.packet_tx.queue(answer),
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::Connected => {
                     tracing::info!("Connected to server");

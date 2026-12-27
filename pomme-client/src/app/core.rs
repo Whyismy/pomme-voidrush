@@ -26,9 +26,11 @@ use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::entity::glide::Pose;
 use crate::net::connection::ConnectionHandle;
+use crate::net::sender::ChatInput;
 use crate::net::{DimensionInfo, NetworkEvent};
 use crate::physics::movement;
 use crate::player::LocalPlayer;
+use crate::player::menu_click::MenuState;
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::renderer::Renderer;
 use crate::renderer::chunk::mesh_source::MeshSource;
@@ -313,6 +315,62 @@ pub(crate) fn tick_moving_pistons(game: &mut GameState) {
         game.push_entities(pos, piston, new_progress);
     });
     enqueue_edits(game, &remesh);
+}
+
+/// The client half of `ShulkerBoxBlockEntity.updateAnimation`: a box that
+/// opens moves the player who is in the way of its lid.
+pub(crate) fn tick_shulker_boxes(game: &mut GameState) {
+    // A passenger moves with its vehicle.
+    if !game.position_set || game.riding_vehicle_id.is_some() {
+        return;
+    }
+    let table = game.block_registry.block_state_table();
+    let pushes: Vec<_> = game
+        .block_entity_anim
+        .opening()
+        .filter_map(|(pos, was, is)| {
+            let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+            let data = table.block_state_data(state);
+            if data.special_collision() != crate::world::block::SpecialCollision::ShulkerBox {
+                return None;
+            }
+            let facing = data.properties().get("facing").unwrap_or("up");
+            let facing = crate::world::block::model::Direction::VALUES
+                .into_iter()
+                .find(|direction| direction.name() == facing)?;
+            let base = glam::DVec3::new(
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y),
+                f64::from(pos.z) + 0.5,
+            );
+            Some(crate::entity::shulker::box_push(facing, was, is, base))
+        })
+        .collect();
+    push_by_lids(game, pushes);
+}
+
+/// Moves the player out of the way of the lids that open: where each passes
+/// and how far it takes what it meets.
+pub(super) fn push_by_lids(
+    game: &mut GameState,
+    pushes: impl IntoIterator<Item = (crate::physics::aabb::Aabb, glam::DVec3)>,
+) {
+    for (swept, by) in pushes {
+        if !game.player.bounding_box().intersects(&swept) {
+            continue;
+        }
+        let solid = solid_entities(game);
+        let world = crate::physics::collision::CollisionWorld {
+            border: Some(&game.world_border),
+            entities: &solid,
+            ..crate::physics::collision::CollisionWorld::with_block_entities(
+                &game.chunk_store,
+                game.block_registry.block_state_table(),
+                &game.block_entity_anim,
+            )
+        };
+        movement::push_by_lid(&mut game.player, world, by);
+    }
 }
 
 /// Marks edited sections for remeshing as recompiles, ungated by visibility.
@@ -1404,31 +1462,31 @@ impl AppCore {
         self.input.on_cursor_moved(x, y);
     }
 
+    /// Another screen takes the place of whatever is up (`Gui.setScreen`).
+    fn replace_screen(&mut self, connection: &ConnectionHandle, game: &mut GameState) {
+        self.close_options(game);
+        game.close_screens(Some(connection));
+        game.chat
+            .close(crate::ui::chat::ChatExitReason::Interrupted);
+    }
+
+    /// The options screen's `removed`, which saves.
+    fn close_options(&mut self, game: &mut GameState) {
+        if std::mem::take(&mut game.options_from_game) {
+            self.menu.flush_settings(&self.input.key_bindings);
+        }
+    }
+
     pub(crate) fn open_death_screen(
         &mut self,
         window: &Window,
+        connection: &ConnectionHandle,
         game: &mut GameState,
         message: Option<String>,
     ) {
-        // Minecraft.setScreen(DeathScreen) replaces the current screen, which
-        // runs the options screen's removed() and saves.
-        game.paused = false;
-        game.options_from_game = false;
-        self.menu.flush_settings(&self.input.key_bindings);
-        game.close_menu();
-        game.close_creative_inventory();
-        game.chat
-            .close(crate::ui::chat::ChatExitReason::Interrupted);
-        game.game_mode_switcher = None;
-        game.sign_edit = None;
-        game.book_view = None;
-        game.book_edit = None;
-        game.advancements_ui = None;
-        game.stats_ui = None;
-        game.game_master_ui = None;
+        self.replace_screen(connection, game);
         game.tracking_emitters.clear();
         game.item_activation = None;
-        game.server_dialog = None;
 
         if let Some(message) = message {
             game.death_message = message;
@@ -1456,8 +1514,11 @@ impl AppCore {
         game.respawn_sent = true;
     }
 
-    pub fn send_chat_message(&self, connection: &ConnectionHandle, msg: String) {
-        connection.packet_tx.send_chat(msg);
+    /// Sends a message, or a command with its `/`.
+    pub fn send_chat_message(&self, connection: &ConnectionHandle, game: &GameState, text: String) {
+        let selectors = game.player.may_use_selectors();
+        let input = ChatInput::new(text, &game.commands.tree, selectors);
+        connection.packet_tx.send_chat(input);
     }
 
     /// Queues a tab-list player's entity skin: the textures the server sent,
@@ -1905,6 +1966,7 @@ impl AppCore {
             // Started without its sounds, or their reading panicked.
             _ => self.audio.reload_assets(&self.resource_packs),
         }
+        game.commands.known.sounds = self.audio.sound_names();
         let audio = start.elapsed();
         // A pack swap changes what the sprites look like, so they reload.
         self.inline_objects
@@ -2031,8 +2093,10 @@ impl AppCore {
         let next = || rx.try_recv().ok();
         #[cfg(feature = "test-harness")]
         let next = || crate::harness::trace::next_event(rx);
-        while let Some(event) = next() {
+        for event in crate::net::OneByOne::new(next) {
             match event {
+                NetworkEvent::Together(_) => unreachable!("read one by one"),
+                NetworkEvent::Answer(answer) => connection.packet_tx.queue(answer),
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::Connected => {
                     if let Some(state) = connect_phase.as_deref_mut() {
@@ -2184,10 +2248,6 @@ impl AppCore {
                         if !game.death_screen_open {
                             game.death_message.clear();
                         }
-                        // Vanilla container screens close themselves as soon as
-                        // the local player is no longer alive.
-                        game.close_menu();
-                        game.close_creative_inventory();
                     }
                 }
                 NetworkEvent::SetPassengers {
@@ -2240,6 +2300,25 @@ impl AppCore {
                             game.player.look_dir = look;
                             game.player.prev_look_dir = look;
                             renderer.reset_camera(game.player.eye_pos(), look);
+                        }
+                        if game.riding_vehicle_id != Some(vehicle) {
+                            let cushion =
+                                game.model_entities.entities.get(&vehicle).is_some_and(|v| {
+                                    v.kind == azalea_registry::builtin::EntityKind::Cushion
+                                });
+                            let how = if cushion {
+                                "mount.sit"
+                            } else {
+                                "mount.onboard"
+                            };
+                            game.action_bar = Some((
+                                crate::ui::text::format_component_spans_with_bindings(
+                                    &crate::chat_component::Component::naming_key(how, "key.sneak"),
+                                    [1.0; 4],
+                                    &self.input.key_bindings,
+                                ),
+                                game.tick_count,
+                            ));
                         }
                         game.riding_vehicle_id = Some(vehicle);
                     } else if game.riding_vehicle_id == Some(vehicle) {
@@ -2337,7 +2416,6 @@ impl AppCore {
                     carried,
                     state_id,
                 } => {
-                    game.drop_bundle_selection(container_id, None);
                     // State ids are per-menu (vanilla scopes them to the menu
                     // the packet addresses); the rendered carried stack is the
                     // open menu's, so an inventory sync must not clobber it.
@@ -2345,19 +2423,31 @@ impl AppCore {
                         game.player.inventory.set_contents(items);
                         game.sync_container_from_inventory();
                         game.inventory_state_id = state_id;
-                        if game.open_container.is_none() {
+                        // The creative inventory shows what the player's own
+                        // menu has in hand.
+                        game.creative_state.cursor_item = azalea_inventory::ItemStack::Empty;
+                        if game.creative_inventory_open {
+                            game.creative_state.cursor_item = carried;
+                        } else if game.open_container.is_none() {
                             game.cursor_item = carried;
                         }
-                    } else if game.open_menu_id() == Some(container_id) {
-                        for (i, item) in items.into_iter().enumerate() {
-                            game.set_menu_slot(i, item);
+                    } else {
+                        let menu = (container_id, state_id);
+                        let stacks = items.into_iter().enumerate();
+                        game.fill_menu(self.menu_ctx(connection), menu, stacks);
+                        if game.open_menu_id() == Some(container_id) {
+                            game.cursor_item = carried;
                         }
-                        game.cursor_item = carried;
-                        game.set_container_state_id(state_id);
                     }
                 }
                 NetworkEvent::CursorItem { item } => {
-                    game.cursor_item = item;
+                    // The server knows nothing of the creative one's.
+                    if !game.creative_inventory_open {
+                        if game.open_container.is_none() {
+                            game.creative_state.cursor_item = azalea_inventory::ItemStack::Empty;
+                        }
+                        game.cursor_item = item;
+                    }
                 }
                 NetworkEvent::Registries(registries) => {
                     crate::trim::set_from_registries(&registries);
@@ -2370,8 +2460,10 @@ impl AppCore {
                             .map(ToString::to_string)
                             .collect(),
                     );
+                    game.enchantments.set_registry(&registries);
                     game.registries = registries;
                 }
+                NetworkEvent::EnchantmentTags(tags) => game.enchantments.set_tags(tags),
                 NetworkEvent::DialogRegistry(registry) => {
                     game.dialog_registry = registry;
                 }
@@ -2387,21 +2479,21 @@ impl AppCore {
                     item,
                     state_id,
                 } => {
-                    game.drop_bundle_selection(container_id, Some(index));
                     if container_id == 0 {
                         game.player.inventory.set_slot(index as usize, item);
                         game.sync_container_from_inventory();
                         game.inventory_state_id = state_id;
-                    } else if game.open_menu_id() == Some(container_id) {
-                        game.set_menu_slot(index as usize, item);
-                        game.set_container_state_id(state_id);
+                    } else {
+                        let menu = (container_id, state_id);
+                        let stack = [(usize::from(index), item)];
+                        game.fill_menu(self.menu_ctx(connection), menu, stack);
                     }
+                    game.tell_creative_slots(connection);
                 }
                 NetworkEvent::PlayerInventorySlot { index, item } => {
                     if let Some(slot) =
                         crate::player::inventory::menu_slot_for_inventory_index(index)
                     {
-                        game.drop_bundle_selection(0, Some(slot as u16));
                         game.player.inventory.set_slot(slot, item);
                         game.sync_container_from_inventory();
                     }
@@ -2414,7 +2506,7 @@ impl AppCore {
                     columns,
                     entity,
                 } => {
-                    use crate::app::phases::in_game::ContainerScreen;
+                    use crate::app::phases::in_game::{ContainerScreen, OpenContainer};
                     // `handleMountScreenOpen`: for a mount known here.
                     let mount = game
                         .entity_store
@@ -2422,41 +2514,27 @@ impl AppCore {
                         .get(&entity)
                         .map(|mount| (mount.entity_type, mount.custom_name.clone()));
                     if let Some((kind, name)) = mount
-                        && let Some((saddle, armor, nautilus)) = crate::ui::mount::slots_of(kind)
+                        && crate::ui::mount::slots_of(kind).is_some()
                     {
                         let screen = ContainerScreen::Mount {
                             columns: columns.min(5) as u8,
-                            saddle,
-                            armor,
-                            nautilus,
+                            mount: kind,
                         };
-                        game.paused = false;
-                        if game.inventory_open || game.recipe_book_ui.captures_typing() {
-                            game.recipe_book_ui
-                                .reset_for_closed_screen(&mut game.recipe_book);
-                        }
-                        game.inventory_open = false;
-                        game.close_creative_inventory();
-                        game.inv_drag = None;
-                        game.inv_last_click = None;
-                        game.open_container = Some(crate::app::phases::in_game::OpenContainer {
+                        let menu = screen.click_kind();
+                        self.replace_screen(connection, game);
+                        game.open_menu(OpenContainer {
                             id: container_id,
                             title: name.unwrap_or_else(|| crate::ui::mount::kind_name(kind)),
                             // No menu type of the registry's is a mount's.
                             #[cfg(feature = "test-harness")]
                             menu: azalea_registry::builtin::MenuKind::Generic9x1,
                             screen,
-                            slots: vec![
-                                azalea_inventory::ItemStack::Empty;
-                                screen.click_kind().slot_count()
-                            ],
-                            data: [0; 10],
+                            slots: vec![azalea_inventory::ItemStack::Empty; menu.slot_count()],
+                            state: MenuState::new(menu),
                             anvil: None,
                             enchant: None,
                             state_id: 0,
                         });
-                        game.sync_container_from_inventory();
-                        game.container_was_open = Some(container_id);
                         self.apply_cursor_grab(window, Some(game));
                     }
                 }
@@ -2469,9 +2547,7 @@ impl AppCore {
                         game.player.inventory.held_stack(self.input.selected_slot())
                     };
                     if let Some(pages) = stack.and_then(crate::ui::book::pages_of) {
-                        game.paused = false;
-                        game.close_menu();
-                        game.close_creative_inventory();
+                        self.replace_screen(connection, game);
                         game.book_view = Some(crate::ui::book::BookViewState { pages, page: 0 });
                         self.apply_cursor_grab(window, Some(game));
                     }
@@ -2486,9 +2562,7 @@ impl AppCore {
                         block,
                         game.chunk_store.block_entities.get(&pos),
                     ) {
-                        game.paused = false;
-                        game.close_menu();
-                        game.close_creative_inventory();
+                        self.replace_screen(connection, game);
                         game.sign_edit = Some(edit);
                         self.apply_cursor_grab(window, Some(game));
                     }
@@ -2502,13 +2576,15 @@ impl AppCore {
                     can_restock,
                 } => {
                     // `handleMerchantOffers`: only for the menu that is open.
-                    if game
-                        .open_container
-                        .as_ref()
-                        .is_some_and(|open| open.id == container_id)
+                    if let Some(open) = &mut game.open_container
+                        && open.id == container_id
                     {
-                        game.merchant
-                            .set_offers(offers, level, xp, show_progress, can_restock);
+                        open.state.offers = offers;
+                        let merchant = &mut game.merchant;
+                        merchant.level = level;
+                        merchant.xp = xp;
+                        merchant.show_progress = show_progress;
+                        merchant.can_restock = can_restock;
                     }
                 }
                 NetworkEvent::ContainerData {
@@ -2518,7 +2594,7 @@ impl AppCore {
                 } => {
                     if let Some(c) = &mut game.open_container
                         && c.id == container_id
-                        && let Some(d) = c.data.get_mut(id as usize)
+                        && let Some(d) = c.state.data.get_mut(id as usize)
                     {
                         *d = value as i16;
                     }
@@ -2531,7 +2607,7 @@ impl AppCore {
                     use azalea_inventory::ItemStack;
                     use azalea_registry::builtin::MenuKind;
 
-                    use crate::app::phases::in_game::ContainerScreen;
+                    use crate::app::phases::in_game::{ContainerScreen, OpenContainer};
                     use crate::ui::furnace::FurnaceVariant;
                     let screen = match menu_type {
                         MenuKind::Crafting => Some(ContainerScreen::CraftingTable),
@@ -2569,40 +2645,22 @@ impl AppCore {
                         _ => None,
                     };
                     if let Some(screen) = screen {
-                        // Vanilla setScreen replaces whatever screen is up,
-                        // including the pause menu.
-                        game.paused = false;
-                        if game.inventory_open || game.recipe_book_ui.captures_typing() {
-                            game.recipe_book_ui
-                                .reset_for_closed_screen(&mut game.recipe_book);
-                        }
-                        game.inventory_open = false;
-                        game.close_creative_inventory();
-                        game.inv_drag = None;
-                        game.menu_list = Default::default();
-                        game.merchant = Default::default();
-                        game.beacon = Default::default();
-                        game.loom = Default::default();
-                        game.inv_last_click = None;
-                        game.open_container = Some(crate::app::phases::in_game::OpenContainer {
+                        let kind = screen.click_kind();
+                        self.replace_screen(connection, game);
+                        game.open_menu(OpenContainer {
                             id: container_id,
                             title,
                             #[cfg(feature = "test-harness")]
                             menu: menu_type,
                             screen,
-                            slots: vec![ItemStack::Empty; screen.click_kind().slot_count()],
-                            data: [0; 10],
+                            slots: vec![ItemStack::Empty; kind.slot_count()],
+                            state: MenuState::new(kind),
                             anvil: (screen == ContainerScreen::Anvil)
                                 .then(crate::ui::anvil::AnvilState::new),
                             enchant: (screen == ContainerScreen::Enchantment)
                                 .then(crate::ui::enchantment::EnchantState::new),
                             state_id: 0,
                         });
-                        game.sync_container_from_inventory();
-                        // The new menu replaces any previous one server-side;
-                        // don't send a close for the replaced menu (the server
-                        // would apply it to this one).
-                        game.container_was_open = Some(container_id);
                         self.apply_cursor_grab(window, Some(game));
                     } else {
                         // A menu with no screen here: tell the server it
@@ -2617,11 +2675,11 @@ impl AppCore {
                     }
                 }
                 NetworkEvent::ContainerClosed => {
-                    // Vanilla closes whatever menu is open regardless of the
-                    // packet's container id.
-                    game.close_menu();
-                    // The server initiated the close; don't echo one back.
-                    game.container_was_open = None;
+                    // `clientSideCloseContainer`: whatever screen is up goes,
+                    // whichever menu the packet names, and no word of it goes
+                    // back.
+                    game.other_menu = None;
+                    self.replace_screen(connection, game);
                     self.apply_cursor_grab(window, Some(game));
                 }
                 NetworkEvent::ChatMessage {
@@ -2859,15 +2917,22 @@ impl AppCore {
                     game.scoreboard.remove_team(&name);
                 }
                 NetworkEvent::CommandTree { tree } => {
-                    game.command_tree = Some(tree);
+                    game.commands.tree = tree;
                 }
-                NetworkEvent::CommandSuggestions { id, start, options } => {
-                    game.chat.apply_server_suggestions(
-                        id,
-                        start,
-                        options,
-                        game.command_tree.as_deref(),
-                    );
+                NetworkEvent::CommandWords(words) => {
+                    game.commands.tree = game.commands.tree.with_words(words);
+                }
+                NetworkEvent::CommandSuggestions {
+                    id,
+                    start,
+                    length,
+                    options,
+                } => {
+                    game.chat
+                        .apply_server_suggestions(id, start, length, options);
+                }
+                NetworkEvent::CustomChatCompletions { action, entries } => {
+                    game.chat.change_custom_completions(action, entries);
                 }
                 NetworkEvent::BlockUpdate { pos, state } => {
                     apply_server_block(game, &mut priority_remesh, pos, state);
@@ -3044,28 +3109,17 @@ impl AppCore {
                             game.player.flying = false;
                         }
                     }
-                    if game.inventory_open || game.creative_inventory_open {
-                        if game.inventory_open && matches!(game_mode, 1 | 3) {
-                            game.recipe_book_ui
-                                .reset_for_closed_screen(&mut game.recipe_book);
-                        }
-                        match game_mode {
-                            1 => {
-                                game.inventory_open = false;
-                                if !game.creative_inventory_open {
-                                    game.open_creative_inventory();
-                                }
-                            }
-                            3 => {
-                                game.inventory_open = false;
-                                game.close_creative_inventory();
-                                self.apply_cursor_grab(window, Some(game));
-                            }
-                            _ => {
-                                game.inventory_open = true;
-                                game.close_creative_inventory();
-                            }
-                        }
+                    // The survival and the creative inventory make way for each
+                    // other (`containerTick`).
+                    let is_creative = crate::player::is_creative(game_mode);
+                    if game.inventory_open && is_creative {
+                        game.recipe_book_ui
+                            .reset_for_closed_screen(&mut game.recipe_book);
+                        game.inventory_open = false;
+                        game.open_creative_inventory();
+                    } else if game.creative_inventory_open && !is_creative {
+                        game.close_creative_inventory();
+                        game.open_survival_inventory();
                     }
                 }
                 NetworkEvent::PlayerAbilitiesChanged {
@@ -3658,15 +3712,24 @@ impl AppCore {
                     }
                 }
                 NetworkEvent::EntitySleepingPos { id, pos } => {
-                    game.entity_store.set_sleeping_pos(id, pos);
+                    let lies_at = pos.and_then(|pos| {
+                        let bed = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+                        crate::world::block::sleeping_position(
+                            pos,
+                            game.block_registry.block_state_data(bed),
+                            crate::version::session_protocol(),
+                        )
+                    });
+                    let lies_at = lies_at.map(Into::into);
+                    game.entity_store.set_sleeping_pos(id, pos, lies_at);
                     if id == game.player.entity_id {
-                        game.player.set_sleeping_pos(pos);
+                        game.player.set_sleeping_pos(pos, lies_at);
                     }
                 }
                 NetworkEvent::EntityWakeUp { id } => {
                     // TODO: vanilla `stopSleeping` also stands a remote sleeper
                     // up beside the bed, facing it, with pitch 0.
-                    game.entity_store.set_sleeping_pos(id, None);
+                    game.entity_store.set_sleeping_pos(id, None, None);
                     if id == game.player.entity_id {
                         game.player.wake_up();
                     }
@@ -3927,8 +3990,11 @@ impl AppCore {
                     hardcore,
                     show_death_screen,
                     online_mode,
+                    levels,
                 } => {
                     connection.packet_tx.chat_login(online_mode);
+                    game.commands.known.levels = levels;
+                    game.commands.known.sounds = self.audio.sound_names();
                     game.recipe_book_ui
                         .reset_for_closed_screen(&mut game.recipe_book);
                     game.recipe_book.reset_for_login();
@@ -4004,10 +4070,14 @@ impl AppCore {
                     game.entity_ticks.add(game.player.entity_id);
                     game.dead = false;
                     game.set_camera(None);
-                    // `startWaitingForNewLevel` replaces an open dialog here too.
-                    game.server_dialog = None;
+                    // The level-loading screen takes the place of any other,
+                    // but gives chat back (`startWaitingForNewLevel`).
+                    game.close_other_menu(connection);
+                    self.close_options(game);
+                    game.close_screens(Some(connection));
                     game.start_level_load();
                     game.player.reset_for_respawn(keep_entity_data);
+                    game.creative_state.forget_player();
                     sync_respawn_attributes(&mut game.player, keep_attribute_modifiers);
                     game.interaction.reset_player_transients_for_respawn();
                     // A fresh LocalPlayer gets a fresh KeyboardInput and packet
@@ -4026,13 +4096,14 @@ impl AppCore {
                     game.reset_death_screen();
                     self.apply_cursor_grab(window, Some(game));
                 }
+                NetworkEvent::PortalCooldown { ticks } => game.player.portal_cooldown = ticks,
                 NetworkEvent::PlayerDied { player_id, message } => {
                     if player_id != game.player.entity_id {
                         continue;
                     }
                     match death_route(game.show_death_screen) {
                         DeathRoute::ShowDeathScreen => {
-                            self.open_death_screen(window, game, Some(message));
+                            self.open_death_screen(window, connection, game, Some(message));
                         }
                         DeathRoute::Respawn => {
                             game.death_message = message;
@@ -4070,6 +4141,8 @@ impl AppCore {
                 NetworkEvent::Reconfiguring => {
                     tracing::info!("Server re-entered configuration");
                     game.block_registry.clear_tags();
+                    game.commands.tree = Default::default();
+                    game.chat.forget_completions();
                     self.audio.stop_all_sounds();
                     game.forget_entities();
                     game.block_breaking.clear();
@@ -4079,9 +4152,13 @@ impl AppCore {
                     game.pot_wobbles.clear();
                     game.action_bar = None;
                     game.waypoints = crate::world::waypoints::WaypointMap::default();
-                    // `ServerReconfigScreen` replaces any dialog; the server
-                    // links carry over.
-                    game.server_dialog = None;
+                    // `ServerReconfigScreen` takes the place of any other. The
+                    // server is past hearing of it by now; its links carry
+                    // over.
+                    self.close_options(game);
+                    game.close_screens(None);
+                    game.other_menu = None;
+                    game.left_menu = None;
                     game.configuring = true;
                     game.reset_sleep_for_level_teardown();
                     self.clear_server_ui(game, renderer);
@@ -4529,7 +4606,7 @@ impl AppCore {
                         .inventory
                         .remove_from_selected(self.input.selected_slot(), whole_stack)
                     {
-                        crate::player::interaction::send_use_swing(
+                        game.interaction.swing_use(
                             &connection.packet_tx,
                             crate::player::interaction::InteractionHand::MainHand,
                         );
@@ -4678,6 +4755,7 @@ impl AppCore {
             biome_climate: &game.biome_climate,
         };
         let player_id = game.player.entity_id;
+        let feet = game.player.position.into();
         let game_master = game.interaction.game_master;
         let tags = game.recipe_book.item_tags();
         let mounted = std::cell::Cell::new(None);
@@ -4694,6 +4772,7 @@ impl AppCore {
                     sneaking: keys.sneaking,
                     game_master,
                     player: self.user.uuid,
+                    position: feet,
                 };
                 let leash = match game.leashes.holders.get(&hit.entity_id) {
                     None => Leash::None,
@@ -4956,11 +5035,10 @@ impl AppCore {
             vehicle,
         );
         movement::tick_spin(&mut game.player, |swept| {
-            game.entity_store.living.values().any(|entity| {
-                crate::entity::living_entity_dimensions(entity)
-                    .make_bounding_box(*entity.position)
-                    .intersects(swept)
-            })
+            game.entity_store
+                .living
+                .values()
+                .any(|entity| crate::entity::living_entity_aabb(entity).intersects(swept))
         });
         // `Entity.rideTick`: a passenger moves with its vehicle, not itself.
         if let Some(seat) = game.riding_seat() {
@@ -5508,9 +5586,8 @@ fn solid_entities(game: &GameState) -> Vec<crate::physics::aabb::Aabb> {
         .iter()
         .filter(|&(&id, e)| Some(id) != riding && e.health > 0.0)
         .filter_map(|(_, e)| {
-            let aabb = || crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
+            let aabb = || crate::entity::living_entity_aabb(e);
             match e.entity_type {
-                // TODO: the lid of a peeking shulker.
                 EntityKind::Shulker => Some(aabb()),
                 EntityKind::HappyGhast if !e.is_baby => Some(aabb()).filter(|aabb| {
                     game.player.position.y >= aabb.max.y
@@ -5540,7 +5617,7 @@ fn near_entities(game: &GameState) -> Vec<crate::player::block_use::NearEntity> 
             .player_uuid
             .and_then(|uuid| game.tab_list.players.get(&uuid))
             .is_some_and(|info| crate::player::is_spectator(info.game_mode));
-        let aabb = crate::entity::living_entity_dimensions(e).make_bounding_box(*e.position);
+        let aabb = crate::entity::living_entity_aabb(e);
         (!spectator).then(|| NearEntity::new(e.entity_type, aabb))
     });
     let vehicles = game

@@ -39,16 +39,15 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             // `{server_port}` is the test server's own port, for a scene
             // that sends the client back to it.
             let port = std::env::var("POMME_INGAME_SERVER_PORT").unwrap_or_default();
-            connection
-                .packet_tx
-                .send_chat(text.replace("{server_port}", &port));
+            let text = text.replace("{server_port}", &port);
+            core.send_chat_message(connection, game, text);
             Ok(Value::Null)
         }
         Command::OpenInventory | Command::CloseMenu => {
             if *command == Command::OpenInventory {
                 game.open_inventory();
             } else {
-                game.close_inventory();
+                game.leave_menu();
             }
             core.apply_cursor_grab(&gfx.window, Some(game));
             Ok(Value::Null)
@@ -57,18 +56,13 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             if game.open_menu_id().is_none() {
                 Err("no menu open".into())
             } else {
-                crate::app::phases::in_game::send_container_clicks(
-                    game,
-                    connection,
-                    &core.audio,
-                    vec![click.operation()],
-                );
+                game.click_menu(core.menu_ctx(connection), click.menu_click());
                 Ok(Value::Null)
             }
         }
         Command::CreativeSetSlot(CreativeSetSlot { slot, from }) => {
             let stack = game.player.inventory.slot(usize::from(*from)).clone();
-            if crate::app::phases::in_game::set_creative_slot(game, connection, *slot, stack) {
+            if game.set_creative_slot(connection, *slot, stack) {
                 Ok(Value::Null)
             } else {
                 Err("not in creative mode".into())
@@ -259,33 +253,27 @@ fn set_options(core: &mut AppCore, options: &protocol::OptionSet) -> Result<Valu
     Ok(Value::Null)
 }
 
-/// The cursor over a creative item-tab cell, where the screen hit-tests it.
+/// The cursor over a slot of the creative inventory.
 fn hover(
     core: &mut AppCore,
     gfx: &crate::app::phases::Gfx,
     game: &crate::app::phases::in_game::GameState,
     target: &protocol::Hover,
 ) -> Result<Value, String> {
-    use crate::ui::creative_inventory::{HoverTarget, slot_center};
+    use crate::ui::creative_inventory::{HoverTarget, panel, slot_center};
 
     if !game.creative_inventory_open {
         return Err("hover needs the creative inventory open".into());
     }
     let cell = match (target.slot, target.catalog) {
-        (Some(slot), None) => HoverTarget::Hotbar(slot),
+        (Some(slot), None) => HoverTarget::Slot(slot),
         (None, Some(cell)) => HoverTarget::Catalog(cell),
         _ => return Err("hover takes one of slot or catalog".into()),
     };
     let w = gfx.renderer.screen_width() as f32;
     let h = gfx.renderer.screen_height() as f32;
-    let (x, y) = slot_center(
-        &game.creative_state,
-        cell,
-        target.offset,
-        w,
-        h,
-        gui_scale(core, gfx),
-    )?;
+    let panel = panel(w, h, gui_scale(core, gfx));
+    let (x, y) = slot_center(&game.creative_state, cell, target.offset, &panel)?;
     core.input.on_cursor_moved(x, y);
     Ok(Value::Null)
 }

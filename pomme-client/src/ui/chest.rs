@@ -5,14 +5,12 @@
 //! (`DispenserScreen`) are the same with the contents laid out their own
 //! way.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 
 use super::common::{FONT_SIZE, SLOT_STRIDE};
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_backdrop, push_clipped_sprite,
-    push_cursor_stack, push_panel, resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_backdrop, push_clipped_sprite,
+    push_cursor_stack, push_panel,
 };
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
@@ -33,8 +31,6 @@ pub fn build_chest(
     slots: &[ItemStack],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
     let rows_h = rows as f32 * SLOT_STRIDE;
@@ -69,8 +65,6 @@ pub fn build_chest(
         rows_h + 31.0,
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
@@ -84,8 +78,6 @@ pub fn build_shulker_box(
     slots: &[ItemStack],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
     let panel = push_panel(
@@ -108,8 +100,6 @@ pub fn build_shulker_box(
         84.0,
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
@@ -124,8 +114,6 @@ pub fn build_hopper(
     slots: &[ItemStack],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> ContainerResult {
     let panel = push_panel(
@@ -149,8 +137,6 @@ pub fn build_hopper(
         &|slot| (44.0 + f32::from(slot) * SLOT_STRIDE, 20.0),
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
@@ -166,8 +152,6 @@ pub fn build_dispenser(
     slots: &[ItemStack],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     text_width: &dyn Fn(&str, f32) -> f32,
 ) -> ContainerResult {
@@ -198,13 +182,10 @@ pub fn build_dispenser(
         },
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
-/// The contents grid at GUI-unit y 18, the player rows at `main_y`, and the
-/// shared gesture tail.
+/// The contents grid at GUI-unit y 18 and the player rows at `main_y`.
 #[allow(clippy::too_many_arguments)]
 fn build_contents(
     elements: &mut Vec<MenuElement>,
@@ -215,8 +196,6 @@ fn build_contents(
     main_y: f32,
     slots: &[ItemStack],
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
 ) -> ContainerResult {
     build_slots(
         elements,
@@ -233,13 +212,11 @@ fn build_contents(
         },
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 
 /// The contents slots, each where `place` puts it (GUI units), the player
-/// rows at `main_y`, and the shared gesture tail.
+/// rows at `main_y`, and what is in hand.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_slots(
     elements: &mut Vec<MenuElement>,
@@ -251,10 +228,8 @@ pub(super) fn build_slots(
     place: &dyn Fn(u16) -> (f32, f32),
     slots: &[ItemStack],
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
 ) -> ContainerResult {
-    let mut ctx = SlotCtx::new(elements, panel, cursor, kind, slots, cursor_item, drag);
+    let mut ctx = SlotCtx::new(elements, panel, cursor, input);
 
     let main_base = kind.inv_start() as u16;
     ctx.player_rows(slots, main_base, main_base + 27, main_y);
@@ -265,25 +240,7 @@ pub(super) fn build_slots(
         ctx.slot(x, y, item, None, num);
     }
 
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
     push_cursor_stack(elements, cursor, panel.scale, &shown_cursor);
-
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        panel,
-        cursor,
-        kind,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-
-    ContainerResult {
-        clicked_outside,
-        ops,
-        button: None,
-        hovered,
-    }
+    result
 }

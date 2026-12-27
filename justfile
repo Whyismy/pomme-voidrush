@@ -192,6 +192,11 @@ codec-fixtures:
     "${bin}javac" --release 25 -nowarn -cp "$cp" -d "$out/classes" tools/codec-oracle/CodecOracle.java
     "${bin}java" -cp "$cp$out/classes" CodecOracle pomme-protocol/src/data/codec-fixtures-26.2.json
 
+# Hold the client against the real game's own code, or record more of it for
+# the tests (tools/vanilla-oracle): `just vanilla-oracle 26.3 packets`.
+vanilla-oracle +args:
+    @python tools/vanilla-oracle/oracle.py {{ args }}
+
 # JDK 25 bin dir for stategen; override with `just jdk=<path> stategen`.
 jdk := "C:/Program Files/Amazon Corretto/jdk25.0.2_10/bin"
 

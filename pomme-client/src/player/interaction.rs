@@ -1,13 +1,15 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use azalea_block::BlockState;
 use azalea_core::registry_holder::RegistryHolder;
-use azalea_core::registry_holder::components::PreventArmorChange;
+use azalea_core::registry_holder::components::{PreventArmorChange, TridentSpinAttackStrength};
+use azalea_core::registry_holder::value::ValueEffect;
 use azalea_inventory::components::{
     self, AttackRange, BlocksAttacks, ChargedProjectiles, Consumable, Equippable, ItemUseAnimation,
     KineticWeapon, MinimumAttackCharge, PiercingWeapon, UseEffects,
 };
-use azalea_inventory::default_components::{DefaultableComponent, get_default_component};
+use azalea_inventory::default_components::DefaultableComponent;
 use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_protocol::packets::game::ServerboundGamePacket;
 pub use azalea_protocol::packets::game::s_interact::InteractionHand;
@@ -16,7 +18,7 @@ use azalea_protocol::packets::game::s_set_carried_item::ServerboundSetCarriedIte
 use azalea_protocol::packets::game::s_use_item::ServerboundUseItem;
 use azalea_protocol::packets::game::s_use_item_on::{BlockHit, ServerboundUseItemOn};
 use azalea_registry::builtin::{EntityKind, ItemKind};
-use azalea_registry::{DataRegistry, HolderSet, Registry};
+use azalea_registry::{DataRegistry, HolderSet};
 use glam::DVec3;
 use pomme_protocol::wire;
 
@@ -24,7 +26,7 @@ use crate::app::input::{self, InputState};
 use crate::attribute::{AttributeKind, AttributeMap};
 use crate::audio::{AudioEngine, CATEGORY_BLOCKS, CATEGORY_PLAYERS, SoundRef};
 use crate::entity::components::{LookDirection, Position};
-use crate::entity::{EntityStore, LivingEntity, living_entity_dimensions};
+use crate::entity::{EntityStore, LivingEntity, living_entity_aabb};
 use crate::mob_effect::{ActiveMobEffects, MINING_FATIGUE};
 use crate::net::sender::{EntityClick, PacketSender};
 use crate::particle::ParticleStore;
@@ -171,10 +173,9 @@ fn block_matches(
     let is_one = match &predicate.blocks {
         None => true,
         Some(HolderSet::Named { key, .. }) => registry.tags().contains(&key.to_string(), data.id()),
-        // The ids are the server's own.
-        Some(HolderSet::Direct { contents }) => contents.iter().any(|kind| {
-            registry.block_state_table().registry_name(kind.to_u32()) == Some(data.id())
-        }),
+        Some(HolderSet::Direct { contents }) => contents
+            .iter()
+            .any(|kind| kind.to_str().trim_start_matches("minecraft:") == data.id()),
     };
     let has_properties = predicate.properties.iter().flatten().all(|matcher| {
         let Some(value) = data.properties().get(&matcher.name) else {
@@ -575,7 +576,7 @@ impl InteractionState {
         self.o_attack_anim + diff * partial_tick
     }
 
-    fn start_swing(&mut self, hand: InteractionHand) {
+    pub(crate) fn start_swing(&mut self, hand: InteractionHand) {
         if !self.swinging || self.swing_time >= self.swing_duration / 2 || self.swing_time < 0 {
             self.swing_time = -1;
             self.swinging = true;
@@ -1997,16 +1998,39 @@ pub(crate) fn riptide_strength(stack: &ItemStackData, registries: &RegistryHolde
     if stack.kind != ItemKind::Trident {
         return None;
     }
-    // TODO: a data pack's own `trident_spin_attack_strength` effects.
     let enchantments = stack.get_component::<components::Enchantments>()?;
-    let (_, level) = enchantments.levels.iter().find(|(enchantment, _)| {
-        registries
+    let mut strength = 0.0;
+    for (enchantment, &level) in &enchantments.levels {
+        let id = enchantment.protocol_id() as usize;
+        let effects = registries
             .enchantment
             .map
-            .get_index(enchantment.protocol_id() as usize)
-            .is_some_and(|(id, _)| id.to_string() == "minecraft:riptide")
-    })?;
-    (*level > 0).then(|| 1.5 + 0.75 * (*level - 1) as f32)
+            .get_index(id)
+            .and_then(|(_, data)| data.get::<TridentSpinAttackStrength>());
+        for effect in effects.into_iter().flatten() {
+            strength = enchanted_value(&effect.0, level, strength);
+        }
+    }
+    (strength > 0.0).then_some(strength)
+}
+
+/// `EnchantmentValueEffect.process`, but for the chance `RemoveBinomial`
+/// takes, which only the server rolls.
+fn enchanted_value(effect: &ValueEffect, level: i32, value: f32) -> f32 {
+    match effect {
+        ValueEffect::Set { value } => value.calculate(level),
+        ValueEffect::Add { value: more } => value + more.calculate(level),
+        ValueEffect::Multiply { factor } => value * factor.calculate(level),
+        ValueEffect::RemoveBinomial { .. } => value,
+        ValueEffect::AllOf { effects } => effects
+            .iter()
+            .fold(value, |value, effect| enchanted_value(effect, level, value)),
+        ValueEffect::Exponential { base, exponent } => {
+            (f64::from(value)
+                * f64::from(base.calculate(level)).powf(f64::from(exponent.calculate(level))))
+                as f32
+        }
+    }
 }
 
 /// Vanilla `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`
@@ -2214,7 +2238,7 @@ fn held_animation(stack: &ItemStackData) -> Option<ItemUseAnimation> {
         ItemKind::Bow => return Some(ItemUseAnimation::Bow),
         ItemKind::Brush => return Some(ItemUseAnimation::Brush),
         ItemKind::Crossbow => return Some(ItemUseAnimation::Crossbow),
-        ItemKind::Trident => return Some(ItemUseAnimation::Spear),
+        ItemKind::Trident => return Some(ItemUseAnimation::Trident),
         ItemKind::Spyglass => return Some(ItemUseAnimation::Spyglass),
         ItemKind::GoatHorn => return Some(ItemUseAnimation::TootHorn),
         _ => {}
@@ -2261,12 +2285,10 @@ pub(crate) fn kinetic_weapon(stack: &ItemStackData) -> Option<KineticWeapon> {
     stack_component::<KineticWeapon>(stack)
 }
 
+/// `ItemStack.get`: the stack's own component, or its item's default unless
+/// the stack has it taken away.
 pub(crate) fn stack_component<T: DefaultableComponent + Clone>(stack: &ItemStackData) -> Option<T> {
-    stack
-        .component_patch
-        .get::<T>()
-        .cloned()
-        .or_else(|| get_default_component::<T>(stack.kind))
+    stack.get_component::<T>().map(Cow::into_owned)
 }
 
 /// Vanilla `Consumable.emitParticlesAndSounds`: the shared bite / final-gulp
@@ -2623,10 +2645,9 @@ fn nearest_entity_hit(
             !entity.is_armor_stand_marker() && !pickables.passed_over.contains(id)
         })
         .map(|(&id, entity)| {
-            let dims = living_entity_dimensions(entity);
-            let position: DVec3 = entity.position.into();
             let lands = entity.entity_type == EntityKind::Player;
-            (id, dims.make_bounding_box(position), position, None, lands)
+            let position = entity.position.into();
+            (id, living_entity_aabb(entity), position, None, lands)
         });
     let others = pickables
         .things
@@ -2759,6 +2780,28 @@ mod tests {
     use crate::attribute::AttributeSnapshot;
     use crate::mob_effect::{CONDUIT_POWER, HASTE, MobEffectInstance};
     use crate::world::block::{BlockTags, block_tags_for_test};
+
+    #[test]
+    fn riptide_is_as_strong_as_its_enchantment_says() {
+        use azalea_registry::data::Enchantment;
+        let registries = crate::net::known_packs::filled_holder("enchantment");
+        let trident = |name: &str, level| {
+            let index = registries
+                .enchantment
+                .map
+                .keys()
+                .position(|id| id.to_string() == name)
+                .expect(name);
+            let enchantments = components::Enchantments {
+                levels: HashMap::from([(Enchantment::new_raw(index as u32), level)]),
+            };
+            let stack = ItemStack::new(ItemKind::Trident, 1).with_component(enchantments);
+            riptide_strength(stack.as_present().unwrap(), &registries)
+        };
+        assert_eq!(trident("minecraft:riptide", 1), Some(1.5));
+        assert_eq!(trident("minecraft:riptide", 3), Some(3.0));
+        assert_eq!(trident("minecraft:loyalty", 3), None);
+    }
 
     #[test]
     fn carried_slot_starts_at_vanilla_zero_and_only_sends_on_change() {
@@ -2989,7 +3032,7 @@ mod tests {
         assert!(restricted(2, None, "stone") && restricted(3, None, "stone"));
         let stone = pickaxe(
             Some(HolderSet::Direct {
-                contents: vec![Registry::from_u32(id_of("stone")).unwrap()],
+                contents: vec![azalea_registry::builtin::BlockKind::Stone],
             }),
             None,
         );

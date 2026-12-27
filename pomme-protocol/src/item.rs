@@ -59,8 +59,14 @@ pub enum Shape {
     RegistryHolder(ClientRegistry, &'static Shape),
     /// `ByteBufCodecs.registry`: a static registry's id.
     RegistryId(ClientRegistry),
+    /// `ByteBufCodecs.registry` in a set: a count, then a static registry's
+    /// ids.
+    RegistryIds(ClientRegistry),
     /// `ByteBufCodecs.holderSet`: varint 0 then a tag id, else n + 1 ids.
     HolderSet,
+    /// [`Shape::HolderSet`] over a static registry, whose ids shift between
+    /// versions.
+    RegistryHolderSet(ClientRegistry),
     /// An `idMapper` enum dispatch with `OutOfBoundsStrategy.ZERO`.
     ById(&'static [Shape]),
     /// `ByteBufCodecs.registry(..).dispatch`, by entry name.
@@ -177,12 +183,18 @@ static PROPERTY_MATCHER: Shape = Struct(&[
 /// (`DataComponentPredicate.TypeBase` encodes through its Codec).
 static COMPONENT_MATCHERS: Shape = Struct(&[
     List(UNBOUNDED, &TypedComponent),
-    List(64, &Struct(&[Either(&VarInt, &VarInt), Nbt])),
+    List(
+        64,
+        &Struct(&[
+            Either(&VarInt, &RegistryId(ClientRegistry::DataComponentType)),
+            Nbt,
+        ]),
+    ),
 ]);
 
 /// `advancements.predicates.BlockPredicate.STREAM_CODEC`.
 static BLOCK_PREDICATE: Shape = Struct(&[
-    Optional(&HolderSet),
+    Optional(&RegistryHolderSet(ClientRegistry::Block)),
     Optional(&List(UNBOUNDED, &PROPERTY_MATCHER)),
     Optional(&Compound),
     Ref(&COMPONENT_MATCHERS),
@@ -343,7 +355,7 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
         List(
             UNBOUNDED,
             &Struct(&[
-                VarInt,
+                RegistryId(ClientRegistry::Attribute),
                 Struct(&[IDENTIFIER, Double, VarInt]),
                 VarInt,
                 ById(&[Unit, Unit, TEXT]),
@@ -361,7 +373,10 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
         ]),
     ),
     // TooltipDisplay.java:30
-    ("tooltip_display", Struct(&[Bool, List(UNBOUNDED, &VarInt)])),
+    (
+        "tooltip_display",
+        Struct(&[Bool, RegistryIds(ClientRegistry::DataComponentType)]),
+    ),
     ("enchantment_glint_override", Bool),
     ("intangible_projectile", Compound),
     // FoodProperties.java:35
@@ -373,7 +388,7 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
     // UseCooldown.java:28
     ("use_cooldown", Struct(&[Float, Optional(&IDENTIFIER)])),
     ("damage_resistant", HolderSet),
-    ("repairable", HolderSet),
+    ("repairable", RegistryHolderSet(ClientRegistry::Item)),
     ("provides_banner_patterns", HolderSet),
     // Tool.java:30,50
     (
@@ -381,7 +396,11 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
         Struct(&[
             List(
                 UNBOUNDED,
-                &Struct(&[HolderSet, Optional(&Float), Optional(&Bool)]),
+                &Struct(&[
+                    RegistryHolderSet(ClientRegistry::Block),
+                    Optional(&Float),
+                    Optional(&Bool),
+                ]),
             ),
             Float,
             VarInt,
@@ -403,7 +422,7 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
             Ref(&SOUND),
             Optional(&IDENTIFIER),
             Optional(&IDENTIFIER),
-            Optional(&HolderSet),
+            Optional(&RegistryHolderSet(ClientRegistry::EntityType)),
             Bool,
             Bool,
             Bool,
@@ -451,7 +470,7 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
         ]),
     ),
     // SwingAnimation.java:26
-    ("swing_animation", Struct(&[VarInt, VarInt])),
+    ("swing_animation", Ref(&SWING_ANIMATION)),
     ("dyed_color", Int),
     ("map_color", Int),
     ("map_decorations", Compound),
@@ -531,7 +550,10 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
         ),
     ),
     // PotDecorations.java:33
-    ("pot_decorations", List(4, &VarInt)),
+    (
+        "pot_decorations",
+        List(4, &RegistryId(ClientRegistry::Item)),
+    ),
     // ItemContainerContents.java:42
     ("container", List(256, &Optional(&ItemTemplate))),
     // BlockItemStateProperties.java:37
@@ -586,8 +608,8 @@ static COMPONENTS_26_2: &[(&str, Shape)] = &[
 
 /// 1.21.11's components whose layout differs from 26.2's, layered over
 /// [`COMPONENTS_26_2`] (it lacks only components 26.1 added). Each shape
-/// translates itself into 26.2's layout ([`ItemCodec::lowers`]); compared
-/// against the decompiled 1.21.11 codecs.
+/// translates itself into 26.2's layout and back ([`ItemCodec::lowers`]);
+/// compared against the decompiled 1.21.11 codecs.
 static COMPONENTS_1_21_11: &[(&str, Shape)] = &[
     // DamageType.java: an `EitherHolder` over `holderRegistry`.
     ("damage_type", EitherHolder(&VarInt)),
@@ -628,11 +650,10 @@ static COMPONENTS_1_21_11: &[(&str, Shape)] = &[
     ("charged_projectiles", List(1024, &CountFirstStack)),
     ("bundle_contents", List(UNBOUNDED, &CountFirstStack)),
     ("container", List(256, &OptionalCountFirstStack)),
-    // PotDecorations.java: item registry ids, which shift.
-    (
-        "pot_decorations",
-        List(4, &RegistryId(ClientRegistry::Item)),
-    ),
+    // DataComponents.java: an `EitherHolder` where the other variants are a
+    // holder.
+    ("chicken/variant", EitherHolder(&VarInt)),
+    ("zombie_nautilus/variant", EitherHolder(&VarInt)),
 ];
 
 /// 26.3's components that differ from 26.2's, layered over
@@ -658,8 +679,8 @@ static COMPONENTS_26_3: &[(&str, Shape)] = &[
         ]),
     ),
     // SwingAnimation.java:26
-    ("attack_animation", Struct(&[VarInt, VarInt])),
-    ("interact_animation", Struct(&[VarInt, VarInt])),
+    ("attack_animation", Ref(&SWING_ANIMATION)),
+    ("interact_animation", Ref(&SWING_ANIMATION)),
     // BlockTransformer.java:66, a registry holder.
     ("block_transformer", VarInt),
     // VillagerFood.java:24
@@ -677,7 +698,10 @@ static COMPONENTS_26_3: &[(&str, Shape)] = &[
         Struct(&[Either(&Int, &IDENTIFIER), Either(&Float, &IDENTIFIER)]),
     ),
     // MobVisibility.java:29
-    ("mob_visibility", Struct(&[HolderSet, Float])),
+    (
+        "mob_visibility",
+        Struct(&[RegistryHolderSet(ClientRegistry::EntityType), Float]),
+    ),
     // DecoratedPotPatterns.java:46, a registry holder.
     ("provides_pottery_pattern", VarInt),
     ("sign_text_front", Ref(&SIGN_TEXT)),
@@ -724,9 +748,11 @@ pub struct ItemCodec {
     registries: &'static RegistryTable,
     components: Vec<&'static Shape>,
     entity_data: &'static [Serializer],
-    /// Rewrites of this version's changed components into the previous
-    /// version's layout, by component name.
+    /// Rewrites of this version's changed components into the native layout,
+    /// by component name.
     conversions: &'static [(&'static str, Conversion)],
+    /// The same components' native layouts rewritten into this version's.
+    from_native: &'static [(&'static str, Conversion)],
     /// Whether this grammar's own shapes write the next version's layout
     /// when translated (1.21.11's), so a component whose shape differs needs
     /// no named conversion.
@@ -735,9 +761,19 @@ pub struct ItemCodec {
 }
 
 impl ItemCodec {
-    /// The native version's grammar.
+    /// The grammar of the client's own values: the native version's layouts
+    /// over [`RegistryTable::native`]'s ids, with the entity data a newer
+    /// version added.
     pub fn native() -> &'static ItemCodec {
-        Self::for_protocol(crate::version::NATIVE.protocol).expect("native item grammar")
+        static CODEC: OnceLock<ItemCodec> = OnceLock::new();
+        CODEC.get_or_init(|| {
+            Self::new(
+                RegistryTable::native(),
+                &[COMPONENTS_26_2],
+                SERIALIZERS_26_3,
+            )
+            .expect("native item grammar")
+        })
     }
 
     /// The grammar for `protocol`, when its component layouts are ported.
@@ -749,29 +785,24 @@ impl ItemCodec {
             .position(|e| e.version.protocol == protocol)?;
         CODECS[index]
             .get_or_init(|| {
-                let mut lowers = false;
-                let (shapes, entity_data, conversions): (&[_], _, _) =
-                    match EMBEDDED[index].version.name {
-                        // Only item translation uses it; its entity data
-                        // isn't read with this grammar.
-                        "1.21.11" => {
-                            lowers = true;
-                            (&[COMPONENTS_1_21_11, COMPONENTS_26_2], &[][..], &[][..])
-                        }
-                        // 26.1's layouts are 26.2's; the one component it
-                        // lacks (`sulfur_cube_content`) isn't in its table.
-                        "26.1" | "26.2" => (&[COMPONENTS_26_2], SERIALIZERS_26_2, &[][..]),
-                        "26.3" => (
-                            &[COMPONENTS_26_3, COMPONENTS_26_2],
-                            SERIALIZERS_26_3,
-                            CONVERSIONS_26_3,
-                        ),
-                        _ => return None,
-                    };
+                let name = EMBEDDED[index].version.name;
+                let (shapes, entity_data): (&[_], _) = match name {
+                    // Only item translation uses it; its entity data isn't
+                    // read with this grammar.
+                    "1.21.11" => (&[COMPONENTS_1_21_11, COMPONENTS_26_2], &[][..]),
+                    // 26.1's layouts are 26.2's; the one component it lacks
+                    // (`sulfur_cube_content`) isn't in its table.
+                    "26.1" | "26.2" => (&[COMPONENTS_26_2], SERIALIZERS_26_2),
+                    "26.3" => (&[COMPONENTS_26_3, COMPONENTS_26_2], SERIALIZERS_26_3),
+                    _ => return None,
+                };
                 let mut codec =
                     Self::new(RegistryTable::for_protocol(protocol)?, shapes, entity_data)?;
-                codec.conversions = conversions;
-                codec.lowers = lowers;
+                if name == "26.3" {
+                    codec.conversions = CONVERSIONS_26_3;
+                    codec.from_native = CONVERSIONS_TO_26_3;
+                }
+                codec.lowers = name == "1.21.11";
                 Some(codec)
             })
             .as_ref()
@@ -800,6 +831,7 @@ impl ItemCodec {
             components,
             entity_data,
             conversions: &[],
+            from_native: &[],
             lowers: false,
             air,
         })
@@ -834,6 +866,46 @@ impl ItemCodec {
     /// never empty.
     pub fn read_template(&self, r: &mut Reader) -> DecodeResult<ItemStack> {
         self.read_template_at(r, 0)
+    }
+
+    /// A stack in a component: a template, or through 1.21.11 a whole stack
+    /// with its count first.
+    pub fn read_held(&self, r: &mut Reader) -> DecodeResult<ItemStack> {
+        if !self.lowers {
+            return self.read_template(r);
+        }
+        self.read_stack(r)?
+            .ok_or_else(|| r.error("empty item stack"))
+    }
+
+    /// [`ItemCodec::read_held`] in a slot of a container, which may be empty.
+    pub fn read_held_slot(&self, r: &mut Reader) -> DecodeResult<Option<ItemStack>> {
+        if self.lowers {
+            self.read_stack(r)
+        } else {
+            r.optional(|r| self.read_template(r))
+        }
+    }
+
+    /// Writes what [`ItemCodec::read_held`] reads.
+    pub fn write_held(&self, buf: &mut Vec<u8>, stack: &ItemStack) {
+        if self.lowers {
+            write_stack(buf, Some(stack), false);
+        } else {
+            write_template(buf, stack);
+        }
+    }
+
+    /// Writes what [`ItemCodec::read_held_slot`] reads.
+    pub fn write_held_slot(&self, buf: &mut Vec<u8>, stack: Option<&ItemStack>) {
+        if self.lowers {
+            write_stack(buf, stack, false);
+            return;
+        }
+        buf.push(u8::from(stack.is_some()));
+        if let Some(stack) = stack {
+            write_template(buf, stack);
+        }
     }
 
     fn read_template_at(&self, r: &mut Reader, depth: u32) -> DecodeResult<ItemStack> {
@@ -971,7 +1043,12 @@ impl ItemCodec {
             RegistryId(_) => {
                 r.varint()?;
             }
-            HolderSet => match r.varint()? {
+            RegistryIds(_) => {
+                for _ in 0..r.len(UNBOUNDED)? {
+                    r.varint()?;
+                }
+            }
+            HolderSet | RegistryHolderSet(_) => match r.varint()? {
                 0 => {
                     r.identifier()?;
                 }
@@ -1050,9 +1127,10 @@ impl ItemCodec {
 /// component and dispatch ids are remapped, and a component the target lacks
 /// or lays out differently is dropped (its counts rebuilt). A stack whose
 /// item the target lacks becomes empty, and such a template is left out of
-/// the list or optional holding it.
-// TODO: static-registry ids typed only as `VarInt` or `HolderSet` (block
-// predicates, attributes, effects, ...) pass through unremapped.
+/// the list or optional holding it, as an entry is of a set of entries.
+///
+/// Effects, potions, villager types and predicate types are plain `VarInt`s
+/// here: every version with an item grammar numbers them alike.
 struct Translator<'c> {
     from: &'c ItemCodec,
     to: &'c ItemCodec,
@@ -1070,19 +1148,6 @@ impl ItemCodec {
         remaps: &RegistryRemaps,
     ) -> DecodeResult<()> {
         self.translator(to, remaps).stack(r, out)
-    }
-
-    /// `ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC` (each component value
-    /// length-prefixed), read with this grammar and written in `to`'s ids.
-    pub fn translate_untrusted_stack(
-        &self,
-        r: &mut Reader,
-        out: &mut Vec<u8>,
-        to: &ItemCodec,
-        remaps: &RegistryRemaps,
-    ) -> DecodeResult<()> {
-        let t = self.translator(to, remaps);
-        t.stack_with(r, out, |r, patch| t.patch_with(r, patch, 0, true))
     }
 
     /// `ItemStackTemplate.STREAM_CODEC`; `false` (nothing written) when `to`
@@ -1108,16 +1173,18 @@ impl ItemCodec {
         self.translator(to, remaps).patch(r, out, 0)
     }
 
-    /// `TypedDataComponent.STREAM_CODEC`; `false` (nothing written) when
-    /// `to` can't carry the component.
-    pub fn translate_typed_component(
+    /// Component `id`'s value as `to` numbers and lays it out; `None` when
+    /// `to` can't carry it.
+    pub fn translate_component(
         &self,
-        r: &mut Reader,
-        out: &mut Vec<u8>,
+        id: u32,
+        value: &[u8],
         to: &ItemCodec,
         remaps: &RegistryRemaps,
-    ) -> DecodeResult<bool> {
-        self.translator(to, remaps).typed_component(r, out, 0)
+    ) -> Option<(u32, Vec<u8>)> {
+        self.translator(to, remaps)
+            .component(&mut Reader::new(value), id, 0)
+            .ok()?
     }
 
     fn translator<'c>(&'c self, to: &'c ItemCodec, remaps: &'c RegistryRemaps) -> Translator<'c> {
@@ -1131,16 +1198,6 @@ impl ItemCodec {
 
 impl Translator<'_> {
     fn stack(&self, r: &mut Reader, out: &mut Vec<u8>) -> DecodeResult<()> {
-        self.stack_with(r, out, |r, patch| self.patch(r, patch, 0))
-    }
-
-    /// A stack whose patch `patch` translates.
-    fn stack_with(
-        &self,
-        r: &mut Reader,
-        out: &mut Vec<u8>,
-        patch_with: impl FnOnce(&mut Reader, &mut Vec<u8>) -> DecodeResult<()>,
-    ) -> DecodeResult<()> {
         let count = r.var_i32()?;
         if count <= 0 {
             write_varint(out, 0);
@@ -1148,7 +1205,7 @@ impl Translator<'_> {
         }
         let item = self.item(r)?;
         let mut patch = Vec::new();
-        patch_with(r, &mut patch)?;
+        self.patch(r, &mut patch, 0)?;
         match item {
             Some(item) => {
                 write_varint(out, count as u32);
@@ -1201,19 +1258,8 @@ impl Translator<'_> {
         Ok(self.remaps.remap(ClientRegistry::Item, item))
     }
 
+    /// `DataComponentPatch.STREAM_CODEC`.
     fn patch(&self, r: &mut Reader, out: &mut Vec<u8>, depth: u32) -> DecodeResult<()> {
-        self.patch_with(r, out, depth, false)
-    }
-
-    /// `DataComponentPatch.STREAM_CODEC`, or with `delimited` its
-    /// `DELIMITED_STREAM_CODEC`, which length-prefixes each value.
-    fn patch_with(
-        &self,
-        r: &mut Reader,
-        out: &mut Vec<u8>,
-        depth: u32,
-        delimited: bool,
-    ) -> DecodeResult<()> {
         if depth > MAX_DEPTH {
             return Err(r.error("item nested too deeply"));
         }
@@ -1222,20 +1268,8 @@ impl Translator<'_> {
         let mut added = (0, Vec::new());
         for _ in 0..added_count {
             let id = r.varint()?;
-            let translated = if delimited {
-                let len = r.len(UNBOUNDED)?;
-                let mut value = Reader::new(r.bytes(len)?);
-                let translated = self.component(&mut value, id, depth)?;
-                value.ensure_eof()?;
-                translated
-            } else {
-                self.component(r, id, depth)?
-            };
-            if let Some((target, value)) = translated {
+            if let Some((target, value)) = self.component(r, id, depth)? {
                 write_varint(&mut added.1, target);
-                if delimited {
-                    write_varint(&mut added.1, value.len() as u32);
-                }
                 added.1.extend_from_slice(&value);
                 added.0 += 1;
             }
@@ -1276,24 +1310,25 @@ impl Translator<'_> {
     ) -> DecodeResult<Option<(u32, Vec<u8>)>> {
         let shape = self.from.component(r, id)?;
         let target = self.remaps.remap(ClientRegistry::DataComponentType, id);
-        let same_layout = target
-            .and_then(|target| self.to.component_shape(target))
-            .is_some_and(|other| std::ptr::eq(shape, other));
-        let conversion = (target.is_some() && !same_layout)
-            .then(|| self.conversion(id))
-            .flatten();
+        let other = target.and_then(|target| self.to.component_shape(target));
         let mut value = Vec::new();
-        let carried = match conversion {
-            Some(convert) => convert(self, r, &mut value, depth + 1)?,
-            None => {
-                self.value(r, &mut value, shape, depth + 1)? && (same_layout || self.from.lowers)
+        let carried = match other {
+            Some(other) if !std::ptr::eq(shape, other) => {
+                if let Some(convert) = self.conversion(id) {
+                    convert(self, r, &mut value, depth + 1)?
+                } else if self.to.lowers {
+                    self.older_value(r, &mut value, shape, other, depth + 1)?
+                } else {
+                    self.value(r, &mut value, shape, depth + 1)? && self.from.lowers
+                }
             }
+            _ => self.value(r, &mut value, shape, depth + 1)?,
         };
         Ok(target.filter(|_| carried).map(|target| (target, value)))
     }
 
-    /// The source version's conversion for component `id`, when its layout
-    /// differs from the target's.
+    /// The conversion of component `id`, whose layout differs between the
+    /// two: one of them is the native version, the other lists it.
     fn conversion(&self, id: u32) -> Option<Conversion> {
         let name = self
             .from
@@ -1302,6 +1337,7 @@ impl Translator<'_> {
         self.from
             .conversions
             .iter()
+            .chain(self.to.from_native)
             .find(|(n, _)| *n == name)
             .map(|(_, convert)| *convert)
     }
@@ -1318,6 +1354,27 @@ impl Translator<'_> {
         let remapped = self.remaps.remap(registry, id);
         write_varint(out, remapped.map_or(0, |id| id + offset));
         remapped.is_some()
+    }
+
+    /// `len` of a static registry's ids in the target's, without those it
+    /// lacks, after their count plus `offset` (1 in a holder set).
+    fn registry_ids(
+        &self,
+        r: &mut Reader,
+        out: &mut Vec<u8>,
+        registry: ClientRegistry,
+        len: usize,
+        offset: u32,
+    ) -> DecodeResult<()> {
+        let mut ids = Vec::with_capacity(len);
+        for _ in 0..len {
+            ids.extend(self.remaps.remap(registry, r.varint()?));
+        }
+        write_varint(out, ids.len() as u32 + offset);
+        for id in ids {
+            write_varint(out, id);
+        }
+        Ok(())
     }
 
     /// One value of `shape`, rewritten into `out`; `false` when the target
@@ -1415,6 +1472,24 @@ impl Translator<'_> {
                 let id = r.varint()?;
                 self.registry_id(out, *registry, id, 0)
             }
+            RegistryIds(registry) => {
+                let len = r.len(UNBOUNDED)?;
+                self.registry_ids(r, out, *registry, len, 0)?;
+                true
+            }
+            RegistryHolderSet(registry) => {
+                match r.varint()? {
+                    0 => {
+                        write_varint(out, 0);
+                        crate::wire::write_utf(out, r.identifier()?);
+                    }
+                    n => {
+                        let len = r.len_of(n as usize - 1)?;
+                        self.registry_ids(r, out, *registry, len, 1)?;
+                    }
+                }
+                true
+            }
             ById(arms) => {
                 let id = r.varint()?;
                 write_varint(out, id);
@@ -1475,9 +1550,90 @@ impl Translator<'_> {
     }
 }
 
-/// Rewrites one component value from a version's layout into the previous
-/// version's; `false` when it can't be represented there. The value is
-/// consumed either way.
+impl Translator<'_> {
+    /// One value of `shape`, which the target, the older version of the two,
+    /// lays out as `other`: what [`Translator::value`] makes of that
+    /// version's shapes, undone.
+    fn older_value(
+        &self,
+        r: &mut Reader,
+        out: &mut Vec<u8>,
+        shape: &'static Shape,
+        other: &'static Shape,
+        depth: u32,
+    ) -> DecodeResult<bool> {
+        if depth > MAX_DEPTH {
+            return Err(r.error("component nested too deeply"));
+        }
+        let depth = depth + 1;
+        Ok(match (shape, other) {
+            (Ref(shape), _) => self.older_value(r, out, shape, other, depth)?,
+            (_, Ref(other)) => self.older_value(r, out, shape, other, depth)?,
+            (_, EitherHolder(holder)) => {
+                out.push(1);
+                self.older_value(r, out, shape, holder, depth)?
+            }
+            (HolderSet, TagKey) => {
+                let mut set = Vec::new();
+                self.value(r, &mut set, shape, depth)?;
+                // A set that isn't a tag starts with its size.
+                let tag = set.strip_prefix(&[0]);
+                out.extend_from_slice(tag.unwrap_or_default());
+                tag.is_some()
+            }
+            (ItemTemplate, CountFirstStack) => {
+                let item = self.item(r)?;
+                let count = r.var_i32()?;
+                write_varint(out, count as u32);
+                write_varint(out, item.unwrap_or(0));
+                self.patch(r, out, depth + 1)?;
+                item.is_some()
+            }
+            (Optional(shape), OptionalCountFirstStack) => {
+                let mut stack = Vec::new();
+                if r.bool()? && self.older_value(r, &mut stack, shape, &CountFirstStack, depth)? {
+                    out.extend_from_slice(&stack);
+                } else {
+                    write_varint(out, 0);
+                }
+                true
+            }
+            (Optional(shape), Optional(other)) => {
+                let present = r.bool()?;
+                out.push(u8::from(present));
+                !present || self.older_value(r, out, shape, other, depth)?
+            }
+            (List(max, shape), List(_, other)) => {
+                let (mut kept, mut items) = (0, Vec::new());
+                let mut carried = true;
+                for _ in 0..r.len(*max)? {
+                    let mut item = Vec::new();
+                    if self.older_value(r, &mut item, shape, other, depth)? {
+                        kept += 1;
+                        items.extend_from_slice(&item);
+                    } else {
+                        carried &= matches!(shape, ItemTemplate);
+                    }
+                }
+                write_varint(out, kept);
+                out.extend_from_slice(&items);
+                carried
+            }
+            (Struct(fields), Struct(others)) => {
+                let mut carried = true;
+                for (field, other) in fields.iter().zip(*others) {
+                    carried &= self.older_value(r, out, field, other, depth)?;
+                }
+                carried
+            }
+            _ => self.value(r, out, shape, depth)?,
+        })
+    }
+}
+
+/// Rewrites one component value from a version's layout into the native one
+/// or back; `false` when it can't be represented there. The value is consumed
+/// either way.
 type Conversion = fn(&Translator, &mut Reader, &mut Vec<u8>, u32) -> DecodeResult<bool>;
 
 /// 26.3's changed components in 26.2's layouts.
@@ -1488,7 +1644,31 @@ static CONVERSIONS_26_3: &[(&str, Conversion)] = &[
     ("provides_trim_material", trim_material_26_2),
     ("instrument", instrument_26_2),
     ("pot_decorations", pot_decorations_26_2),
+    ("attack_animation", swing_animation),
 ];
+
+/// 26.2's layouts of those components in 26.3's.
+static CONVERSIONS_TO_26_3: &[(&str, Conversion)] = &[
+    ("consumable", consumable_26_3),
+    ("death_protection", consume_effects_26_3),
+    ("trim", trim_26_3),
+    ("provides_trim_material", trim_material_26_3),
+    ("instrument", instrument_26_3),
+    ("pot_decorations", pot_decorations_26_3),
+    ("swing_animation", swing_animation),
+];
+
+/// `SwingAnimation.STREAM_CODEC`, a component 26.3 gave another name.
+static SWING_ANIMATION: Shape = Struct(&[VarInt, VarInt]);
+
+fn swing_animation(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+) -> DecodeResult<bool> {
+    t.value(r, out, &SWING_ANIMATION, depth)
+}
 
 /// `consumable`: only a `teleport_randomly` effect changed.
 fn consumable_26_2(
@@ -1501,6 +1681,16 @@ fn consumable_26_2(
     Ok(consume_effects_26_2(t, r, out, depth)? && head)
 }
 
+fn consumable_26_3(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+) -> DecodeResult<bool> {
+    let head = t.value(r, out, &CONSUMABLE_HEAD, depth)?;
+    Ok(consume_effects_26_3(t, r, out, depth)? && head)
+}
+
 /// A list of consume effects, dropping 26.3's `directionalParticles` from
 /// `teleport_randomly` (TeleportRandomlyConsumeEffect.java:42).
 fn consume_effects_26_2(
@@ -1508,6 +1698,31 @@ fn consume_effects_26_2(
     r: &mut Reader,
     out: &mut Vec<u8>,
     depth: u32,
+) -> DecodeResult<bool> {
+    consume_effects(t, r, out, depth, |r, _| r.bool().map(drop))
+}
+
+/// Adds `directionalParticles` at its default.
+fn consume_effects_26_3(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+) -> DecodeResult<bool> {
+    consume_effects(t, r, out, depth, |_, out| {
+        out.push(1);
+        Ok(())
+    })
+}
+
+/// A list of consume effects; `directional_particles` rewrites what follows
+/// the diameter of `teleport_randomly`.
+fn consume_effects(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+    directional_particles: fn(&mut Reader, &mut Vec<u8>) -> DecodeResult<()>,
 ) -> DecodeResult<bool> {
     let ByRegistry(registry, arms) = &CONSUME_EFFECT_26_3 else {
         unreachable!("consume effects dispatch by type");
@@ -1527,7 +1742,7 @@ fn consume_effects_26_2(
         carried &= target.is_some();
         if name == "teleport_randomly" {
             out.extend_from_slice(r.bytes(4)?); // diameter
-            r.bool()?;
+            directional_particles(r, out)?;
             continue;
         }
         let arm = arms
@@ -1543,6 +1758,12 @@ fn consume_effects_26_2(
 /// `trim`: the material, then the pattern (unchanged).
 fn trim_26_2(t: &Translator, r: &mut Reader, out: &mut Vec<u8>, depth: u32) -> DecodeResult<bool> {
     let material = trim_material_26_2(t, r, out, depth)?;
+    let pattern = t.value(r, out, &TRIM_PATTERN, depth)?;
+    Ok(material && pattern)
+}
+
+fn trim_26_3(t: &Translator, r: &mut Reader, out: &mut Vec<u8>, depth: u32) -> DecodeResult<bool> {
+    let material = trim_material_26_3(t, r, out, depth)?;
     let pattern = t.value(r, out, &TRIM_PATTERN, depth)?;
     Ok(material && pattern)
 }
@@ -1578,6 +1799,28 @@ fn trim_material_26_2(
     t.value(r, out, &TEXT, depth)
 }
 
+/// [`trim_material_26_2`] undone: an inline material's asset group becomes
+/// its palette.
+fn trim_material_26_3(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+) -> DecodeResult<bool> {
+    let holder = r.varint()?;
+    write_varint(out, holder);
+    if holder != 0 {
+        return Ok(true);
+    }
+    let name = r.utf(MAX_STRING_LENGTH)?;
+    crate::wire::write_utf(out, &format!("minecraft:trim/{name}"));
+    for _ in 0..r.len(UNBOUNDED)? {
+        r.identifier()?;
+        r.utf(MAX_STRING_LENGTH)?;
+    }
+    t.value(r, out, &TEXT, depth)
+}
+
 /// An instrument holder; an inline one drops 26.3's `durabilityDamage`
 /// (Instrument.java:29).
 fn instrument_26_2(
@@ -1596,6 +1839,24 @@ fn instrument_26_2(
     r.varint()?;
     carried &= t.value(r, out, &TEXT, depth)?;
     Ok(carried)
+}
+
+/// Adds `durabilityDamage` to an inline instrument at its default.
+fn instrument_26_3(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    depth: u32,
+) -> DecodeResult<bool> {
+    let holder = r.varint()?;
+    write_varint(out, holder);
+    if holder != 0 {
+        return Ok(true);
+    }
+    let sound = t.value(r, out, &SOUND, depth)?;
+    out.extend_from_slice(r.bytes(8)?); // use duration, range
+    write_varint(out, 0);
+    Ok(t.value(r, out, &TEXT, depth)? && sound)
 }
 
 /// `pot_decorations`: 26.3's four optional templates (back, left, right,
@@ -1622,6 +1883,35 @@ fn pot_decorations_26_2(
             t.patch(r, &mut Vec::new(), depth)?;
         }
         write_varint(out, item);
+    }
+    Ok(true)
+}
+
+/// [`pot_decorations_26_2`] undone: a side of brick has no decoration.
+fn pot_decorations_26_3(
+    t: &Translator,
+    r: &mut Reader,
+    out: &mut Vec<u8>,
+    _depth: u32,
+) -> DecodeResult<bool> {
+    let brick = t.from.registries.id_of(ClientRegistry::Item, "brick");
+    let sides = r.list(4, |r| r.varint())?;
+    for side in 0..4 {
+        let item = sides
+            .get(side)
+            .filter(|&&item| Some(item) != brick)
+            .and_then(|&item| t.remaps.remap(ClientRegistry::Item, item));
+        out.push(u8::from(item.is_some()));
+        if let Some(item) = item {
+            write_template(
+                out,
+                &ItemStack {
+                    item,
+                    count: 1,
+                    patch: ComponentPatch::default(),
+                },
+            );
+        }
     }
     Ok(true)
 }
@@ -2319,12 +2609,19 @@ pub(crate) mod tests {
         codec().read_stack(&mut Reader::new(&out)).unwrap();
     }
 
-    /// A 26.3 bundle comes out in 26.2's ids: its item and component ids
-    /// remapped, a nested item 26.2 lacks left out, a component 26.2 lacks
+    /// An item id of the client's own.
+    fn own_item(name: &str) -> u32 {
+        RegistryTable::native()
+            .id_of(ClientRegistry::Item, name)
+            .unwrap_or_else(|| panic!("{name} in the client's own table"))
+    }
+
+    /// A 26.3 bundle comes out in the client's own ids: its item and component
+    /// ids remapped, with one 26.2 lacks at its end, a component 26.2 lacks
     /// (`waxed`) dropped and one it lays out differently (`pot_decorations`)
     /// converted.
     #[test]
-    fn translates_a_26_3_stack_into_26_2_ids() {
+    fn translates_a_26_3_stack_into_native_ids() {
         let wire = Wire::default()
             .var(1)
             .var(item_26_3("bundle"))
@@ -2354,7 +2651,7 @@ pub(crate) mod tests {
         let mut r = Reader::new(&wire);
         let remaps = RegistryRemaps::to_native(PROTOCOL_26_3).unwrap();
         codec_26_3()
-            .translate_stack(&mut r, &mut out, codec(), remaps)
+            .translate_stack(&mut r, &mut out, ItemCodec::native(), remaps)
             .unwrap();
         assert_eq!(r.ensure_eof(), Ok(()));
         let brick = item("brick");
@@ -2366,8 +2663,12 @@ pub(crate) mod tests {
             .var(component("dyed_color"))
             .i32(0x112233)
             .var(component("bundle_contents"))
-            .var(1)
+            .var(2)
             .template("diamond", 3)
+            .var(own_item("poplar_planks"))
+            .var(1)
+            .var(0)
+            .var(0)
             .var(component("pot_decorations"))
             .var(4)
             .var(brick)
@@ -2377,24 +2678,68 @@ pub(crate) mod tests {
             .var(component("max_stack_size"))
             .0;
         assert_eq!(out, native);
-        codec().read_stack(&mut Reader::new(&out)).unwrap();
+        ItemCodec::native()
+            .read_stack(&mut Reader::new(&out))
+            .unwrap();
     }
 
-    /// A stack of an item 26.2 lacks arrives empty.
+    /// What 26.2 lacks isn't there for it: a stack of poplar planks is empty,
+    /// the planks are missing from a set and a bundle, and a sound takes its
+    /// component with it.
     #[test]
-    fn a_26_3_only_item_translates_to_an_empty_stack() {
-        let wire = Wire::default()
-            .var(5)
-            .var(item_26_3("poplar_planks"))
-            .var(0)
-            .var(0)
-            .0;
+    fn what_a_version_lacks_is_left_out() {
+        let planks = own_item("poplar_planks");
+        let stack = |patch: Wire| {
+            let wire = Wire::default().var(1).var(1).bytes(&patch.0).0;
+            let mut out = Vec::new();
+            ItemCodec::native()
+                .translate_stack(
+                    &mut Reader::new(&wire),
+                    &mut out,
+                    codec(),
+                    RegistryRemaps::from_native(PROTOCOL_26_2).unwrap(),
+                )
+                .unwrap();
+            out
+        };
+        let kept = |patch: Wire| Wire::default().var(1).var(1).bytes(&patch.0).0;
         let mut out = Vec::new();
-        let remaps = RegistryRemaps::to_native(PROTOCOL_26_3).unwrap();
-        codec_26_3()
-            .translate_stack(&mut Reader::new(&wire), &mut out, codec(), remaps)
+        ItemCodec::native()
+            .translate_stack(
+                &mut Reader::new(&Wire::default().var(5).var(planks).var(0).var(0).0),
+                &mut out,
+                codec(),
+                RegistryRemaps::from_native(PROTOCOL_26_2).unwrap(),
+            )
             .unwrap();
         assert_eq!(out, [0]);
+
+        let set = |ids: &[u32]| {
+            let value = Wire::default().var(ids.len() as u32 + 1);
+            Wire::default().patch(
+                "repairable",
+                ids.iter().fold(value, |value, id| value.var(*id)),
+            )
+        };
+        assert_eq!(stack(set(&[1, planks, 2])), kept(set(&[1, 2])));
+
+        let bundle = |ids: &[u32]| {
+            let value = Wire::default().var(ids.len() as u32);
+            Wire::default().patch(
+                "bundle_contents",
+                ids.iter()
+                    .fold(value, |value, id| value.var(*id).var(1).var(0).var(0)),
+            )
+        };
+        assert_eq!(stack(bundle(&[1, planks])), kept(bundle(&[1])));
+
+        let sit = RegistryTable::native()
+            .id_of(ClientRegistry::SoundEvent, "entity.cushion.sit")
+            .unwrap();
+        assert_eq!(
+            stack(Wire::default().patch("break_sound", Wire::default().var(sit + 1))),
+            kept(Wire::default().var(0).var(0))
+        );
     }
 
     /// A native patch adding just `name` with `value`.
@@ -2423,8 +2768,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// Sound and entity type ids remap like item ids; a sound 26.2 lacks
-    /// takes its component with it.
+    /// Sound and entity type ids remap like item ids.
     #[test]
     fn remaps_sound_and_entity_type_ids_in_values() {
         let sound = |id: u32| Wire::default().var(id + 1);
@@ -2445,13 +2789,6 @@ pub(crate) mod tests {
                 egg(id_26_3(ClientRegistry::EntityType, "zombie"))
             ),
             one_component("entity_data", egg(id(ClientRegistry::EntityType, "zombie")))
-        );
-        assert_eq!(
-            translate_component_26_3(
-                "break_sound",
-                sound(id_26_3(ClientRegistry::SoundEvent, "entity.cushion.sit"))
-            ),
-            Wire::default().var(0).var(0).0
         );
     }
 

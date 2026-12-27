@@ -1,6 +1,7 @@
 //! Container, inventory and equipment packets, as vanilla 26.2 lays them out
-//! (`net/minecraft/network/protocol/game/Clientbound*Packet`). Stacks use the
-//! native item grammar; `None` is an empty stack.
+//! (`net/minecraft/network/protocol/game/Clientbound*Packet`), as the other
+//! versions with an item grammar do but for the stacks; `None` is an empty
+//! one.
 
 use crate::codec::{DecodeResult, Reader};
 use crate::item::{ComponentPatch, ItemCodec, ItemStack};
@@ -85,11 +86,16 @@ pub struct MerchantOffer {
     pub demand: i32,
 }
 
-/// Decodes packet `name`, or `None` if it isn't a container packet.
-pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>> {
-    let read: fn(&mut Reader) -> DecodeResult<ContainerPacket> = match name {
+/// Decodes packet `name`, whose stacks are in `items`' grammar, or `None` if
+/// it isn't a container packet.
+pub fn read(
+    items: &ItemCodec,
+    name: &str,
+    r: &mut Reader,
+) -> Option<DecodeResult<ContainerPacket>> {
+    let read: fn(&ItemCodec, &mut Reader) -> DecodeResult<ContainerPacket> = match name {
         // ClientboundOpenScreenPacket.java:20
-        "open_screen" => |r| {
+        "open_screen" => |_, r| {
             Ok(ContainerPacket::OpenScreen {
                 container_id: r.var_i32()?,
                 menu: r.varint()?,
@@ -97,25 +103,25 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>>
             })
         },
         // ClientboundContainerSetContentPacket.java:18
-        "container_set_content" => |r| {
+        "container_set_content" => |items, r| {
             Ok(ContainerPacket::Content {
                 container_id: r.var_i32()?,
                 state_id: r.varint()?,
-                items: r.list(usize::MAX, stack)?,
-                carried: stack(r)?,
+                items: r.list(usize::MAX, |r| items.read_stack(r))?,
+                carried: items.read_stack(r)?,
             })
         },
         // ClientboundContainerSetSlotPacket.java:29-34
-        "container_set_slot" => |r| {
+        "container_set_slot" => |items, r| {
             Ok(ContainerPacket::Slot {
                 container_id: r.var_i32()?,
                 state_id: r.varint()?,
                 slot: r.i16()?,
-                item: stack(r)?,
+                item: items.read_stack(r)?,
             })
         },
         // ClientboundContainerSetDataPacket.java:26-30
-        "container_set_data" => |r| {
+        "container_set_data" => |_, r| {
             Ok(ContainerPacket::Data {
                 container_id: r.var_i32()?,
                 id: r.i16()?,
@@ -123,28 +129,32 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>>
             })
         },
         // ClientboundContainerClosePacket.java:22-24
-        "container_close" => |r| {
+        "container_close" => |_, r| {
             Ok(ContainerPacket::Close {
                 container_id: r.var_i32()?,
             })
         },
         // ClientboundSetCursorItemPacket.java:16
-        "set_cursor_item" => |r| Ok(ContainerPacket::Cursor { item: stack(r)? }),
+        "set_cursor_item" => |items, r| {
+            Ok(ContainerPacket::Cursor {
+                item: items.read_stack(r)?,
+            })
+        },
         // ClientboundSetPlayerInventoryPacket.java:17
-        "set_player_inventory" => |r| {
+        "set_player_inventory" => |items, r| {
             Ok(ContainerPacket::PlayerInventory {
                 slot: r.varint()?,
-                item: stack(r)?,
+                item: items.read_stack(r)?,
             })
         },
         // ClientboundSetEquipmentPacket.java:34-44: the high bit marks
         // another entry.
-        "set_equipment" => |r| {
+        "set_equipment" => |items, r| {
             let entity = r.var_i32()?;
             let mut slots = Vec::new();
             loop {
                 let byte = r.u8()?;
-                slots.push((byte & 0x7F, stack(r)?));
+                slots.push((byte & 0x7F, items.read_stack(r)?));
                 if byte & 0x80 == 0 {
                     break;
                 }
@@ -152,7 +162,7 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>>
             Ok(ContainerPacket::Equipment { entity, slots })
         },
         // ClientboundMountScreenOpenPacket.java:23-25
-        "mount_screen_open" => |r| {
+        "mount_screen_open" => |_, r| {
             Ok(ContainerPacket::MountScreenOpen {
                 container_id: r.var_i32()?,
                 columns: r.varint()?,
@@ -160,16 +170,16 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>>
             })
         },
         // ClientboundOpenBookPacket.java:18: the `InteractionHand`.
-        "open_book" => |r| {
+        "open_book" => |_, r| {
             Ok(ContainerPacket::OpenBook {
                 off_hand: r.varint()? == 1,
             })
         },
         // ClientboundMerchantOffersPacket.java:22-29
-        "merchant_offers" => |r| {
+        "merchant_offers" => |items, r| {
             Ok(ContainerPacket::MerchantOffers {
                 container_id: r.var_i32()?,
-                offers: r.list(usize::MAX, offer)?,
+                offers: r.list(usize::MAX, |r| offer(items, r))?,
                 level: r.varint()?,
                 xp: r.varint()?,
                 show_progress: r.bool()?,
@@ -178,24 +188,19 @@ pub fn read(name: &str, r: &mut Reader) -> Option<DecodeResult<ContainerPacket>>
         },
         _ => return None,
     };
-    Some(read(r))
-}
-
-/// `ItemStack.OPTIONAL_STREAM_CODEC`.
-fn stack(r: &mut Reader) -> DecodeResult<Option<ItemStack>> {
-    ItemCodec::native().read_stack(r)
+    Some(read(items, r))
 }
 
 /// `MerchantOffer.createFromStream`.
-fn offer(r: &mut Reader) -> DecodeResult<MerchantOffer> {
-    let base_cost_a = cost(r)?;
-    let Some(result) = stack(r)? else {
+fn offer(items: &ItemCodec, r: &mut Reader) -> DecodeResult<MerchantOffer> {
+    let base_cost_a = cost(items, r)?;
+    let Some(result) = items.read_stack(r)? else {
         return Err(r.error("a trade for nothing"));
     };
     Ok(MerchantOffer {
         base_cost_a,
         result,
-        cost_b: r.optional(cost)?,
+        cost_b: r.optional(|r| cost(items, r))?,
         out_of_stock: r.bool()?,
         uses: r.i32()?,
         max_uses: r.i32()?,
@@ -208,13 +213,12 @@ fn offer(r: &mut Reader) -> DecodeResult<MerchantOffer> {
 
 /// `ItemCost.STREAM_CODEC`: the item, the count, then
 /// `DataComponentExactPredicate`'s typed components.
-fn cost(r: &mut Reader) -> DecodeResult<ItemStack> {
-    let codec = ItemCodec::native();
+fn cost(items: &ItemCodec, r: &mut Reader) -> DecodeResult<ItemStack> {
     let item = r.varint()?;
     let count = r.var_i32()?;
     let added = r.list(usize::MAX, |r| {
         let id = r.varint()?;
-        Ok((id, Box::<[u8]>::from(codec.read_component(r, id)?)))
+        Ok((id, Box::<[u8]>::from(items.read_component(r, id)?)))
     })?;
     Ok(ItemStack {
         item,
@@ -235,7 +239,9 @@ mod tests {
 
     fn decode(name: &str, bytes: &[u8]) -> ContainerPacket {
         let mut r = Reader::new(bytes);
-        let packet = read(name, &mut r).expect("a container packet").unwrap();
+        let packet = read(ItemCodec::native(), name, &mut r)
+            .expect("a container packet")
+            .unwrap();
         r.ensure_eof().unwrap();
         packet
     }
@@ -312,7 +318,8 @@ mod tests {
 
     #[test]
     fn other_packets_are_not_read() {
-        assert!(read("block_update", &mut Reader::new(&[])).is_none());
+        let mut r = Reader::new(&[]);
+        assert!(read(ItemCodec::native(), "block_update", &mut r).is_none());
     }
 
     #[test]

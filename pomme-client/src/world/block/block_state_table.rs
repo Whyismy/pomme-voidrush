@@ -46,6 +46,7 @@ impl BlockStateTable {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn registry_name(self, registry_id: u32) -> Option<&'static str> {
         super::registry_names(self.table).nth(registry_id as usize)
     }

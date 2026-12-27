@@ -22,8 +22,8 @@ use crate::entity::model_entity::{self, ModelEntity, ModelEntityStore};
 use crate::entity::name_tags::NameStore;
 use crate::entity::prop::Prop;
 use crate::entity::{
-    LivingEntity, is_abstract_horse, is_animal, living_entity_dimensions, vehicle_attachment,
-    vehicle_seat, wrap_degrees,
+    LivingEntity, is_abstract_horse, is_animal, living_entity_aabb, living_entity_dimensions,
+    vehicle_attachment, vehicle_seat, wrap_degrees,
 };
 use crate::net::sender::PacketSender;
 use crate::physics::aabb::Aabb;
@@ -659,7 +659,7 @@ impl GameState {
             _ => false,
         };
         let mobs = (self.entity_store.living.iter()).filter_map(|(id, mob)| {
-            let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
+            let aabb = living_entity_aabb(mob);
             let bumps = || {
                 let (chunks, blocks) = (&self.chunk_store, &self.block_registry);
                 solid(mob) || rolls && is_pushable(mob, chunks, blocks)
@@ -816,10 +816,7 @@ impl GameState {
         let close = |at: Position| at.distance_squared(block.min) < 24.0 * 24.0;
         let living = (self.entity_store.living.iter())
             .filter(|(_, mob)| close(mob.position) && !mob.is_armor_stand_marker())
-            .map(|(id, mob)| {
-                let aabb = living_entity_dimensions(mob).make_bounding_box(*mob.position);
-                (*id, aabb)
-            });
+            .map(|(id, mob)| (*id, living_entity_aabb(mob)));
         let vehicles = (self.model_entities.entities.iter())
             .filter(|(_, other)| close(other.position) && model_entity::is_vehicle(other.kind))
             .filter_map(|(id, other)| Some((*id, other.pick_box()?.0)));

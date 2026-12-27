@@ -2,17 +2,14 @@
 //! primary ones by tier down the left and the secondary to the right, the
 //! payment slot, and the buttons that set the powers or leave them.
 
-use std::time::Instant;
-
 use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_registry::builtin::ItemKind;
 
 use super::common::{FONT_SIZE, hit_test, push_item_icon, push_tooltip_lines};
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_backdrop, push_cursor_stack,
-    resolve_gesture,
+    ContainerInput, ContainerResult, Panel, SlotCtx, push_backdrop, push_cursor_stack,
 };
-use crate::player::menu_click::ContainerKind;
+use super::container_mouse::Widget;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
 
 /// The mob effects a beacon gives, by registry id.
@@ -52,7 +49,7 @@ pub struct BeaconState {
 /// What a click on the screen's buttons did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeaconAction {
-    /// A power was picked; the screen stays.
+    /// A power's button was pressed; the screen stays.
     Picked,
     Confirm {
         primary: Option<u32>,
@@ -94,8 +91,6 @@ pub fn build(
     data: &[i16],
     state: &mut BeaconState,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
 ) -> (ContainerResult, Option<BeaconAction>) {
     let value = |index: usize| data.get(index).copied().unwrap_or(0);
@@ -144,15 +139,19 @@ pub fn build(
     let clicked = input.left_pressed;
     let mut action = None;
     let mut tooltip = None;
+    let mut buttons = Vec::new();
     // A 22 by 22 button with an 18 by 18 picture on it
     // (`BeaconScreenButton`): shut, picked, under the cursor, or plain.
-    let button = |elements: &mut Vec<MenuElement>,
-                  (x, y): (f32, f32),
-                  icon: SpriteId,
-                  active: bool,
-                  selected: bool|
+    let mut button = |elements: &mut Vec<MenuElement>,
+                      (x, y): (f32, f32),
+                      icon: SpriteId,
+                      active: bool,
+                      selected: bool|
      -> bool {
         let over = hit_test(mouse, [x, y, 22.0, 22.0]);
+        if active {
+            buttons.push(panel.pixels([x, y, 22.0, 22.0]));
+        }
         let sprite = if !active {
             SpriteId::BeaconButtonDisabled
         } else if selected {
@@ -183,7 +182,7 @@ pub fn build(
             selected,
         ) {
             tooltip = Some(effect_name(effect));
-            if clicked && active && !selected {
+            if clicked && active {
                 if primary {
                     state.primary = Some(effect);
                 } else {
@@ -206,7 +205,7 @@ pub fn build(
             selected,
         ) {
             tooltip = Some(format!("{} II", effect_name(primary)));
-            if clicked && active && !selected {
+            if clicked && active {
                 state.secondary = Some(primary);
                 action = Some(BeaconAction::Picked);
             }
@@ -248,16 +247,7 @@ pub fn build(
         screen: panel.screen,
         gs: panel.gs,
     };
-    let kind = ContainerKind::Beacon;
-    let mut ctx = SlotCtx::new(
-        elements,
-        &slot_panel,
-        cursor,
-        kind,
-        slots,
-        cursor_item,
-        drag,
-    );
+    let mut ctx = SlotCtx::new(elements, &slot_panel, cursor, input);
     ctx.player_rows(slots, 1, 28, 137.0);
     ctx.slot(
         108.0,
@@ -266,7 +256,11 @@ pub fn build(
         None,
         0,
     );
-    let (hovered, shown_cursor) = ctx.finish(cursor_item);
+    let (result, shown_cursor) = ctx.finish(cursor_item);
+    let mut result = result.on_panel(&panel);
+    for rect in buttons {
+        result.add_widget(rect, Widget::Own);
+    }
     if let Some(text) = tooltip {
         push_tooltip_lines(
             elements,
@@ -279,26 +273,7 @@ pub fn build(
     }
     push_cursor_stack(elements, cursor, scale, &shown_cursor);
 
-    let (ops, clicked_outside) = resolve_gesture(
-        input,
-        hovered,
-        &panel,
-        cursor,
-        kind,
-        slots,
-        cursor_item,
-        drag,
-        last_click,
-    );
-    (
-        ContainerResult {
-            clicked_outside,
-            ops,
-            button: None,
-            hovered,
-        },
-        action,
-    )
+    (result, action)
 }
 
 #[cfg(test)]

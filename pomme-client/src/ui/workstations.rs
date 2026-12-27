@@ -7,16 +7,12 @@
 // TODO: the markers on the cartography table's map preview, and the
 // smithing table's armor stand.
 
-use std::time::Instant;
-
 use azalea_inventory::ItemStack;
 use azalea_registry::builtin::ItemKind;
 
 use super::chest::build_slots;
 use super::common::FONT_SIZE;
-use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, push_clipped_sprite, push_panel,
-};
+use super::container::{ContainerInput, ContainerResult, Panel, push_clipped_sprite, push_panel};
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -122,8 +118,6 @@ pub fn build(
     data: &[i16],
     title: &str,
     cursor_item: &ItemStack,
-    drag: &mut Option<DragState>,
-    last_click: &mut Option<(u16, Instant)>,
     gs: f32,
     text_width: &dyn Fn(&str, f32) -> f32,
 ) -> ContainerResult {
@@ -202,8 +196,6 @@ pub fn build(
         &|slot| slot_at(kind, slot),
         slots,
         cursor_item,
-        drag,
-        last_click,
     )
 }
 

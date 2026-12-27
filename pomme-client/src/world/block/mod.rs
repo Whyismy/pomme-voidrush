@@ -141,13 +141,24 @@ impl BedDirection {
     }
 }
 
-/// Vanilla `LivingEntity.setPosToBed`.
-pub fn sleeping_position(pos: BlockPos) -> DVec3 {
-    dvec3(
-        pos.x as f64 + 0.5,
-        pos.y as f64 + 0.6875,
-        pos.z as f64 + 0.5,
-    )
+/// Vanilla `LivingEntity.setPosToBed`: where the sleeper in the bed at `pos`
+/// lies, if it is moved there. 26.3 moves it only to a bed, an eighth of a
+/// block over it, which on straw is lower.
+pub(crate) fn sleeping_position(
+    pos: BlockPos,
+    bed: &BlockStateData,
+    protocol: i32,
+) -> Option<DVec3> {
+    let height = match bed.id() {
+        "straw_bed" => 0.375,
+        id if protocol >= 777 && !id.ends_with("_bed") => return None,
+        _ => 0.6875,
+    };
+    Some(dvec3(
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + height,
+        f64::from(pos.z) + 0.5,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,6 +194,10 @@ const FULL_WATER: Fluid = Fluid {
 impl Fluid {
     pub fn height(&self) -> f32 {
         self.amount as f32 / 9.0
+    }
+
+    pub fn is_source(&self) -> bool {
+        self.amount == 8 && !self.falling
     }
 }
 
@@ -400,6 +415,8 @@ impl BlockStateData {
         match self.id() {
             "slime_block" => 1.0,
             "shelf_mushroom" => 0.75,
+            // 26.3's is only straw.
+            "straw_bed" => 0.0,
             id if id.ends_with("_bed") => 0.75,
             _ => 0.0,
         }
@@ -703,6 +720,28 @@ fn load_behaviors() -> &'static HashMap<String, BehaviorEntry> {
 /// A version's per-block piston data, dumped by `just stategen`.
 fn load_piston_data(data: &EmbeddedBlocks) -> HashMap<String, PistonEntry> {
     parse_embedded(data.piston)
+}
+
+/// A block as commands know it.
+pub struct BlockListing {
+    pub name: String,
+    /// Its properties, each with its values.
+    pub properties: Vec<(String, Vec<String>)>,
+    pub has_entity: bool,
+}
+
+/// The blocks of `protocol`'s version, in their registry's order.
+pub fn listing(protocol: i32) -> impl Iterator<Item = BlockListing> {
+    let data = &BLOCK_DATA[block_data_slot(protocol).unwrap_or(NATIVE_SLOT)];
+    let file: BlockFile = parse_embedded(data.blocks);
+    let piston_data = load_piston_data(data);
+    file.blocks.into_iter().map(move |block| BlockListing {
+        has_entity: piston_data
+            .get(&block.name)
+            .is_some_and(|piston| piston.has_block_entity),
+        name: block.name,
+        properties: block.props,
+    })
 }
 
 fn build_table(data: &EmbeddedBlocks) -> Vec<BlockStateData> {
@@ -1280,10 +1319,43 @@ mod tests {
                 .bed_direction(),
             None
         );
-        assert_eq!(
-            sleeping_position(BlockPos::new(2, 64, -5)),
-            dvec3(2.5, 64.6875, -4.5)
-        );
+        let lies_at = |table: BlockStateTable, bed, protocol| {
+            let bed = table.block_state_data(table.find_state(bed, &[]));
+            sleeping_position(BlockPos::new(2, 64, -5), bed, protocol)
+        };
+        let v26_3 = BlockStateTable::for_protocol(777);
+        for (table, bed, protocol, at) in [
+            (block_state_table, "red_bed", 776, Some(64.6875)),
+            (block_state_table, "air", 776, Some(64.6875)),
+            (v26_3, "red_bed", 777, Some(64.6875)),
+            (v26_3, "straw_bed", 777, Some(64.375)),
+            (v26_3, "air", 777, None),
+        ] {
+            assert_eq!(
+                lies_at(table, bed, protocol),
+                at.map(|y| dvec3(2.5, y, -4.5)),
+                "{bed} {protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_bounces() {
+        let table = BlockStateTable::for_protocol(777);
+        for (block, bounce) in [
+            ("slime_block", 1.0),
+            ("shelf_mushroom", 0.75),
+            ("red_bed", 0.75),
+            ("straw_bed", 0.0),
+            ("stone", 0.0),
+        ] {
+            let state = table.find_state(block, &[]);
+            assert_eq!(
+                table.block_state_data(state).bounce_restitution(),
+                bounce,
+                "{block}"
+            );
+        }
     }
 
     #[test]

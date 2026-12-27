@@ -14,6 +14,7 @@ pomme-block/          # Data-free stand-in for azalea-block; block tables are Po
 pomme-singleplayer/   # Runs SteelMC in-process as the integrated server
 pomme-gpu-allocator/  # Vendored fork of the gpu-allocator crate
 third_party/SteelMC/  # SteelMC submodule
+third_party/azalea/   # Three azalea crates that know what 26.3 added
 packaging/            # Release installers: the macOS dmg, Windows setup and Linux AppImage
 tools/                # protogen, blockgen, stategen, and the OpenAL fetch script
 ```

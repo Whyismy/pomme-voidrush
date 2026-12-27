@@ -6,15 +6,12 @@ use crossbeam_channel::{Sender, TrySendError};
 use pomme_protocol::codec::{DecodeResult, Reader};
 
 use super::NetworkEvent;
-use super::commands::{CommandTree, SharedCommandTree};
 use super::sender::PacketSender;
 use crate::net::chunk_batch::ChunkBatchSizeCalculator;
-use crate::player::inventory::item_resource_name;
 use crate::renderer::pipelines::entity_renderer::{
     CAT_VARIANT_ORDER, CHICKEN_VARIANT_ORDER, COW_VARIANT_ORDER, WOLF_VARIANT_ORDER,
 };
 use crate::ui::server_dialog::DialogReference;
-use crate::ui::text::format_text_spans;
 use crate::world::block::BlockStateTable;
 
 fn dialog_holder_reference(
@@ -49,7 +46,6 @@ pub fn handle_game_packet(
     sender: &PacketSender,
     event_tx: &Sender<NetworkEvent>,
     registry_holder: &RegistryHolder,
-    shared_tree: &SharedCommandTree,
 ) {
     match packet {
         ClientboundGamePacket::Waypoint(p) => {
@@ -59,67 +55,6 @@ pub fn handle_game_packet(
                     operation: p.operation,
                     waypoint: p.waypoint.clone(),
                 },
-            );
-        }
-        ClientboundGamePacket::UpdateAdvancements(p) => {
-            use azalea_protocol::packets::game::c_update_advancements::FrameType;
-
-            use crate::ui::toast;
-            let added = p
-                .added
-                .iter()
-                .map(|holder| {
-                    (
-                        holder.id.to_string(),
-                        toast::AdvancementData {
-                            parent: holder.value.parent_id.as_ref().map(ToString::to_string),
-                            display: holder.value.display.as_deref().map(|d| {
-                                toast::AdvancementDisplay {
-                                    title: format_text_spans(&d.title, [1.0; 4]),
-                                    description: format_text_spans(&d.description, [1.0; 4]),
-                                    background: d.background.as_ref().map(ToString::to_string),
-                                    position: (d.x, d.y),
-                                    frame: match d.frame {
-                                        FrameType::Task => toast::AdvancementFrame::Task,
-                                        FrameType::Challenge => toast::AdvancementFrame::Challenge,
-                                        FrameType::Goal => toast::AdvancementFrame::Goal,
-                                    },
-                                    show_toast: d.show_toast,
-                                    icon_item: match &d.icon {
-                                        azalea_inventory::ItemStack::Present(data) => {
-                                            Some(item_resource_name(data.kind))
-                                        }
-                                        azalea_inventory::ItemStack::Empty => None,
-                                    },
-                                }
-                            }),
-                            requirements: holder.value.requirements.clone(),
-                        },
-                    )
-                })
-                .collect();
-            let progress = p
-                .progress
-                .iter()
-                .map(|(id, criteria)| {
-                    (
-                        id.to_string(),
-                        criteria
-                            .iter()
-                            .map(|(name, c)| (name.clone(), c.date.is_some()))
-                            .collect(),
-                    )
-                })
-                .collect();
-            send_ordered(
-                event_tx,
-                NetworkEvent::AdvancementsUpdate(Box::new(toast::AdvancementsUpdate {
-                    reset: p.reset,
-                    added,
-                    removed: p.removed.iter().map(|id| id.to_string()).collect(),
-                    progress,
-                    show_advancements: p.show_advancements,
-                })),
             );
         }
         ClientboundGamePacket::SetEntityData(p) => {
@@ -151,16 +86,6 @@ pub fn handle_game_packet(
             tracing::info!("Server popping resource pack {:?}", p.id);
             send_ordered(event_tx, NetworkEvent::ResourcePackPop { id: p.id });
         }
-        ClientboundGamePacket::Commands(p) => {
-            let tree = std::sync::Arc::new(CommandTree::from_packet(p));
-            tracing::info!(
-                "Command tree received: {} nodes, root commands = {:?}",
-                p.entries.len(),
-                tree.root_child_names()
-            );
-            *shared_tree.lock() = Some(tree.clone());
-            send_ordered(event_tx, NetworkEvent::CommandTree { tree });
-        }
         ClientboundGamePacket::ShowDialog(p) => {
             send_ordered(
                 event_tx,
@@ -186,10 +111,12 @@ pub fn handle_game_packet(
             send_ordered(event_tx, NetworkEvent::SetCamera { id: p.camera_id.0 });
         }
         ClientboundGamePacket::CustomChatCompletions(p) => {
-            tracing::debug!(
-                "Custom chat completions: {:?} ({} entries)",
-                p.action,
-                p.entries.len()
+            send_ordered(
+                event_tx,
+                NetworkEvent::CustomChatCompletions {
+                    action: p.action,
+                    entries: p.entries.clone(),
+                },
             );
         }
         _other => {}

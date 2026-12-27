@@ -13,8 +13,8 @@ recordings are compared bit for bit.
 
 The comparison leaves out only what can't line up between two runs:
 
-- keep-alives, pongs, chat and chunk-batch replies, which answer the server's
-  timing rather than the player;
+- keep-alives, pongs, chunk-batch replies and the count of chat messages seen,
+  which answer the server's timing rather than the player;
 - the position a still player resends every twentieth tick, whose phase is set
   at login;
 - the number block changes count from, which carries on from earlier scenarios.
@@ -29,6 +29,11 @@ POMME_PARITY_DIR=<dir> just ingame-test --version 1.21.11 parity/packets
 `<dir>/out/pomme`. `packets.toml` lists the scenarios to play, `mounts.toml`
 those on something to ride, in the order the recorder plays them (by name):
 each starts from the world the one before it left.
+
+A script's `key` and `mouse` hold down and let go of what the player has bound,
+`chat`, `command` and `inventory` among them; `turn` is the mouse. In a chat
+or a screen, `type` writes a text (`_` for a space) and `press` presses a key
+such as `tab` or `escape`.
 
 Vanilla's recorder runs its server in step with the client. The one pomme joins
 runs freely, so what a command does (a teleport, an effect, a block change)

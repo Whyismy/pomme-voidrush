@@ -1,13 +1,15 @@
 use std::cell::OnceCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use azalea_inventory::components::{MaxDamage, Rarity};
 use azalea_inventory::default_components::get_default_component;
+use azalea_protocol::packets::game::c_custom_chat_completions::Action as CompletionsAction;
 use azalea_registry::builtin::ItemKind;
 use simdnbt::owned::{NbtCompound, NbtTag};
+use winit::keyboard::KeyCode;
 
 use super::common;
 use super::common::LINE_HEIGHT;
@@ -16,8 +18,8 @@ use crate::chat_component::{
     Argument, ClickEvent, Component, HoverEvent, ResolvedStyle, list_elements, normalize_identifier,
 };
 use crate::net::commands::{
-    CommandParse, CommandTokenKind, CommandTokenRange, CommandTree, SyntaxError,
-    UnattendedCommandCheck, UsageLine,
+    CommandParse, CommandTokenKind, CommandTokenRange, Commands, Completions, Suggestions,
+    SyntaxError, UnattendedCommandCheck, UsageLine, suggest_names,
 };
 use crate::net::sender::ChatMark;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId, TooltipLine};
@@ -27,7 +29,7 @@ use crate::ui::text::{
     with_alpha,
 };
 use crate::ui::text_edit::{
-    SystemClipboard, TextFieldState, TextInputEvent, truncate_to_utf16, utf16_len,
+    KeyMods, SystemClipboard, TextFieldState, TextInputEvent, truncate_to_utf16, utf16_len,
 };
 
 const MAX_MESSAGES: usize = 100;
@@ -42,6 +44,12 @@ const MAX_MESSAGE_LEN: usize = 256;
 /// `Options.getBackgroundColor(Integer.MIN_VALUE)` with the default Text
 /// Background "Chat Only", which Pomme doesn't expose.
 const INPUT_BG_ALPHA: f32 = 128.0 / 255.0;
+
+/// `MouseHandler.DOUBLE_CLICK_THRESHOLD_MS`.
+const DOUBLE_CLICK: Duration = Duration::from_millis(250);
+
+/// 26.1, the first version that completes nothing where nothing is typed.
+const BLANK_IS_NOTHING: i32 = 775;
 
 const SUGGEST_ROW_H: f32 = 12.0;
 const MAX_SUGGESTION_ROWS: usize = 10;
@@ -294,6 +302,7 @@ pub struct ChatSuggestion {
     pub tooltip: Option<Component>,
 }
 
+#[cfg(test)]
 impl ChatSuggestion {
     fn plain(text: String) -> Self {
         Self {
@@ -331,23 +340,30 @@ pub enum ChatExitReason {
     Done,
 }
 
-/// Completions and the input range they replace, as vanilla `Suggestions`.
-#[derive(Clone, Debug)]
-struct SuggestionSet {
-    range: Range<usize>,
-    list: Vec<ChatSuggestion>,
-}
-
 /// Vanilla `CommandSuggestions.pendingSuggestions`.
 #[derive(Debug)]
 enum PendingSuggestions {
-    Done(SuggestionSet),
-    /// Waiting on `ClientboundCommandSuggestions` for `request`; `local` is
-    /// what an empty answer leaves.
-    Awaiting {
-        request: String,
-        local: SuggestionSet,
-    },
+    Done(Suggestions),
+    /// Waiting on `ClientboundCommandSuggestions`.
+    Awaiting(Completions),
+}
+
+/// What the chat screen has for the server, in its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatOutgoing {
+    /// What was submitted: a message, or a command with its `/`.
+    Input(String),
+    /// `ServerboundCommandSuggestion`: how could `command` go on?
+    Completion { id: i32, command: String },
+}
+
+/// The mouse over the chat screen.
+#[derive(Clone, Copy)]
+struct Pointer {
+    at: (f32, f32),
+    clicked: bool,
+    held: bool,
+    shift: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,11 +385,13 @@ pub struct ChatBuildContext<'a> {
     pub gui_scale: f32,
     pub cursor: (f32, f32),
     pub clicked: bool,
+    /// The left button is down.
+    pub held: bool,
     pub shift: bool,
     /// A screen (a server dialog) covers the chat: it draws as the Hud's
     /// unfocused backlog and takes no input.
     pub covered: bool,
-    pub command_tree: Option<&'a CommandTree>,
+    pub commands: &'a Commands,
     pub advanced_item_tooltips: bool,
     pub key_bindings: &'a KeyBindings,
     pub text_width_fn: &'a dyn Fn(&str, f32) -> f32,
@@ -524,7 +542,15 @@ pub struct ChatState {
     options: ChatOptions,
     messages: VecDeque<ChatLine>,
     input: TextFieldState,
+    /// Where the pointer was last while it drags over the input.
+    input_drag: Option<(f32, f32)>,
+    last_input_click: Option<Instant>,
     open: bool,
+    /// The screen's size and GUI scale when the open chat was last drawn.
+    size: Option<(f32, f32, f32)>,
+    /// Another screen has covered the open chat, which is set up anew when
+    /// it shows again.
+    was_covered: bool,
     /// Vanilla `InBedChatScreen`: Enter submits without closing.
     in_bed: bool,
     /// Sent messages for Up/Down recall (vanilla `recentChat`): consecutive
@@ -559,6 +585,9 @@ pub struct ChatState {
     pending_suggestions: Option<PendingSuggestions>,
     /// Vanilla `ClientSuggestionProvider.pendingSuggestionsId`.
     pending_suggestions_id: i32,
+    /// Vanilla `ClientSuggestionProvider.customCompletionSuggestions`: what
+    /// the server has a message complete besides the players' names.
+    custom_completions: HashSet<String>,
     /// Vanilla `CommandSuggestions.currentParse`, kept until the input
     /// changes.
     current_parse: Option<CommandParse>,
@@ -567,9 +596,8 @@ pub struct ChatState {
     command_usage: Vec<Vec<TextSpan>>,
     /// The input byte the usage box is drawn from; `None` pins it to x = 0.
     command_usage_start: Option<usize>,
-    /// Drained once per frame by the game loop and sent as
-    /// `ServerboundCommandSuggestion`.
-    outgoing_request: Option<(u32, String)>,
+    /// Drained once per frame by the game loop.
+    outgoing: Vec<ChatOutgoing>,
     /// Physical rectangles of styled chat spans as last drawn, for hover and
     /// click lookup (vanilla's active-text collector).
     hit_regions: Vec<StyleHitRegion>,
@@ -607,8 +635,12 @@ impl ChatState {
         Self {
             options: ChatOptions::default(),
             messages: VecDeque::new(),
-            input: TextFieldState::new(MAX_MESSAGE_LEN),
+            input: TextFieldState::followed(MAX_MESSAGE_LEN),
+            input_drag: None,
+            last_input_click: None,
             open: false,
+            size: None,
+            was_covered: false,
             in_bed: false,
             sent_history: VecDeque::new(),
             history_pos: 0,
@@ -625,10 +657,11 @@ impl ChatState {
             allow_suggestions: false,
             pending_suggestions: None,
             pending_suggestions_id: -1,
+            custom_completions: HashSet::new(),
             current_parse: None,
             command_usage: Vec::new(),
             command_usage_start: None,
-            outgoing_request: None,
+            outgoing: Vec::new(),
             hit_regions: Vec::new(),
             suggestion_regions: Vec::new(),
             queue_region: None,
@@ -690,6 +723,12 @@ impl ChatState {
     fn close_modal(&mut self) {
         self.modal = None;
         self.modal_buttons.clear();
+    }
+
+    /// Vanilla `setScreen` with the chat screen that is up already.
+    pub fn show_again(&mut self) {
+        self.was_covered = self.open;
+        self.reset_chat_scroll();
     }
 
     /// Vanilla `ChatComponent.resetChatScroll`.
@@ -955,49 +994,60 @@ impl ChatState {
 
     /// Vanilla `ChatComponent.openScreen`: restores the saved draft when the
     /// method allows it, else starts from the method's prefix.
-    pub fn open(&mut self, method: ChatMethod, tree: Option<&CommandTree>) {
+    pub fn open(&mut self, method: ChatMethod, commands: &Commands) {
         let draft = self.latest_draft.clone().filter(|draft| match method {
             ChatMethod::Message => true,
             // A draft's method is fixed by its `/` when it was saved.
             ChatMethod::Command => draft.starts_with('/'),
         });
         match draft {
-            Some(draft) => self.open_with(&draft, true, tree),
+            Some(draft) => self.open_with(&draft, true, commands),
             None => {
                 let prefix = match method {
                     ChatMethod::Message => "",
                     ChatMethod::Command => "/",
                 };
-                self.open_with(prefix, false, tree);
+                self.open_with(prefix, false, commands);
             }
         }
     }
 
-    /// Vanilla `ChatScreen.init`. The initial `setValue` runs before the
-    /// responder is attached, so it doesn't count as an edit.
-    fn open_with(&mut self, initial: &str, is_draft: bool, tree: Option<&CommandTree>) {
+    /// A new `ChatScreen`.
+    fn open_with(&mut self, initial: &str, is_draft: bool, commands: &Commands) {
         self.open = true;
         self.in_bed = false;
         self.is_restored_draft = is_draft;
-        self.history_pos = self.sent_history.len();
         self.history_buffer.clear();
+        self.size = None;
+        self.was_covered = false;
+        self.last_input_click = None;
+        self.init(initial, commands);
+    }
+
+    /// Vanilla `ChatScreen.init`, which the screen goes through again when it
+    /// is resized or comes back. The initial `setValue` runs before the
+    /// responder is attached, so it doesn't count as an edit.
+    fn init(&mut self, initial: &str, commands: &Commands) {
+        self.history_pos = self.sent_history.len();
+        self.input = TextFieldState::followed(MAX_MESSAGE_LEN);
         self.input.set_value(initial, f32::MAX, &|_| 0.0);
-        self.input.set_focused(true);
+        self.input.take_edits();
+        self.input_drag = None;
         self.clear_suggestions();
         self.allow_suggestions = false;
-        self.update_command_info(tree);
+        self.update_command_info(self.input.cursor(), commands);
     }
 
     /// Opens `InBedChatScreen` the way `ChatComponent.openScreen` does, so a
     /// saved draft comes back.
-    pub fn open_in_bed(&mut self, tree: Option<&CommandTree>) {
-        self.open(ChatMethod::Message, tree);
+    pub fn open_in_bed(&mut self, commands: &Commands) {
+        self.open(ChatMethod::Message, commands);
         self.in_bed = true;
     }
 
     /// Vanilla `InBedChatScreen.onPlayerWokeUp`. Returns true when the screen
     /// closes and the mouse should be recaptured.
-    pub fn on_player_woke_up(&mut self, tree: Option<&CommandTree>) -> bool {
+    pub fn on_player_woke_up(&mut self, commands: &Commands) -> bool {
         if !self.is_in_bed() {
             return false;
         }
@@ -1009,7 +1059,7 @@ impl ChatState {
             // Vanilla replaces the bed screen with `ChatScreen(text, false)`.
             let text = self.input.value().to_owned();
             self.close(ChatExitReason::Done);
-            self.open_with(&text, false, tree);
+            self.open_with(&text, false, commands);
             false
         }
     }
@@ -1047,11 +1097,11 @@ impl ChatState {
 
     /// Re-open the chat that Chat Settings replaced, preserving whether that
     /// parent was the sleeping chat screen.
-    pub fn return_from_settings(&mut self, tree: Option<&CommandTree>) -> bool {
+    pub fn return_from_settings(&mut self, commands: &Commands) -> bool {
         let Some((initial, is_draft, in_bed)) = self.settings_parent.take() else {
             return false;
         };
-        self.open_with(&initial, is_draft, tree);
+        self.open_with(&initial, is_draft, commands);
         self.in_bed = in_bed;
         true
     }
@@ -1060,7 +1110,6 @@ impl ChatState {
         self.open = false;
         self.in_bed = false;
         self.is_restored_draft = false;
-        self.input.set_focused(false);
         self.clear_suggestions();
         self.close_modal();
         self.reset_chat_scroll();
@@ -1156,7 +1205,7 @@ impl ChatState {
         delta: i32,
         inner_w: f32,
         width_fn: &dyn Fn(&str) -> f32,
-        tree: Option<&CommandTree>,
+        commands: &Commands,
     ) {
         let end = self.sent_history.len();
         let target = self
@@ -1169,36 +1218,38 @@ impl ChatState {
         if target == end {
             self.history_pos = end;
             let draft = self.history_buffer.clone();
-            self.set_input_value(&draft, inner_w, width_fn, tree);
+            self.set_input_value(&draft, inner_w, width_fn, commands);
             return;
         }
         if self.history_pos == end {
             self.history_buffer = self.input.value().to_string();
         }
         let entry = self.sent_history[target].clone();
-        self.set_input_value(&entry, inner_w, width_fn, tree);
+        self.set_input_value(&entry, inner_w, width_fn, commands);
         self.set_allow_suggestions(false);
         self.history_pos = target;
     }
 
-    /// Vanilla `EditBox.setValue` (or `insertText`) followed by its responder,
-    /// `ChatScreen.onEdited`: every programmatic value change goes through
-    /// here.
+    /// Vanilla `EditBox.setValue`, with its responder.
     fn set_input_value(
         &mut self,
         value: &str,
         inner_w: f32,
         width_fn: &dyn Fn(&str) -> f32,
-        tree: Option<&CommandTree>,
+        commands: &Commands,
     ) {
         self.input.set_value(value, inner_w, width_fn);
-        self.on_edited(tree);
+        self.follow_edits(commands);
     }
 
-    fn on_edited(&mut self, tree: Option<&CommandTree>) {
-        self.set_allow_suggestions(true);
-        self.update_command_info(tree);
-        self.is_restored_draft = false;
+    /// Vanilla `ChatScreen.onEdited`, the input's responder, for each edit it
+    /// was just given.
+    fn follow_edits(&mut self, commands: &Commands) {
+        for caret in self.input.take_edits() {
+            self.set_allow_suggestions(true);
+            self.update_command_info(caret, commands);
+            self.is_restored_draft = false;
+        }
     }
 
     fn set_allow_suggestions(&mut self, allow: bool) {
@@ -1236,16 +1287,15 @@ impl ChatState {
     }
 
     /// Vanilla `CommandSuggestions.updateCommandInfo`: completes the input up
-    /// to the caret on every edit, asking the server where an argument could
-    /// follow. Whether the result shows by itself is `update_usage_info`'s
-    /// call.
-    fn update_command_info(&mut self, tree: Option<&CommandTree>) {
+    /// to the caret on every edit, asking the server about the arguments it
+    /// has the suggestions of. Whether the result shows by itself is
+    /// `update_usage_info`'s call; a message's only shows for Tab.
+    fn update_command_info(&mut self, caret: usize, commands: &Commands) {
         let value = self.input.value().to_owned();
-        let command = value.strip_prefix('/');
         if self
             .current_parse
             .as_ref()
-            .is_some_and(|parse| Some(parse.input()) != command)
+            .is_some_and(|parse| parse.input() != value)
         {
             self.current_parse = None;
         }
@@ -1254,64 +1304,54 @@ impl ChatState {
         }
         self.command_usage.clear();
         self.command_usage_start = None;
-        let cursor = self.input.cursor();
-        if let Some(command) = command {
-            let Some(tree) = tree else {
-                self.pending_suggestions = None;
-                return;
-            };
+        let Commands { tree, known } = commands;
+        if value.starts_with('/') {
             let parse = self
                 .current_parse
-                .get_or_insert_with(|| tree.parse_command(command));
-            if cursor < 1 || (!self.suggestions.is_empty() && self.keep_suggestions) {
+                .get_or_insert_with(|| tree.parse_command(&value, known.selectors));
+            if caret < 1 || (!self.suggestions.is_empty() && self.keep_suggestions) {
                 return;
             }
-            let local = tree.completions(parse, cursor - 1);
-            let needs_server = local.needs_server;
-            let local = SuggestionSet {
-                range: local.start + 1..cursor,
-                list: local
-                    .options
-                    .into_iter()
-                    .map(ChatSuggestion::plain)
-                    .collect(),
-            };
-            if needs_server {
-                // `ClientSuggestionProvider.customSuggestion`.
+            let completions = parse.completions(caret, known);
+            // `ClientSuggestionProvider.customSuggestion`, for each.
+            for _ in 0..completions.asks {
                 self.pending_suggestions_id += 1;
-                let request = value[..cursor].to_owned();
-                self.outgoing_request = Some((self.pending_suggestions_id as u32, request.clone()));
-                self.pending_suggestions = Some(PendingSuggestions::Awaiting { request, local });
+                self.outgoing.push(ChatOutgoing::Completion {
+                    id: self.pending_suggestions_id,
+                    command: value[..caret].to_owned(),
+                });
+            }
+            if completions.asks > 0 {
+                self.pending_suggestions = Some(PendingSuggestions::Awaiting(completions));
             } else {
-                self.pending_suggestions = Some(PendingSuggestions::Done(local));
-                self.update_usage_info(Some(tree));
+                self.pending_suggestions = Some(PendingSuggestions::Done(completions.known()));
+                self.update_usage_info(caret);
             }
-        } else if !java_is_blank(&value) {
-            // TODO: vanilla completes non-blank messages from the server's
-            // `ClientboundCustomChatCompletions` entries, which Pomme ignores.
+            return;
+        }
+        let is_blank = java_is_blank(&value);
+        if is_blank && crate::version::session_protocol() >= BLANK_IS_NOTHING {
             self.pending_suggestions = None;
-            if !self.messages_allowed() {
-                self.command_usage
-                    .push(restricted_line("chat_screen.messages_not_allowed"));
-            }
-        } else {
-            self.pending_suggestions = None;
+            return;
+        }
+        let typed = &value[..caret];
+        let names = known.players.iter().chain(&self.custom_completions);
+        let found = suggest_names(typed, last_word_index(typed), names);
+        self.pending_suggestions = Some(PendingSuggestions::Done(found));
+        if !is_blank && !self.messages_allowed() {
+            self.command_usage
+                .push(restricted_line("chat_screen.messages_not_allowed"));
         }
     }
 
     /// Vanilla `updateUsageInfo`, run once completions finish: the parse's
     /// errors or usage at the caret, then any restriction lines.
-    fn update_usage_info(&mut self, tree: Option<&CommandTree>) {
-        if let Some(tree) = tree
-            && let Some(parse) = &self.current_parse
-            && let Some(PendingSuggestions::Done(set)) = &self.pending_suggestions
+    fn update_usage_info(&mut self, caret: usize) {
+        if let Some(parse) = &self.current_parse
+            && let Some(PendingSuggestions::Done(found)) = &self.pending_suggestions
         {
             let value = self.input.value();
-            let usage = tree.usage(
-                parse,
-                self.input.cursor().saturating_sub(1),
-                set.list.is_empty(),
-            );
+            let usage = parse.usage(caret, found.options.is_empty());
             self.command_usage = usage
                 .lines
                 .iter()
@@ -1332,28 +1372,28 @@ impl ChatState {
                 self.command_usage
                     .push(restricted_line("chat_screen.messages_not_allowed"));
             }
-            self.command_usage_start = Some(usage.start + 1);
+            self.command_usage_start = Some(usage.start);
         }
         self.hide_suggestions();
         if self.allow_suggestions && self.options.auto_suggestions {
-            self.show_suggestions();
+            self.show_suggestions(caret);
         }
     }
 
     /// Vanilla `CommandSuggestions.showSuggestions`: list the finished
     /// completions, if any.
-    fn show_suggestions(&mut self) {
-        let Some(PendingSuggestions::Done(set)) = &self.pending_suggestions else {
+    fn show_suggestions(&mut self, caret: usize) {
+        let Some(PendingSuggestions::Done(found)) = &self.pending_suggestions else {
             return;
         };
-        if set.list.is_empty() {
+        if found.options.is_empty() {
             return;
         }
         let value = self.input.value();
-        let partial = &value[..self.input.cursor()];
+        let partial = &value[..caret];
         let last_word = partial[last_word_index(partial)..].to_lowercase();
-        self.suggestions = sort_suggestions_with_partial_first(set.list.clone(), &last_word);
-        self.suggest_range = set.range.clone();
+        self.suggestions = sort_suggestions_with_partial_first(found.options.clone(), &last_word);
+        self.suggest_range = found.range.clone();
         self.suggest_original = value.to_owned();
         self.suggest_offset = 0;
         self.tab_cycles = false;
@@ -1381,7 +1421,7 @@ impl ChatState {
         &mut self,
         inner_w: f32,
         width_fn: &dyn Fn(&str) -> f32,
-        tree: Option<&CommandTree>,
+        commands: &Commands,
     ) {
         let Some(text) = self
             .suggestions
@@ -1395,52 +1435,70 @@ impl ChatState {
             return;
         };
         self.keep_suggestions = true;
-        self.set_input_value(&applied, inner_w, width_fn, tree);
+        self.set_input_value(&applied, inner_w, width_fn, commands);
         let end = self.suggest_range.start + text.len();
-        self.input.move_cursor_to(end, false, inner_w, width_fn);
+        self.input.place_cursor(end, inner_w, width_fn);
         self.keep_suggestions = false;
         self.tab_cycles = true;
     }
 
-    /// The tab-complete request queued by the last edit, if any: the input up
-    /// to the caret, which the response's range indexes into.
-    pub fn take_suggestion_request(&mut self) -> Option<(u32, String)> {
-        self.outgoing_request.take()
+    /// What the screen has for the server since the last call.
+    pub fn take_outgoing(&mut self) -> Vec<ChatOutgoing> {
+        std::mem::take(&mut self.outgoing)
     }
 
-    /// Apply a `ClientboundCommandSuggestions` response. `start` is the
-    /// UTF-16 offset into the sent request where the completed range begins;
-    /// the range runs to the request's end. Only the latest request's id
-    /// matches (vanilla `completeCustomSuggestions`), and an empty answer
-    /// leaves the local literals.
+    /// Vanilla `ClientSuggestionProvider.completeCustomSuggestions`, for a
+    /// `ClientboundCommandSuggestions` whose range has UTF-16 offsets into the
+    /// input. Only the latest request's id counts. Where that was one of
+    /// several the input asked at once, the others never are answered, and so
+    /// nothing ever shows.
     pub fn apply_server_suggestions(
         &mut self,
         id: u32,
         start: usize,
+        length: usize,
         options: Vec<ChatSuggestion>,
-        tree: Option<&CommandTree>,
     ) {
         if id as i32 != self.pending_suggestions_id {
             return;
         }
         self.pending_suggestions_id = -1;
-        let Some(PendingSuggestions::Awaiting { request, local }) = &self.pending_suggestions
+        let value = self.input.value();
+        let Some(PendingSuggestions::Awaiting(completions)) = &self.pending_suggestions else {
+            return;
+        };
+        let Some(first) = utf16_offset_to_byte(value, start).filter(|_| completions.asks == 1)
         else {
             return;
         };
-        let set = if options.is_empty() {
-            local.clone()
-        } else {
-            let Some(start) = utf16_offset_to_byte(request, start) else {
-                return;
-            };
-            SuggestionSet {
-                range: start..request.len(),
-                list: options,
-            }
+        let last = utf16_offset_to_byte(value, start.saturating_add(length));
+        let answer = Suggestions {
+            range: first..last.unwrap_or(value.len()),
+            options,
         };
-        self.pending_suggestions = Some(PendingSuggestions::Done(set));
-        self.update_usage_info(tree);
+        let found = completions.clone().answered(answer);
+        self.pending_suggestions = Some(PendingSuggestions::Done(found));
+        self.update_usage_info(self.input.cursor());
+    }
+
+    /// Vanilla `ClientSuggestionProvider.modifyCustomCompletions`.
+    pub fn change_custom_completions(&mut self, action: CompletionsAction, entries: Vec<String>) {
+        match action {
+            CompletionsAction::Add => self.custom_completions.extend(entries),
+            CompletionsAction::Remove => {
+                for entry in &entries {
+                    self.custom_completions.remove(entry);
+                }
+            }
+            CompletionsAction::Set => self.custom_completions = entries.into_iter().collect(),
+        }
+    }
+
+    /// A new `ClientSuggestionProvider`, as every configuration phase leads
+    /// to.
+    pub fn forget_completions(&mut self) {
+        self.pending_suggestions_id = -1;
+        self.custom_completions.clear();
     }
 
     /// Vanilla `CommandSuggestions.hasAllowedInput`: what Enter may send under
@@ -1470,99 +1528,106 @@ impl ChatState {
         self.options.visibility != ChatVisibilitySetting::Hidden
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn handle_key_input(
+    /// What was typed, in its order, until something of it closes the chat.
+    pub fn handle_text_input(
         &mut self,
         events: &[TextInputEvent],
-        enter: bool,
-        tab: bool,
-        shift: bool,
-        up: bool,
-        down: bool,
-        page_up: bool,
-        page_down: bool,
         inner_w: f32,
         width_fn: &dyn Fn(&str) -> f32,
-        tree: Option<&CommandTree>,
-    ) -> Option<String> {
-        if !self.open {
-            return None;
-        }
-
-        // Up/Down cycle the suggestion list when it's showing, else recall
-        // sent-message history (vanilla CommandSuggestions gets keys first).
-        if up || down {
-            let direction = if up { -1 } else { 1 };
-            if !self.suggestions.is_empty() {
-                self.cycle_suggestion(direction);
-                self.tab_cycles = false;
-            } else {
-                self.move_in_history(direction as i32, inner_w, width_fn, tree);
-            }
-        }
-        let lines_per_page = self.lines_per_page();
-        if page_up {
-            self.scroll_chat(lines_per_page as i32 - 1);
-        }
-        if page_down {
-            self.scroll_chat(-(lines_per_page as i32 - 1));
-        }
-
-        let mut clipboard = SystemClipboard;
-        for ev in events {
-            if self.is_restored_draft
-                && matches!(
-                    ev,
-                    TextInputEvent::Key {
-                        code: winit::keyboard::KeyCode::Backspace,
-                        ..
-                    }
-                )
-            {
-                self.set_input_value("", inner_w, width_fn, tree);
-                continue;
-            }
-            let before = self.input.value().to_owned();
-            self.input.handle(ev, &mut clipboard, inner_w, width_fn);
-            if self.input.value() != before {
-                self.on_edited(tree);
-            }
-        }
-
-        // Tab uses the highlighted entry of a showing list, cycling first
-        // once a Tab has applied one; without a list it only shows it.
-        if tab {
-            if self.suggestions.is_empty() {
-                self.show_suggestions();
-            } else {
-                if self.tab_cycles {
-                    self.cycle_suggestion(if shift { -1 } else { 1 });
+        commands: &Commands,
+    ) {
+        for event in events {
+            match event {
+                _ if !self.open => return,
+                TextInputEvent::Key { code, mods } => {
+                    self.press_key(*code, mods, inner_w, width_fn, commands);
                 }
-                self.use_suggestion(inner_w, width_fn, tree);
+                TextInputEvent::Char(c) => {
+                    self.input.char_typed(*c, inner_w, width_fn);
+                    self.follow_edits(commands);
+                }
             }
-            return None;
         }
+    }
 
-        if enter {
-            if !self.has_allowed_input() {
-                return None;
+    /// Vanilla `ChatScreen.keyPressed`: the suggestions get the key first,
+    /// then the input. Escape is [`Self::handle_escape`]'s.
+    fn press_key(
+        &mut self,
+        code: KeyCode,
+        mods: &KeyMods,
+        inner_w: f32,
+        width_fn: &dyn Fn(&str) -> f32,
+        commands: &Commands,
+    ) {
+        let direction = match code {
+            KeyCode::ArrowUp => -1,
+            _ => 1,
+        };
+        if !self.suggestions.is_empty() {
+            match code {
+                KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                    self.cycle_suggestion(direction);
+                    self.tab_cycles = false;
+                    return;
+                }
+                // Uses the highlighted entry, once a Tab has done so the
+                // next.
+                KeyCode::Tab => {
+                    if self.tab_cycles {
+                        self.cycle_suggestion(if mods.shift { -1 } else { 1 });
+                    }
+                    self.use_suggestion(inner_w, width_fn, commands);
+                    return;
+                }
+                _ => {}
             }
-            let normalized = normalize_chat_message(self.input.value());
-            let message = (!normalized.is_empty()).then(|| {
-                self.add_recent_chat(&normalized);
-                normalized
-            });
-            if self.in_bed {
-                // `closeOnSubmit=false`: `setValue("")`, then `resetChatScroll`.
-                self.set_input_value("", inner_w, width_fn, tree);
-                self.reset_chat_scroll();
-            } else {
-                self.close(ChatExitReason::Done);
-            }
-            return message;
         }
+        if code == KeyCode::Tab {
+            self.show_suggestions(self.input.cursor());
+            return;
+        }
+        if self.is_restored_draft && code == KeyCode::Backspace {
+            self.set_input_value("", inner_w, width_fn, commands);
+            return;
+        }
+        let clipboard = &mut SystemClipboard;
+        if self
+            .input
+            .key_pressed(code, mods, clipboard, inner_w, width_fn)
+        {
+            self.follow_edits(commands);
+            return;
+        }
+        let page = self.lines_per_page() as i32 - 1;
+        match code {
+            KeyCode::Enter | KeyCode::NumpadEnter => self.submit(inner_w, width_fn, commands),
+            KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                self.move_in_history(direction as i32, inner_w, width_fn, commands);
+            }
+            KeyCode::PageUp => self.scroll_chat(page),
+            KeyCode::PageDown => self.scroll_chat(-page),
+            _ => {}
+        }
+    }
 
-        None
+    /// Enter, as `ChatScreen.keyPressed` has it.
+    fn submit(&mut self, inner_w: f32, width_fn: &dyn Fn(&str) -> f32, commands: &Commands) {
+        if !self.has_allowed_input() {
+            return;
+        }
+        let message = normalize_chat_message(self.input.value());
+        if !message.is_empty() {
+            self.add_recent_chat(&message);
+            self.outgoing.push(ChatOutgoing::Input(message));
+        }
+        if self.in_bed {
+            // `closeOnSubmit` is off.
+            self.set_input_value("", inner_w, width_fn, commands);
+            self.reset_chat_scroll();
+        } else {
+            self.close(ChatExitReason::Done);
+        }
     }
 
     /// The grey inline completion: the rest of the selected entry applied to
@@ -1609,13 +1674,43 @@ impl ChatState {
         })
     }
 
+    /// `EditBox.onClick` and `onDrag`, with the pointer over `place` of the
+    /// text: a click moves the caret or, as the second in a row, selects a
+    /// word, and a drag selects.
+    fn point_at_input(
+        &mut self,
+        pointer: Pointer,
+        place: usize,
+        inner_w: f32,
+        width_fn: &dyn Fn(&str) -> f32,
+        commands: &Commands,
+    ) {
+        if pointer.clicked {
+            let now = Instant::now();
+            let last = self.last_input_click.replace(now);
+            if last.is_some_and(|last| now.duration_since(last) < DOUBLE_CLICK) {
+                self.input.select_word_at(place, inner_w, width_fn);
+            } else {
+                self.input.on_click(place, pointer.shift, inner_w, width_fn);
+            }
+            self.input_drag = Some(pointer.at);
+        } else if self.input_drag.is_some_and(|last| last != pointer.at) {
+            self.input.on_drag(place, inner_w, width_fn);
+            self.input_drag = Some(pointer.at);
+        }
+        self.follow_edits(commands);
+        if !pointer.held {
+            self.input_drag = None;
+        }
+    }
+
     fn handle_click(
         &mut self,
         cursor: (f32, f32),
         shift: bool,
         inner_w: f32,
         width_fn: &dyn Fn(&str) -> f32,
-        tree: Option<&CommandTree>,
+        commands: &Commands,
     ) -> Option<ChatUiAction> {
         if self.has_pending_modal_prompt() {
             return None;
@@ -1631,7 +1726,7 @@ impl ChatState {
 
         if let Some(index) = self.suggestion_at(cursor) {
             self.select_suggestion(index as isize);
-            self.use_suggestion(inner_w, width_fn, tree);
+            self.use_suggestion(inner_w, width_fn, commands);
             return None;
         }
 
@@ -1639,7 +1734,7 @@ impl ChatState {
         if shift {
             if let Some(insertion) = &style.insertion {
                 self.input.insert_text(insertion, inner_w, width_fn);
-                self.on_edited(tree);
+                self.follow_edits(commands);
             }
             return None;
         }
@@ -1648,7 +1743,7 @@ impl ChatState {
             ClickEvent::OpenUrl(url) => self.request_open_url(url.clone()),
             ClickEvent::RunCommand(command) => Some(ChatUiAction::RunCommand(command.clone())),
             ClickEvent::SuggestCommand(command) => {
-                self.set_input_value(command, inner_w, width_fn, tree);
+                self.set_input_value(command, inner_w, width_fn, commands);
                 None
             }
             ClickEvent::CopyToClipboard(value) => {
@@ -1683,9 +1778,10 @@ impl ChatState {
             gui_scale: gs,
             cursor,
             clicked,
+            held,
             shift,
             covered,
-            command_tree,
+            commands,
             advanced_item_tooltips,
             key_bindings,
             text_width_fn,
@@ -1698,6 +1794,7 @@ impl ChatState {
         // Under a modal (or a dialog) the chat draws as Hud's unfocused
         // background layer.
         let focused = self.is_focused() && !covered;
+        self.was_covered |= self.open && !focused;
         let chat_scale = self.options.scale.clamp(0.0, 1.0);
         // Vanilla `pose.scale(0, 0)` collapses every message, tag, queue and
         // restricted-prompt draw (and their click targets) at Chat Text
@@ -2008,6 +2105,19 @@ impl ChatState {
             let text_x = INPUT_X * gs;
             let inner_w = screen_w - text_x;
             let wf = |s: &str| text_width_fn(s, ui_fs);
+            let size = (screen_w, screen_h, gs);
+            let last_size = self.size.replace(size);
+            let is_resized = last_size.is_some_and(|last| last != size);
+            let is_set_up = std::mem::take(&mut self.was_covered) || is_resized;
+            if is_set_up {
+                let value = self.input.value().to_owned();
+                self.init(&value, commands);
+            }
+            if is_set_up || last_size.is_none() {
+                // Now that the width is known, the caret is brought into view.
+                let caret = self.input.cursor();
+                self.input.place_cursor(caret, inner_w, &wf);
+            }
             let info = self.input.render_info(inner_w, true, &wf);
             let shown = &self.input.value()[info.display_start..info.display_end];
 
@@ -2021,7 +2131,7 @@ impl ChatState {
             } else {
                 self.current_parse
                     .as_ref()
-                    .filter(|parse| Some(parse.input()) == self.input.value().strip_prefix('/'))
+                    .filter(|parse| parse.input() == self.input.value())
                     .map(|parse| command_input_spans(self.input.value(), parse.tokens()))
             };
             let visible_spans =
@@ -2067,8 +2177,22 @@ impl ChatState {
                 );
             }
 
-            if clicked {
-                return self.handle_click(cursor, shift, inner_w, &wf, command_tree);
+            let input_box = [text_x, screen_h - input_h, inner_w, input_h];
+            let is_on_input = common::hit_test(cursor, input_box);
+            if clicked && !is_on_input {
+                return self.handle_click(cursor, shift, inner_w, &wf, commands);
+            }
+            if clicked || self.input_drag.is_some() {
+                // `findClickedPositionInText` takes whole GUI pixels.
+                let x = (cursor.0 / gs).floor() * gs - text_x;
+                let place = self.input.pos_from_click(x, inner_w, &wf);
+                let pointer = Pointer {
+                    at: cursor,
+                    clicked,
+                    held,
+                    shift,
+                };
+                self.point_at_input(pointer, place, inner_w, &wf, commands);
             }
         }
 
@@ -3121,7 +3245,7 @@ fn syntax_error_component(input: &str, error: &SyntaxError) -> Component {
         error.args.iter().cloned().map(Argument::String).collect(),
     );
     match error.cursor {
-        Some(cursor) => parse_error_component(input, cursor + 1, message),
+        Some(cursor) => parse_error_component(input, cursor, message),
         None => message,
     }
 }
@@ -3256,8 +3380,8 @@ fn command_input_spans(input: &str, tokens: &[CommandTokenRange]) -> Vec<TextSpa
     let mut out = Vec::new();
     let mut cursor = 0usize;
     for token in tokens {
-        let start = token.range.start.saturating_add(1).min(input.len());
-        let end = token.range.end.saturating_add(1).min(input.len());
+        let start = token.range.start.min(input.len());
+        let end = token.range.end.min(input.len());
         if cursor < start {
             out.push(TextSpan::new(input[cursor..start].to_owned(), literal));
         }
@@ -3393,11 +3517,8 @@ fn merge_chars(chars: &[(char, CharStyle)]) -> Vec<TextSpan> {
 
 #[cfg(test)]
 mod tests {
-    use azalea_protocol::packets::game::c_commands::{
-        BrigadierNodeStub, BrigadierParser, ClientboundCommands, EntityParser, NodeType,
-    };
-
     use super::*;
+    use crate::net::commands::testing;
 
     fn span(text: &str, color: [f32; 4]) -> TextSpan {
         TextSpan::new(text.to_string(), color)
@@ -3422,9 +3543,9 @@ mod tests {
             .sum()
     }
 
-    fn open_chat(method: ChatMethod, tree: Option<&CommandTree>) -> ChatState {
+    fn open_chat(method: ChatMethod, commands: &Commands) -> ChatState {
         let mut chat = ChatState::new();
-        chat.open(method, tree);
+        chat.open(method, commands);
         chat
     }
 
@@ -3518,7 +3639,7 @@ mod tests {
 
     #[test]
     fn command_confirmation_is_modal_and_requires_explicit_acceptance() {
-        let mut chat = open_chat(ChatMethod::Message, None);
+        let mut chat = open_chat(ChatMethod::Message, &Commands::default());
         chat.request_command_confirmation(
             "unknown command".to_owned(),
             CommandConfirmationKind::ParseErrors,
@@ -3628,7 +3749,7 @@ mod tests {
 
     #[test]
     fn modal_blocks_chat_scroll_and_resets_it_on_open() {
-        let mut chat = open_chat(ChatMethod::Message, None);
+        let mut chat = open_chat(ChatMethod::Message, &Commands::default());
         chat.scroll_chat(5);
         chat.new_message_since_scroll = true;
         assert_eq!(chat.scroll_pos, 5);
@@ -3644,7 +3765,7 @@ mod tests {
 
     #[test]
     fn every_modal_button_shows_the_pointer() {
-        let mut chat = open_chat(ChatMethod::Message, None);
+        let mut chat = open_chat(ChatMethod::Message, &Commands::default());
         chat.request_command_confirmation(
             "say hi".to_owned(),
             CommandConfirmationKind::ParseErrors,
@@ -3660,7 +3781,7 @@ mod tests {
 
     #[test]
     fn shift_hover_over_insertion_shows_the_pointer() {
-        let mut chat = open_chat(ChatMethod::Message, None);
+        let mut chat = open_chat(ChatMethod::Message, &Commands::default());
         chat.hit_regions.push(hit_region(ResolvedStyle {
             insertion: Some("Steve".to_owned()),
             ..ResolvedStyle::default()
@@ -3671,7 +3792,7 @@ mod tests {
 
     #[test]
     fn expand_chat_queue_click_is_handled_locally() {
-        let mut chat = open_chat(ChatMethod::Message, None);
+        let mut chat = open_chat(ChatMethod::Message, &Commands::default());
         chat.delayed_messages.push_back(PendingChatLine {
             spans: vec![span("queued", common::WHITE)],
             signature: None,
@@ -3689,7 +3810,7 @@ mod tests {
             ..ResolvedStyle::default()
         }));
         assert!(
-            chat.handle_click((5.0, 5.0), false, 100.0, &|_| 0.0, None)
+            chat.handle_click((5.0, 5.0), false, 100.0, &|_| 0.0, &Commands::default())
                 .is_none()
         );
         assert!(chat.delayed_messages.is_empty());
@@ -3699,7 +3820,7 @@ mod tests {
     #[test]
     fn escape_in_bed_asks_to_wake_and_keeps_the_chat() {
         let mut chat = ChatState::new();
-        chat.open_in_bed(None);
+        chat.open_in_bed(&Commands::default());
         set_input(&mut chat, "typed");
         assert_eq!(chat.handle_escape(), ChatEscape::WakeUp);
         assert!(chat.is_in_bed());
@@ -3709,22 +3830,10 @@ mod tests {
     #[test]
     fn in_bed_submit_stays_open_and_wake_preserves_nonempty_input() {
         let mut chat = ChatState::new();
-        chat.open_in_bed(None);
+        chat.open_in_bed(&Commands::default());
         set_input(&mut chat, "hello");
-        let msg = chat.handle_key_input(
-            &[],
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            200.0,
-            &|_| 0.0,
-            None,
-        );
-        assert_eq!(msg.as_deref(), Some("hello"));
+        press(&mut chat, KeyCode::Enter, &Commands::default());
+        assert_eq!(sent(&mut chat), ["hello"]);
         assert!(chat.is_in_bed());
         assert!(chat.input.value().is_empty());
 
@@ -3732,7 +3841,7 @@ mod tests {
         chat.input.move_cursor_to_start(false, 200.0, &|_| 0.0);
         chat.history_buffer = "stale".into();
         chat.scroll_pos = 3;
-        assert!(!chat.on_player_woke_up(None));
+        assert!(!chat.on_player_woke_up(&Commands::default()));
         assert!(chat.is_open());
         assert!(!chat.is_in_bed());
         assert_eq!(chat.input.value(), "draft");
@@ -3744,8 +3853,8 @@ mod tests {
         assert_eq!(chat.scroll_pos, 0);
         assert!(!chat.allow_suggestions);
 
-        chat.open_in_bed(None);
-        assert!(chat.on_player_woke_up(None));
+        chat.open_in_bed(&Commands::default());
+        assert!(chat.on_player_woke_up(&Commands::default()));
         assert!(!chat.is_open());
     }
 
@@ -3756,12 +3865,12 @@ mod tests {
             ..Default::default()
         });
         chat.latest_draft = Some("saved draft".to_owned());
-        chat.open_in_bed(None);
+        chat.open_in_bed(&Commands::default());
         assert!(chat.is_in_bed());
         assert!(chat.is_restored_draft);
         assert_eq!(chat.input.value(), "saved draft");
 
-        assert!(chat.on_player_woke_up(None));
+        assert!(chat.on_player_woke_up(&Commands::default()));
         assert!(!chat.is_open());
         assert_eq!(chat.latest_draft.as_deref(), Some("saved draft"));
     }
@@ -3769,12 +3878,12 @@ mod tests {
     #[test]
     fn chat_settings_return_to_in_bed_screen() {
         let mut chat = ChatState::new();
-        chat.open_in_bed(None);
+        chat.open_in_bed(&Commands::default());
         set_input(&mut chat, "unsent");
         chat.close_for_settings();
         assert!(!chat.is_open());
 
-        assert!(chat.return_from_settings(None));
+        assert!(chat.return_from_settings(&Commands::default()));
         assert!(chat.is_in_bed());
         assert_eq!(chat.input.value(), "unsent");
     }
@@ -3868,7 +3977,7 @@ mod tests {
         let mut chat = ChatState::new();
         chat.push_message(vec![span("older", common::WHITE)]);
         chat.push_message(vec![span("newer", common::WHITE)]);
-        chat.open(ChatMethod::Message, None);
+        chat.open(ChatMethod::Message, &Commands::default());
 
         let elements = build_elements(&mut chat);
         let first_history_text = elements
@@ -3887,22 +3996,46 @@ mod tests {
         );
     }
 
-    /// A frame of `chat` at gui scale 1, glyphs one unit per char per font px.
+    /// What a frame of the chat is drawn with.
+    struct Frame {
+        width: f32,
+        cursor: (f32, f32),
+        clicked: bool,
+        held: bool,
+        shift: bool,
+        covered: bool,
+    }
+
+    const FRAME: Frame = Frame {
+        width: 640.0,
+        cursor: (0.0, 0.0),
+        clicked: false,
+        held: false,
+        shift: false,
+        covered: false,
+    };
+
     fn build_elements(chat: &mut ChatState) -> Vec<MenuElement> {
+        draw(chat, FRAME, &Commands::default())
+    }
+
+    /// A frame of `chat` at gui scale 1, glyphs one unit per char per font px.
+    fn draw(chat: &mut ChatState, frame: Frame, commands: &Commands) -> Vec<MenuElement> {
         let text_width = |text: &str, scale: f32| text.chars().count() as f32 * scale;
         let spans_width = |spans: &[TextSpan], scale: f32| uniform_width(spans, scale);
         let mut elements = Vec::new();
         let action = chat.build(
             &mut elements,
             ChatBuildContext {
-                screen_w: 640.0,
+                screen_w: frame.width,
                 screen_h: 360.0,
                 gui_scale: 1.0,
-                cursor: (0.0, 0.0),
-                clicked: false,
-                shift: false,
-                covered: false,
-                command_tree: None,
+                cursor: frame.cursor,
+                clicked: frame.clicked,
+                held: frame.held,
+                shift: frame.shift,
+                covered: frame.covered,
+                commands,
                 advanced_item_tooltips: false,
                 key_bindings: &KeyBindings::default(),
                 text_width_fn: &text_width,
@@ -3933,7 +4066,7 @@ mod tests {
         let mut message = span("hello", common::WHITE);
         message.component_style = Some(Arc::new(ResolvedStyle::default()));
         chat.push_message(vec![message]);
-        chat.open(ChatMethod::Message, None);
+        chat.open(ChatMethod::Message, &Commands::default());
         let elements = build_elements(&mut chat);
         assert!(!mc_texts(&elements).contains(&"hello".to_owned()));
         assert!(chat.hit_regions.is_empty());
@@ -3957,7 +4090,7 @@ mod tests {
         });
         not_secure(&mut chat, "hidden");
         assert_eq!(chat.messages.len(), 1);
-        chat.open(ChatMethod::Message, None);
+        chat.open(ChatMethod::Message, &Commands::default());
         let texts = mc_texts(&build_elements(&mut chat));
         assert!(texts.contains(&"shown".to_owned()));
         assert!(!texts.contains(&"hidden".to_owned()));
@@ -4134,8 +4267,56 @@ mod tests {
         assert_eq!(texts, vec!["aa", "bb"]);
     }
 
+    /// Puts it there without an edit.
     fn set_input(chat: &mut ChatState, input: &str) {
         chat.input.set_value(input, f32::MAX, &|_| 0.0);
+        chat.input.take_edits();
+    }
+
+    fn key(code: KeyCode) -> TextInputEvent {
+        let mods = KeyMods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            super_key: false,
+        };
+        TextInputEvent::Key { code, mods }
+    }
+
+    fn input(chat: &mut ChatState, events: &[TextInputEvent], commands: &Commands) {
+        chat.handle_text_input(events, f32::MAX, &|_| 0.0, commands);
+    }
+
+    /// An unmodified press of `code`.
+    fn press(chat: &mut ChatState, code: KeyCode, commands: &Commands) {
+        input(chat, &[key(code)], commands);
+    }
+
+    fn type_text(chat: &mut ChatState, text: &str, commands: &Commands) {
+        let events: Vec<_> = text.chars().map(TextInputEvent::Char).collect();
+        input(chat, &events, commands);
+    }
+
+    /// The messages and commands it sent since the last look.
+    fn sent(chat: &mut ChatState) -> Vec<String> {
+        let outgoing = chat.take_outgoing().into_iter();
+        outgoing
+            .filter_map(|one| match one {
+                ChatOutgoing::Input(text) => Some(text),
+                ChatOutgoing::Completion { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The completions it asked for since the last look.
+    fn asked(chat: &mut ChatState) -> Vec<(i32, String)> {
+        let outgoing = chat.take_outgoing().into_iter();
+        outgoing
+            .map(|one| match one {
+                ChatOutgoing::Completion { id, command } => (id, command),
+                ChatOutgoing::Input(text) => panic!("it sent {text:?}"),
+            })
+            .collect()
     }
 
     fn plain(texts: &[&str]) -> Vec<ChatSuggestion> {
@@ -4149,27 +4330,19 @@ mod tests {
         suggestions.iter().map(|s| s.text.as_str()).collect()
     }
 
-    /// An open chat whose latest request, id 0, was for `input`.
-    fn awaiting_chat(input: &str) -> ChatState {
-        let mut chat = ChatState::new();
-        chat.open = true;
-        chat.allow_suggestions = true;
-        set_input(&mut chat, input);
-        chat.pending_suggestions_id = 0;
-        chat.pending_suggestions = Some(PendingSuggestions::Awaiting {
-            request: input.to_owned(),
-            local: SuggestionSet {
-                range: input.len()..input.len(),
-                list: Vec::new(),
-            },
-        });
+    /// An open chat that has just asked, as its request 0, how `input` could go
+    /// on.
+    fn awaiting_chat(input: &str, commands: &Commands) -> ChatState {
+        let mut chat = open_chat(ChatMethod::Message, commands);
+        chat.set_input_value(input, f32::MAX, &|_| 0.0, commands);
+        assert_eq!(asked(&mut chat), [(0, input.to_owned())]);
         chat
     }
 
     #[test]
     fn server_suggestions_replace_and_select_first() {
-        let mut chat = awaiting_chat("/gamemode c");
-        chat.apply_server_suggestions(0, 10, plain(&["creative"]), None);
+        let mut chat = awaiting_chat("/gamemode c", &testing::commands());
+        chat.apply_server_suggestions(0, 10, 1, plain(&["creative"]));
         assert_eq!(texts(&chat.suggestions), vec!["creative"]);
         assert_eq!(chat.suggest_range, 10..11);
         assert_eq!(chat.suggest_index, 0);
@@ -4179,47 +4352,61 @@ mod tests {
 
     #[test]
     fn server_suggestions_stale_dropped() {
+        let commands = testing::commands();
         // Not the latest request's id.
-        let mut chat = awaiting_chat("/gamemode c");
-        chat.apply_server_suggestions(1, 10, plain(&["creative"]), None);
+        let mut chat = awaiting_chat("/gamemode c", &commands);
+        chat.apply_server_suggestions(1, 10, 1, plain(&["creative"]));
         assert!(chat.suggestions.is_empty());
         assert_eq!(chat.pending_suggestions_id, 0);
 
         // The input moved on to something that needed no request.
-        let mut chat = awaiting_chat("/gamemode c");
-        chat.pending_suggestions = None;
-        chat.apply_server_suggestions(0, 10, plain(&["creative"]), None);
-        assert!(chat.suggestions.is_empty());
+        let mut chat = awaiting_chat("/gamemode c", &commands);
+        chat.set_input_value("/time set d", f32::MAX, &|_| 0.0, &commands);
+        chat.apply_server_suggestions(0, 10, 1, plain(&["creative"]));
+        assert_eq!(texts(&chat.suggestions), vec!["day"]);
         assert_eq!(chat.pending_suggestions_id, -1);
     }
 
     #[test]
-    fn server_suggestions_empty_keeps_local() {
-        let mut chat = awaiting_chat("/time set d");
-        chat.pending_suggestions = Some(PendingSuggestions::Awaiting {
-            request: "/time set d".to_owned(),
-            local: SuggestionSet {
-                range: 10..11,
-                list: plain(&["day"]),
-            },
-        });
-        chat.apply_server_suggestions(0, 10, Vec::new(), None);
-        assert_eq!(texts(&chat.suggestions), vec!["day"]);
-        assert_eq!(chat.suggest_range, 10..11);
+    fn server_suggestions_join_those_the_client_knows() {
+        let commands = testing::asking(1);
+        let mut chat = awaiting_chat("/mode o", &commands);
+        chat.apply_server_suggestions(0, 6, 1, Vec::new());
+        assert_eq!(texts(&chat.suggestions), vec!["on"]);
+        assert_eq!(chat.suggest_range, 6..7);
+
+        let mut chat = awaiting_chat("/mode o", &commands);
+        chat.apply_server_suggestions(0, 6, 1, plain(&["other", "off"]));
+        assert_eq!(texts(&chat.suggestions), vec!["off", "on", "other"]);
+    }
+
+    /// Asking anew cancels the request before, and with it what waits for both.
+    #[test]
+    fn two_requests_for_one_edit_never_show_anything() {
+        let commands = testing::asking(2);
+        let mut chat = open_chat(ChatMethod::Message, &commands);
+        chat.set_input_value("/mode o", f32::MAX, &|_| 0.0, &commands);
+        let request = |id| (id, "/mode o".to_owned());
+        assert_eq!(asked(&mut chat), [request(0), request(1)]);
+        for id in [0, 1] {
+            chat.apply_server_suggestions(id, 6, 1, plain(&["other"]));
+            press(&mut chat, KeyCode::Tab, &commands);
+            assert!(chat.suggestions.is_empty());
+        }
+        assert_eq!(chat.pending_suggestions_id, -1);
     }
 
     #[test]
     fn server_suggestions_reset_offset() {
-        let mut chat = awaiting_chat("/give @p ");
-        chat.suggestions = (0..15)
-            .map(|i| ChatSuggestion::plain(format!("old{i}")))
-            .collect();
+        let mut chat = awaiting_chat("/gamemode ", &testing::commands());
+        let numbered = |name: &str| {
+            let one = |i| ChatSuggestion::plain(format!("{name}{i}"));
+            (0..15).map(one).collect::<Vec<_>>()
+        };
+        chat.suggestions = numbered("old");
         chat.suggest_offset = 5;
         chat.suggest_index = 12;
-        let options = (0..15)
-            .map(|i| ChatSuggestion::plain(format!("item{i}")))
-            .collect();
-        chat.apply_server_suggestions(0, 9, options, None);
+        chat.apply_server_suggestions(0, 10, 0, numbered("mode"));
         assert_eq!(chat.suggestions.len(), 15);
         assert_eq!(chat.suggest_offset, 0);
         assert_eq!(chat.suggest_index, 0);
@@ -4254,166 +4441,29 @@ mod tests {
 
     #[test]
     fn server_suggestions_non_ascii_start() {
-        // "/msg héllo " is 11 UTF-16 units but 12 bytes ('é' is 2 bytes).
-        let mut chat = awaiting_chat("/msg héllo w");
-        chat.apply_server_suggestions(0, 11, plain(&["world"]), None);
-        assert_eq!(chat.suggest_range, 12..13);
+        // "/gamemode é " is 12 UTF-16 units but 13 bytes ('é' is 2 bytes).
+        let commands = testing::commands();
+        let mut chat = awaiting_chat("/gamemode é w", &commands);
+        chat.apply_server_suggestions(0, 12, 1, plain(&["world"]));
+        assert_eq!(chat.suggest_range, 13..14);
         assert_eq!(texts(&chat.suggestions), vec!["world"]);
 
         // Out-of-range start is dropped.
-        let mut chat = awaiting_chat("/msg héllo w");
-        chat.apply_server_suggestions(0, 99, plain(&["world"]), None);
+        let mut chat = awaiting_chat("/gamemode é w", &commands);
+        chat.apply_server_suggestions(0, 99, 1, plain(&["world"]));
         assert!(chat.suggestions.is_empty());
     }
 
-    fn node(node_type: NodeType, children: Vec<u32>, executable: bool) -> BrigadierNodeStub {
-        BrigadierNodeStub {
-            is_executable: executable,
-            children,
-            redirect_node: None,
-            node_type,
-            is_restricted: false,
-        }
-    }
-
-    fn literal(name: &str, children: Vec<u32>, executable: bool) -> BrigadierNodeStub {
-        node(
-            NodeType::Literal {
-                name: name.to_owned(),
-            },
-            children,
-            executable,
-        )
-    }
-
-    fn argument(
-        name: &str,
-        parser: BrigadierParser,
-        children: Vec<u32>,
-        executable: bool,
-    ) -> BrigadierNodeStub {
-        node(
-            NodeType::Argument {
-                name: name.to_owned(),
-                parser,
-                suggestions_type: None,
-            },
-            children,
-            executable,
-        )
-    }
-
-    /// time set (day|night), msg <targets> <message>, gamemode <mode>,
-    /// gamerule.
-    fn test_tree() -> CommandTree {
-        CommandTree::from_packet(&ClientboundCommands {
-            entries: vec![
-                node(NodeType::Root, vec![1, 5, 8, 10], false),
-                literal("time", vec![2], false),
-                literal("set", vec![3, 4], false),
-                literal("day", vec![], true),
-                literal("night", vec![], true),
-                literal("msg", vec![6], false),
-                argument(
-                    "targets",
-                    BrigadierParser::Entity(EntityParser {
-                        single: false,
-                        players_only: true,
-                    }),
-                    vec![7],
-                    false,
-                ),
-                argument("message", BrigadierParser::Message, vec![], true),
-                literal("gamemode", vec![9], false),
-                argument("gamemode", BrigadierParser::Bool, vec![], true),
-                literal("gamerule", vec![], true),
-            ],
-            root_index: 0,
-        })
-    }
-
-    #[derive(Clone, Copy)]
-    struct Keys {
-        enter: bool,
-        tab: bool,
-        up: bool,
-        down: bool,
-    }
-
-    const NO_KEYS: Keys = Keys {
-        enter: false,
-        tab: false,
-        up: false,
-        down: false,
-    };
-    const TAB: Keys = Keys {
-        tab: true,
-        ..NO_KEYS
-    };
-    const ENTER: Keys = Keys {
-        enter: true,
-        ..NO_KEYS
-    };
-    const UP: Keys = Keys {
-        up: true,
-        ..NO_KEYS
-    };
-    const DOWN: Keys = Keys {
-        down: true,
-        ..NO_KEYS
-    };
-
-    fn input(
-        chat: &mut ChatState,
-        events: &[TextInputEvent],
-        keys: Keys,
-        tree: &CommandTree,
-    ) -> Option<String> {
-        chat.handle_key_input(
-            events,
-            keys.enter,
-            keys.tab,
-            false,
-            keys.up,
-            keys.down,
-            false,
-            false,
-            f32::MAX,
-            &|_| 0.0,
-            Some(tree),
-        )
-    }
-
-    fn press(chat: &mut ChatState, keys: Keys, tree: &CommandTree) -> Option<String> {
-        input(chat, &[], keys, tree)
-    }
-
-    fn type_text(chat: &mut ChatState, text: &str, tree: &CommandTree) {
-        let events: Vec<_> = text.chars().map(TextInputEvent::Char).collect();
-        input(chat, &events, NO_KEYS, tree);
-    }
-
-    /// An unmodified press of `code`.
-    fn press_key(chat: &mut ChatState, code: winit::keyboard::KeyCode, tree: &CommandTree) {
-        let mods = crate::ui::text_edit::KeyMods {
-            shift: false,
-            ctrl: false,
-            alt: false,
-            super_key: false,
-        };
-        input(chat, &[TextInputEvent::Key { code, mods }], NO_KEYS, tree);
-    }
-
     /// A chat reopened on the saved draft "draft".
-    fn restored_draft_chat(tree: &CommandTree) -> ChatState {
+    fn restored_draft_chat(commands: &Commands) -> ChatState {
         let mut chat = chat_with(ChatOptions {
             save_drafts: true,
             ..Default::default()
         });
-        chat.open(ChatMethod::Message, Some(tree));
-        type_text(&mut chat, "draft", tree);
+        chat.open(ChatMethod::Message, commands);
+        type_text(&mut chat, "draft", commands);
         chat.close(ChatExitReason::Intentional);
-        chat.open(ChatMethod::Message, Some(tree));
+        chat.open(ChatMethod::Message, commands);
         assert_eq!(chat.input.value(), "draft");
         assert!(chat.is_restored_draft);
         chat
@@ -4421,65 +4471,65 @@ mod tests {
 
     #[test]
     fn restored_draft_first_backspace_clears() {
-        let tree = test_tree();
-        let mut chat = restored_draft_chat(&tree);
-        press_key(&mut chat, winit::keyboard::KeyCode::Backspace, &tree);
+        let commands = testing::commands();
+        let mut chat = restored_draft_chat(&commands);
+        press(&mut chat, KeyCode::Backspace, &commands);
         assert_eq!(chat.input.value(), "");
         assert!(!chat.is_restored_draft);
     }
 
     #[test]
     fn programmatic_edits_clear_the_restored_draft() {
-        let tree = test_tree();
+        let commands = testing::commands();
         let wf = |_: &str| 0.0;
 
-        let mut chat = restored_draft_chat(&tree);
+        let mut chat = restored_draft_chat(&commands);
         chat.hit_regions.push(hit_region(ResolvedStyle {
             insertion: Some(" more".to_owned()),
             click_event: Some(ClickEvent::SuggestCommand("/time set day".to_owned())),
             ..ResolvedStyle::default()
         }));
-        chat.handle_click((5.0, 5.0), true, f32::MAX, &wf, Some(&tree));
+        chat.handle_click((5.0, 5.0), true, f32::MAX, &wf, &commands);
         assert_eq!(chat.input.value(), "draft more");
         assert!(!chat.is_restored_draft);
 
         chat.is_restored_draft = true;
-        chat.handle_click((5.0, 5.0), false, f32::MAX, &wf, Some(&tree));
+        chat.handle_click((5.0, 5.0), false, f32::MAX, &wf, &commands);
         assert_eq!(chat.input.value(), "/time set day");
         assert!(!chat.is_restored_draft);
 
         // Backspace after a history recall edits the recalled line instead of
         // wiping it as a draft.
-        let mut chat = restored_draft_chat(&tree);
+        let mut chat = restored_draft_chat(&commands);
         chat.sent_history.push_back("hello".to_owned());
         chat.history_pos = 1;
-        press(&mut chat, UP, &tree);
+        press(&mut chat, KeyCode::ArrowUp, &commands);
         assert_eq!(chat.input.value(), "hello");
         assert!(!chat.is_restored_draft);
-        press_key(&mut chat, winit::keyboard::KeyCode::Backspace, &tree);
+        press(&mut chat, KeyCode::Backspace, &commands);
         assert_eq!(chat.input.value(), "hell");
     }
 
     #[test]
     fn commands_key_restores_only_command_drafts() {
-        let tree = test_tree();
-        let mut chat = restored_draft_chat(&tree);
+        let commands = testing::commands();
+        let mut chat = restored_draft_chat(&commands);
         chat.close(ChatExitReason::Interrupted);
-        chat.open(ChatMethod::Command, Some(&tree));
+        chat.open(ChatMethod::Command, &commands);
         assert_eq!(chat.input.value(), "/");
         assert!(!chat.is_restored_draft);
     }
 
     #[test]
     fn exit_reasons_decide_the_draft() {
-        let tree = test_tree();
+        let commands = testing::commands();
         let closed_with = |reason, save_drafts, text: &str| {
             let mut chat = chat_with(ChatOptions {
                 save_drafts,
                 ..Default::default()
             });
-            chat.open(ChatMethod::Message, Some(&tree));
-            type_text(&mut chat, text, &tree);
+            chat.open(ChatMethod::Message, &commands);
+            type_text(&mut chat, text, &commands);
             chat.close(reason);
             chat.latest_draft
         };
@@ -4493,40 +4543,54 @@ mod tests {
 
     #[test]
     fn submit_closes_as_done() {
-        let tree = test_tree();
+        let commands = testing::commands();
         let mut chat = chat_with(ChatOptions {
             save_drafts: true,
             ..Default::default()
         });
-        chat.open(ChatMethod::Message, Some(&tree));
-        type_text(&mut chat, "hi  there", &tree);
-        assert_eq!(press(&mut chat, ENTER, &tree).as_deref(), Some("hi there"));
+        chat.open(ChatMethod::Message, &commands);
+        type_text(&mut chat, "hi  there", &commands);
+        press(&mut chat, KeyCode::Enter, &commands);
+        assert_eq!(sent(&mut chat), ["hi there"]);
         assert!(!chat.is_open());
         assert_eq!(chat.latest_draft, None);
     }
 
+    /// Nothing typed in one frame is lost, and nothing after what closes it
+    /// counts.
+    #[test]
+    fn keys_of_one_frame_act_one_after_the_other() {
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
+        type_text(&mut chat, "/ti", &commands);
+        let keys = [KeyCode::Tab, KeyCode::NumpadEnter, KeyCode::Enter];
+        input(&mut chat, &keys.map(key), &commands);
+        assert_eq!(sent(&mut chat), ["/time"]);
+        assert!(!chat.is_open());
+    }
+
     #[test]
     fn chat_settings_return_to_the_same_chat() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Message, Some(&tree));
-        type_text(&mut chat, "unsent", &tree);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
+        type_text(&mut chat, "unsent", &commands);
         chat.close_for_settings();
         assert!(!chat.is_open());
-        assert!(chat.return_from_settings(Some(&tree)));
+        assert!(chat.return_from_settings(&commands));
         assert!(chat.is_open());
         assert_eq!(chat.input.value(), "unsent");
-        assert!(!chat.return_from_settings(Some(&tree)));
+        assert!(!chat.return_from_settings(&commands));
 
         // Something else replacing the settings drops the parent chat.
         chat.close_for_settings();
         chat.close(ChatExitReason::Interrupted);
-        assert!(!chat.return_from_settings(Some(&tree)));
+        assert!(!chat.return_from_settings(&commands));
     }
 
     #[test]
     fn open_computes_but_hides_suggestions() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
         assert!(chat.suggestions.is_empty());
         assert!(matches!(
             chat.pending_suggestions,
@@ -4534,7 +4598,7 @@ mod tests {
         ));
 
         // Tab only shows the list; the input is untouched.
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/");
         assert_eq!(
             texts(&chat.suggestions),
@@ -4544,19 +4608,19 @@ mod tests {
 
     #[test]
     fn history_back_to_draft_keeps_suggestions_allowed() {
-        let tree = test_tree();
+        let commands = testing::commands();
         let mut chat = ChatState::new();
         chat.sent_history.push_back("hello".to_owned());
-        chat.open(ChatMethod::Message, Some(&tree));
-        type_text(&mut chat, "/ti", &tree);
+        chat.open(ChatMethod::Message, &commands);
+        type_text(&mut chat, "/ti", &commands);
         assert_eq!(texts(&chat.suggestions), vec!["time"]);
         assert_eq!(chat.handle_escape(), ChatEscape::Handled);
         assert!(chat.suggestions.is_empty());
 
-        press(&mut chat, UP, &tree);
+        press(&mut chat, KeyCode::ArrowUp, &commands);
         assert_eq!(chat.input.value(), "hello");
         assert!(!chat.allow_suggestions);
-        press(&mut chat, DOWN, &tree);
+        press(&mut chat, KeyCode::ArrowDown, &commands);
         assert_eq!(chat.input.value(), "/ti");
         assert!(chat.allow_suggestions);
         assert_eq!(texts(&chat.suggestions), vec!["time"]);
@@ -4564,74 +4628,176 @@ mod tests {
 
     #[test]
     fn tab_applies_then_cycles() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "g", &tree);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "g", &commands);
         assert_eq!(texts(&chat.suggestions), vec!["gamemode", "gamerule"]);
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/gamemode");
         assert_eq!(chat.suggestions.len(), 2);
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/gamerule");
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/gamemode");
-        // Applying never asks the server again.
-        assert!(chat.take_suggestion_request().is_none());
+        // Applying never asks the server.
+        assert!(asked(&mut chat).is_empty());
     }
 
     #[test]
     fn arrow_selection_is_applied_by_the_next_tab() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "g", &tree);
-        press(&mut chat, UP, &tree);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "g", &commands);
+        press(&mut chat, KeyCode::ArrowUp, &commands);
         assert_eq!(chat.suggest_index, 1);
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/gamerule");
     }
 
     #[test]
     fn suggestions_complete_and_apply_at_the_caret() {
-        let tree = test_tree();
-        let wf = |_: &str| 0.0;
-        let mut chat = open_chat(ChatMethod::Message, Some(&tree));
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
         set_input(&mut chat, "/ti day");
-        chat.input.move_cursor_to(3, false, f32::MAX, &wf);
+        chat.input.place_cursor(3, f32::MAX, &|_| 0.0);
         chat.allow_suggestions = true;
-        chat.update_command_info(Some(&tree));
+        chat.update_command_info(3, &commands);
         assert_eq!(texts(&chat.suggestions), vec!["time"]);
         assert_eq!(chat.suggest_range, 1..3);
-        press(&mut chat, TAB, &tree);
+        press(&mut chat, KeyCode::Tab, &commands);
         assert_eq!(chat.input.value(), "/time day");
         assert_eq!(chat.input.cursor(), 5);
     }
 
     #[test]
     fn server_request_is_the_input_up_to_the_caret() {
-        let tree = test_tree();
-        let wf = |_: &str| 0.0;
-        let mut chat = open_chat(ChatMethod::Message, Some(&tree));
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
         set_input(&mut chat, "/gamemode cx");
-        chat.input.move_cursor_to(11, false, f32::MAX, &wf);
-        chat.update_command_info(Some(&tree));
-        assert_eq!(
-            chat.take_suggestion_request(),
-            Some((0, "/gamemode c".to_owned()))
-        );
+        chat.update_command_info(11, &commands);
+        assert_eq!(asked(&mut chat), [(0, "/gamemode c".to_owned())]);
     }
 
     #[test]
     fn request_ids_count_up_and_reset_on_answer() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "gamemode ", &tree);
-        assert_eq!(chat.take_suggestion_request().map(|r| r.0), Some(0));
-        type_text(&mut chat, "t", &tree);
-        assert_eq!(chat.take_suggestion_request().map(|r| r.0), Some(1));
-        chat.apply_server_suggestions(1, 10, plain(&["true"]), None);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "gamemode ", &commands);
+        assert_eq!(asked(&mut chat), [(0, "/gamemode ".to_owned())]);
+        type_text(&mut chat, "t", &commands);
+        assert_eq!(asked(&mut chat), [(1, "/gamemode t".to_owned())]);
+        chat.apply_server_suggestions(1, 10, 1, plain(&["true"]));
         assert_eq!(texts(&chat.suggestions), vec!["true"]);
-        type_text(&mut chat, "r", &tree);
-        assert_eq!(chat.take_suggestion_request().map(|r| r.0), Some(0));
+        type_text(&mut chat, "r", &commands);
+        assert_eq!(asked(&mut chat), [(0, "/gamemode tr".to_owned())]);
+    }
+
+    #[test]
+    fn moving_the_caret_asks_again_up_to_1_21_11() {
+        let commands = testing::commands();
+        let requests = |protocol| {
+            crate::version::set_session_protocol(protocol);
+            let mut chat = ChatState::new();
+            chat.sent_history.push_back("/gamemode x".to_owned());
+            chat.open(ChatMethod::Message, &commands);
+            press(&mut chat, KeyCode::ArrowUp, &commands);
+            let recalled = asked(&mut chat);
+            press(&mut chat, KeyCode::ArrowLeft, &commands);
+            crate::version::clear_session_protocol();
+            (recalled, asked(&mut chat))
+        };
+        let recalled = |id| (id, "/gamemode x".to_owned());
+        assert_eq!(requests(776), (vec![recalled(0)], vec![]));
+        // A new text moves it too.
+        let moved = (2, "/gamemode ".to_owned());
+        assert_eq!(requests(774), (vec![recalled(0), recalled(1)], vec![moved]));
+    }
+
+    #[test]
+    fn a_message_completes_names_for_tab() {
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
+        let smiles = vec![":smile:".to_owned(), ":sad:".to_owned()];
+        chat.change_custom_completions(CompletionsAction::Set, smiles);
+        let sad = vec![":sad:".to_owned()];
+        chat.change_custom_completions(CompletionsAction::Remove, sad);
+        type_text(&mut chat, "hi st", &commands);
+        assert!(chat.suggestions.is_empty());
+        press(&mut chat, KeyCode::Tab, &commands);
+        assert_eq!(texts(&chat.suggestions), vec!["Steve"]);
+        press(&mut chat, KeyCode::Tab, &commands);
+        assert_eq!(chat.input.value(), "hi Steve");
+
+        type_text(&mut chat, " :", &commands);
+        assert!(chat.suggestions.is_empty());
+        press(&mut chat, KeyCode::Tab, &commands);
+        assert_eq!(texts(&chat.suggestions), vec![":smile:"]);
+        chat.forget_completions();
+        type_text(&mut chat, "s", &commands);
+        press(&mut chat, KeyCode::Tab, &commands);
+        assert!(chat.suggestions.is_empty());
+        // Which the server never hears of.
+        assert!(asked(&mut chat).is_empty());
+    }
+
+    #[test]
+    fn a_chat_that_is_resized_or_comes_back_asks_again() {
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "gamemode ", &commands);
+        let request = |id| (id, "/gamemode ".to_owned());
+        assert_eq!(asked(&mut chat), [request(0)]);
+        let wide = Frame {
+            width: 641.0,
+            ..FRAME
+        };
+        let covered = Frame {
+            covered: true,
+            ..FRAME
+        };
+        for (frame, expected) in [
+            (FRAME, vec![]),
+            (wide, vec![request(1)]),
+            (FRAME, vec![request(2)]),
+            (covered, vec![]),
+            (FRAME, vec![request(3)]),
+            (FRAME, vec![]),
+        ] {
+            draw(&mut chat, frame, &commands);
+            assert_eq!(asked(&mut chat), expected);
+        }
+    }
+
+    #[test]
+    fn the_mouse_moves_the_caret_and_selects() {
+        let commands = Commands::default();
+        let mut chat = open_chat(ChatMethod::Message, &commands);
+        set_input(&mut chat, "hello there");
+        let point = |chat: &mut ChatState, place: f32, clicked, held, shift| {
+            let frame = Frame {
+                cursor: (INPUT_X + place * common::FONT_SIZE, 355.0),
+                clicked,
+                held,
+                shift,
+                ..FRAME
+            };
+            draw(chat, frame, &commands);
+            (chat.input.cursor(), chat.input.get_highlighted().to_owned())
+        };
+        let expect = |place, text: &str| (place, text.to_owned());
+        // Clicked, dragged and let go.
+        let chat = &mut chat;
+        assert_eq!(point(chat, 8.0, true, true, false), expect(8, ""));
+        assert_eq!(point(chat, 10.0, false, true, false), expect(10, "er"));
+        assert_eq!(point(chat, 10.0, false, false, false), expect(10, "er"));
+        assert_eq!(point(chat, 2.0, false, false, false), expect(10, "er"));
+        // The second click in a row takes a word.
+        chat.last_input_click = Some(Instant::now());
+        assert_eq!(point(chat, 7.0, true, false, false), expect(11, "there"));
+        chat.last_input_click = None;
+        assert_eq!(point(chat, 3.0, true, false, false), expect(3, ""));
+        chat.last_input_click = None;
+        assert_eq!(point(chat, 5.0, true, false, true), expect(5, "lo"));
     }
 
     fn usage_texts(chat: &ChatState) -> Vec<String> {
@@ -4640,32 +4806,30 @@ mod tests {
 
     #[test]
     fn usage_waits_for_completions_and_ignores_the_caret() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "gamemode ", &tree);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "gamemode ", &commands);
         // A server completion is pending: nothing shows yet.
         assert!(chat.command_usage.is_empty());
-        chat.apply_server_suggestions(0, 10, Vec::new(), Some(&tree));
+        chat.apply_server_suggestions(0, 10, 0, Vec::new());
         assert_eq!(usage_texts(&chat), vec!["<gamemode>"]);
         assert_eq!(chat.command_usage_start, Some(10));
 
         // Moving the caret isn't an edit, so the lines stay.
-        press_key(&mut chat, winit::keyboard::KeyCode::ArrowLeft, &tree);
+        press(&mut chat, KeyCode::ArrowLeft, &commands);
         assert_eq!(chat.input.cursor(), 9);
         assert_eq!(usage_texts(&chat), vec!["<gamemode>"]);
     }
 
     #[test]
     fn usage_lists_parse_errors_when_nothing_completes() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "gamemode x", &tree);
-        let (id, _) = chat.take_suggestion_request().unwrap();
-        chat.apply_server_suggestions(id, 10, Vec::new(), Some(&tree));
+        let commands = testing::commands();
+        let mut chat = awaiting_chat("/gamemode x", &commands);
+        chat.apply_server_suggestions(0, 10, 1, Vec::new());
         let error = SyntaxError {
             key: "parsing.bool.invalid",
             args: vec!["x".to_owned()],
-            cursor: Some(9),
+            cursor: Some(10),
         };
         let expected = syntax_error_component("/gamemode x", &error);
         assert_eq!(
@@ -4674,17 +4838,17 @@ mod tests {
         );
 
         // With a completion on offer, the usage shows instead.
-        type_text(&mut chat, "y", &tree);
-        let (id, _) = chat.take_suggestion_request().unwrap();
-        chat.apply_server_suggestions(id, 10, plain(&["xyz"]), Some(&tree));
+        type_text(&mut chat, "y", &commands);
+        assert_eq!(asked(&mut chat), [(0, "/gamemode xy".to_owned())]);
+        chat.apply_server_suggestions(0, 10, 2, plain(&["xyz"]));
         assert_eq!(usage_texts(&chat), vec!["<gamemode>"]);
     }
 
     #[test]
     fn escape_hides_the_list_then_closes() {
-        let tree = test_tree();
-        let mut chat = open_chat(ChatMethod::Command, Some(&tree));
-        type_text(&mut chat, "t", &tree);
+        let commands = testing::commands();
+        let mut chat = open_chat(ChatMethod::Command, &commands);
+        type_text(&mut chat, "t", &commands);
         assert!(!chat.suggestions.is_empty());
         assert_eq!(chat.handle_escape(), ChatEscape::Handled);
         assert!(chat.suggestions.is_empty());
@@ -4695,16 +4859,16 @@ mod tests {
 
     #[test]
     fn commands_only_blocks_messages_and_message_commands() {
-        let tree = test_tree();
+        let commands = testing::commands();
         let submit = |text: &str| {
             let mut chat = chat_with(ChatOptions {
                 visibility: ChatVisibilitySetting::System,
                 ..Default::default()
             });
-            chat.open(ChatMethod::Message, Some(&tree));
-            type_text(&mut chat, text, &tree);
-            let sent = press(&mut chat, ENTER, &tree);
-            (sent, chat.is_open())
+            chat.open(ChatMethod::Message, &commands);
+            type_text(&mut chat, text, &commands);
+            press(&mut chat, KeyCode::Enter, &commands);
+            (sent(&mut chat).pop(), chat.is_open())
         };
         assert_eq!(submit("hello"), (None, true));
         assert_eq!(submit("/msg x hi"), (None, true));
@@ -5016,17 +5180,13 @@ mod tests {
 
     #[test]
     fn server_suggestion_tooltip_is_preserved() {
-        let mut chat = awaiting_chat("/example v");
+        let mut chat = awaiting_chat("/gamemode v", &testing::commands());
         let tooltip = Component::text("server tooltip");
-        chat.apply_server_suggestions(
-            0,
-            9,
-            vec![ChatSuggestion {
-                text: "value".to_owned(),
-                tooltip: Some(tooltip.clone()),
-            }],
-            None,
-        );
+        let options = vec![ChatSuggestion {
+            text: "value".to_owned(),
+            tooltip: Some(tooltip.clone()),
+        }];
+        chat.apply_server_suggestions(0, 10, 1, options);
         assert_eq!(chat.suggestions.len(), 1);
         assert_eq!(chat.suggestions[0].text, "value");
         assert_eq!(chat.suggestions[0].tooltip, Some(tooltip));

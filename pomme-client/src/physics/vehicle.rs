@@ -273,7 +273,7 @@ pub(super) fn fluid_height(
     } else {
         fluid.height()
     };
-    Some((height, fluid.amount == 8 && !fluid.falling))
+    Some((height, fluid.is_source()))
 }
 
 fn block_id(world: CollisionWorld<'_>, state: BlockState) -> &'static str {

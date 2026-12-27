@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use azalea_registry::Registry;
+
 /// A recipe display id from the post-1.21.2 recipe protocol.
 pub type RecipeDisplayId = u32;
 
@@ -209,6 +211,107 @@ impl ItemTags {
 
     pub fn ordered(&self, tag: &str) -> Option<&[u32]> {
         self.ordered.get(tag).map(Vec::as_slice)
+    }
+
+    /// What a furnace burns (`FuelValues.vanillaBurnTimes`), in vanilla's
+    /// order.
+    pub fn fuel(&self) -> Vec<u32> {
+        use azalea_registry::builtin::ItemKind as I;
+
+        fn push_item(out: &mut Vec<u32>, seen: &mut HashSet<u32>, item: I) {
+            let id = item.to_u32();
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+
+        fn push_tag(out: &mut Vec<u32>, seen: &mut HashSet<u32>, tags: &ItemTags, tag: &str) {
+            if let Some(items) = tags.ordered(tag) {
+                for &id in items {
+                    if seen.insert(id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        push_item(&mut out, &mut seen, I::LavaBucket);
+        push_item(&mut out, &mut seen, I::CoalBlock);
+        push_item(&mut out, &mut seen, I::BlazeRod);
+        push_item(&mut out, &mut seen, I::Coal);
+        push_item(&mut out, &mut seen, I::Charcoal);
+        push_tag(&mut out, &mut seen, self, "minecraft:logs");
+        push_tag(&mut out, &mut seen, self, "minecraft:bamboo_blocks");
+        push_tag(&mut out, &mut seen, self, "minecraft:planks");
+        push_item(&mut out, &mut seen, I::BambooMosaic);
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_stairs");
+        push_item(&mut out, &mut seen, I::BambooMosaicStairs);
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_slabs");
+        push_item(&mut out, &mut seen, I::BambooMosaicSlab);
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_trapdoors");
+        push_tag(
+            &mut out,
+            &mut seen,
+            self,
+            "minecraft:wooden_pressure_plates",
+        );
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_shelves");
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_fences");
+        push_tag(&mut out, &mut seen, self, "minecraft:fence_gates");
+        push_item(&mut out, &mut seen, I::NoteBlock);
+        push_item(&mut out, &mut seen, I::Bookshelf);
+        push_item(&mut out, &mut seen, I::ChiseledBookshelf);
+        push_item(&mut out, &mut seen, I::Lectern);
+        push_item(&mut out, &mut seen, I::Jukebox);
+        push_item(&mut out, &mut seen, I::Chest);
+        push_item(&mut out, &mut seen, I::TrappedChest);
+        push_item(&mut out, &mut seen, I::CraftingTable);
+        push_item(&mut out, &mut seen, I::DaylightDetector);
+        push_tag(&mut out, &mut seen, self, "minecraft:banners");
+        push_item(&mut out, &mut seen, I::Bow);
+        push_item(&mut out, &mut seen, I::FishingRod);
+        push_item(&mut out, &mut seen, I::Ladder);
+        push_tag(&mut out, &mut seen, self, "minecraft:signs");
+        push_tag(&mut out, &mut seen, self, "minecraft:hanging_signs");
+        push_item(&mut out, &mut seen, I::WoodenShovel);
+        push_item(&mut out, &mut seen, I::WoodenSword);
+        push_item(&mut out, &mut seen, I::WoodenSpear);
+        push_item(&mut out, &mut seen, I::WoodenHoe);
+        push_item(&mut out, &mut seen, I::WoodenAxe);
+        push_item(&mut out, &mut seen, I::WoodenPickaxe);
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_doors");
+        push_tag(&mut out, &mut seen, self, "minecraft:boats");
+        push_tag(&mut out, &mut seen, self, "minecraft:wool");
+        push_tag(&mut out, &mut seen, self, "minecraft:wooden_buttons");
+        push_item(&mut out, &mut seen, I::Stick);
+        push_tag(&mut out, &mut seen, self, "minecraft:saplings");
+        push_item(&mut out, &mut seen, I::Bowl);
+        push_tag(&mut out, &mut seen, self, "minecraft:wool_carpets");
+        push_item(&mut out, &mut seen, I::DriedKelpBlock);
+        push_item(&mut out, &mut seen, I::Crossbow);
+        push_item(&mut out, &mut seen, I::Bamboo);
+        push_item(&mut out, &mut seen, I::DeadBush);
+        push_item(&mut out, &mut seen, I::ShortDryGrass);
+        push_item(&mut out, &mut seen, I::TallDryGrass);
+        push_item(&mut out, &mut seen, I::Scaffolding);
+        push_item(&mut out, &mut seen, I::Loom);
+        push_item(&mut out, &mut seen, I::Barrel);
+        push_item(&mut out, &mut seen, I::CartographyTable);
+        push_item(&mut out, &mut seen, I::FletchingTable);
+        push_item(&mut out, &mut seen, I::SmithingTable);
+        push_item(&mut out, &mut seen, I::Composter);
+        push_item(&mut out, &mut seen, I::Azalea);
+        push_item(&mut out, &mut seen, I::FloweringAzalea);
+        push_item(&mut out, &mut seen, I::MangroveRoots);
+        push_item(&mut out, &mut seen, I::LeafLitter);
+
+        if let Some(non_flammable) = self.get("minecraft:non_flammable_wood") {
+            out.retain(|id| !non_flammable.contains(id));
+        }
+        out
     }
 }
 
@@ -447,5 +550,24 @@ mod tests {
         let tags = ItemTags::from_entries([("minecraft:planks".into(), vec![2, 1, 2])]);
         assert_eq!(tags.get("minecraft:planks"), Some(&HashSet::from([1, 2])));
         assert_eq!(tags.ordered("minecraft:planks"), Some(&[2, 1][..]));
+    }
+
+    #[test]
+    fn fuel_follows_the_tags_order_and_leaves_out_wood_that_wont_burn() {
+        use azalea_registry::builtin::ItemKind as I;
+
+        let oak = I::OakLog.to_u32();
+        let mangrove = I::MangroveLog.to_u32();
+        let crimson = I::CrimsonStem.to_u32();
+        let tags = ItemTags::from_entries([
+            ("minecraft:logs".into(), vec![mangrove, oak, crimson]),
+            ("minecraft:non_flammable_wood".into(), vec![crimson]),
+        ]);
+
+        let fuels = tags.fuel();
+        let mangrove_pos = fuels.iter().position(|id| *id == mangrove).unwrap();
+        let oak_pos = fuels.iter().position(|id| *id == oak).unwrap();
+        assert!(mangrove_pos < oak_pos);
+        assert!(!fuels.contains(&crimson));
     }
 }

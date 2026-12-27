@@ -1,18 +1,19 @@
 //! Container, inventory and equipment packets, decoded by pomme for every
-//! session: translated frames already carry the native layout, and item and
-//! menu ids are remapped from the wire version's.
+//! session, their stacks in the wire version's item grammar
+//! ([`WireItems`]). Menu ids are remapped from the wire version's.
 
 use azalea_inventory::ItemStack;
 use azalea_inventory::components::EquipmentSlot;
 use azalea_registry::Registry;
 use azalea_registry::builtin::MenuKind;
 use crossbeam_channel::Sender;
-use pomme_protocol::codec::DecodeResult;
+use pomme_protocol::codec::{DecodeResult, Reader};
 use pomme_protocol::container::{self, ContainerPacket};
 use pomme_protocol::{ClientRegistry, item};
 
 use super::NetworkEvent;
 use super::handler::send_ordered;
+use super::item_codec::WireItems;
 use super::translate::native_id;
 
 /// Decodes a container packet; `None` for any other packet.
@@ -21,17 +22,22 @@ pub(super) fn handle_raw_container_packet(
     payload: &[u8],
     event_tx: &Sender<NetworkEvent>,
 ) -> Option<DecodeResult<()>> {
+    let items = WireItems::of_session();
+    let read = |name: &str, r: &mut Reader| container::read(items.codec(), name, r);
     Some(
-        super::read_raw_packet(packet_id, payload, container::read)?.map(|packet| {
-            if let Some(event) = event(packet) {
+        super::read_raw_packet(packet_id, payload, read)?.map(|packet| {
+            if let Some(event) = event(packet, items) {
                 send_ordered(event_tx, event);
             }
         }),
     )
 }
 
-/// The client event for a packet, if the client acts on it.
-fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
+/// The client event for a packet whose stacks are `items`', if the client acts
+/// on it.
+pub(super) fn event(packet: ContainerPacket, items: WireItems) -> Option<NetworkEvent> {
+    let stack =
+        |stack: Option<item::ItemStack>| stack.map_or(ItemStack::Empty, |stack| items.stack(stack));
     Some(match packet {
         ContainerPacket::OpenScreen {
             container_id,
@@ -60,11 +66,11 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
         ContainerPacket::Content {
             container_id,
             state_id,
-            items,
+            items: contents,
             carried,
         } => NetworkEvent::ContainerContent {
             container_id,
-            items: items.into_iter().map(stack).collect(),
+            items: contents.into_iter().map(stack).collect(),
             carried: stack(carried),
             state_id,
         },
@@ -114,7 +120,13 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
                     base_cost_a: stack(Some(offer.base_cost_a)),
                     result: stack(Some(offer.result)),
                     cost_b: stack(offer.cost_b),
-                    out_of_stock: offer.out_of_stock,
+                    // `MerchantOffer.setToOutOfStock`.
+                    uses: if offer.out_of_stock {
+                        offer.max_uses
+                    } else {
+                        offer.uses
+                    },
+                    max_uses: offer.max_uses,
                     xp: offer.xp,
                     special_price_diff: offer.special_price_diff,
                     price_multiplier: offer.price_multiplier,
@@ -139,19 +151,4 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
                 .collect::<Option<_>>()?,
         },
     })
-}
-
-/// A wire stack as the client's: its item remapped from the wire version's
-/// ids (unless translation already did), and empty when that item has no
-/// native counterpart.
-fn stack(stack: Option<item::ItemStack>) -> ItemStack {
-    let translated = super::translate::active().is_some_and(|t| t.translates_items());
-    stack
-        .and_then(|mut stack| {
-            if !translated {
-                stack.item = native_id(ClientRegistry::Item, stack.item)?;
-            }
-            Some(super::item_codec::to_azalea(&stack))
-        })
-        .unwrap_or(ItemStack::Empty)
 }
