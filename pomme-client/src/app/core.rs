@@ -4014,6 +4014,7 @@ impl AppCore {
                     // report the last session's slot.
                     self.input.set_selected_slot(0);
                     game.start_level_load();
+                    self.input.let_go_of_mouse();
                     // `startWaitingForNewLevel` swaps in the level-loading
                     // screen, replacing a configuration-phase dialog.
                     game.configuring = false;
@@ -4076,6 +4077,7 @@ impl AppCore {
                     self.close_options(game);
                     game.close_screens(Some(connection));
                     game.start_level_load();
+                    self.input.let_go_of_mouse();
                     game.player.reset_for_respawn(keep_entity_data);
                     game.creative_state.forget_player();
                     sync_respawn_attributes(&mut game.player, keep_attribute_modifiers);
@@ -4647,6 +4649,9 @@ impl AppCore {
         self.input.clear_click_counts();
 
         let neutral = InputState::released();
+        if !input_live {
+            self.input.let_go_of_mouse();
+        }
         let input = if input_live { &self.input } else { &neutral };
         // The hotbar slot outlives any screen: the neutral input stands in
         // for keys and clicks only, so a screen or chat opening doesn't

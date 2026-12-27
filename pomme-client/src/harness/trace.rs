@@ -496,6 +496,7 @@ fn release_all(core: &mut AppCore, game: &mut GameState) {
     if game.menu_is_up() {
         game.leave_menu();
     }
+    game.paused = false;
     for (name, _) in KEYS {
         let _ = key(core, name, false);
     }
@@ -531,7 +532,8 @@ pub(super) fn act(
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
             if state == "down" {
-                if game.menu_is_up() {
+                if game.paused {
+                } else if game.menu_is_up() {
                     game.leave_menu();
                 } else if game.rides_inventory_holder() {
                     game.ask_for_ride_inventory(&connection.packet_tx);
@@ -543,7 +545,7 @@ pub(super) fn act(
             Ok(())
         }
         ["key", name @ ("chat" | "command"), state] => {
-            if state == "down" && !game.chat.is_open() && !game.menu_is_up() {
+            if state == "down" && !game.chat.is_open() && !game.menu_is_up() && !game.paused {
                 game.key_opened_screen = true;
                 game.open_chat(match name {
                     "chat" => ChatMethod::Message,
@@ -561,9 +563,18 @@ pub(super) fn act(
             Ok(())
         }
         ["press", "escape"] => {
-            if game.escape_chat() {
-                core.apply_cursor_grab(&gfx.window, Some(game));
+            if game.chat.is_open() {
+                if !game.escape_chat() {
+                    return Ok(());
+                }
+            } else if game.menu_is_up() {
+                game.leave_menu();
+            } else {
+                // With no screen up it is the pause menu's.
+                game.paused = !game.paused;
+                game.pause_screen = crate::ui::pause::PauseScreen::Main;
             }
+            core.apply_cursor_grab(&gfx.window, Some(game));
             Ok(())
         }
         ["press", name] => {

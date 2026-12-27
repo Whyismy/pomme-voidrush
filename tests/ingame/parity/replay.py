@@ -82,16 +82,27 @@ class Session:
         self.login_done = number("login", "server", "login_acknowledged")
         self.configured = number("configuration", "client", "finish_configuration")
         self.configured_too = number("configuration", "server", "finish_configuration")
+        self.start_over = number("game", "client", "start_configuration")
+        self.starts_over = number("game", "server", "configuration_acknowledged")
         ping = varint(number("game", "client", "ping"))
-        self.frames = {"L": [], "C": [], "G": []}
+        self.login = []
+        # What comes after it, each frame with its phase.
+        self.frames = []
         script = []
+        # What happened while it was configured comes once the game goes on.
+        held = []
         for line in Path(log).read_text().splitlines():
             kind, _, rest = line.partition(" ")
-            if kind in self.frames:
-                self.frames[kind].append(bytes.fromhex(rest))
+            if kind == "L":
+                self.login.append(bytes.fromhex(rest))
+            elif kind in ("C", "G"):
+                self.frames.append((kind, bytes.fromhex(rest)))
             elif kind not in NOTES:
-                self.frames["G"].append(ping + struct.pack(">i", FIRST_LINE + len(script)))
+                held.append(("G", ping + struct.pack(">i", FIRST_LINE + len(script))))
                 script.append(line)
+            if self.frames and self.frames[-1][0] == "G" and self.frames[-1][1][0] != self.start_over:
+                self.frames += held
+                held.clear()
         (out / "script.txt").write_text("\n".join(script) + "\n")
 
     def serve(self, client):
@@ -101,23 +112,27 @@ class Session:
             return
         heard = {self.login_done: threading.Event()}
         client.frame()  # hello
-        for frame in self.frames["L"]:
+        for frame in self.login:
             # The recorder kept them as they were before compression.
             if frame[0] != self.compression:
                 client.send(frame)
         threading.Thread(target=self.listen, args=(client, heard), daemon=True).start()
         heard[self.login_done].wait()
-        heard[self.configured_too] = threading.Event()
-        for frame in self.frames["C"]:
-            client.send(frame)
-            if frame[0] == self.configured:
-                heard[self.configured_too].wait()
+        del heard[self.login_done]
+        ends = {("C", self.configured): self.configured_too, ("G", self.start_over): self.starts_over}
         chunk = bytearray()
-        for frame in self.frames["G"]:
+        for phase, frame in self.frames:
             chunk += framed(frame)
-            if len(chunk) > 1 << 16:
+            answer = ends.get((phase, frame[0]))
+            if answer is not None:
+                # The client changes phase and says so.
+                heard[answer] = threading.Event()
+            if answer is not None or len(chunk) > 1 << 16:
                 client.socket.sendall(chunk)
                 chunk.clear()
+            if answer is not None:
+                heard[answer].wait()
+                del heard[answer]
         client.socket.sendall(chunk)
 
     def status(self, client):
@@ -128,8 +143,8 @@ class Session:
         client.send(client.frame())  # the same ping back
 
     def listen(self, client, heard):
-        """Hears everything the client says, but heeds only the ends of the
-        two phases before the game."""
+        """Hears everything the client says, but heeds only the ends of
+        phases."""
         try:
             while True:
                 event = heard.get(client.frame()[0])

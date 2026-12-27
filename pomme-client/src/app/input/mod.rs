@@ -92,6 +92,9 @@ pub struct InputState {
     /// vanilla dispatches GLFW repeats to screens and debug chords.
     just_pressed: HashSet<KeyCode>,
     mouse_buttons_down: HashSet<MouseButton>,
+    /// Those of them a screen let go of, or that were pressed in one: held,
+    /// but no key of the game's until pressed anew.
+    mouse_buttons_let_go: HashSet<MouseButton>,
     mouse_buttons_just_pressed: HashSet<MouseButton>,
     gamepad_buttons_just_pressed: HashSet<(GamepadId, Button)>,
     /// Per-action press counters mirroring vanilla `KeyMapping.click`, so a
@@ -217,6 +220,7 @@ impl InputState {
             spectator_slot_presses: Vec::new(),
             just_pressed: HashSet::new(),
             mouse_buttons_down: HashSet::new(),
+            mouse_buttons_let_go: HashSet::new(),
             mouse_buttons_just_pressed: HashSet::new(),
             gamepad_buttons_just_pressed: HashSet::new(),
             click_counts: HashMap::new(),
@@ -576,11 +580,22 @@ impl InputState {
         }
     }
 
-    /// Whether any input bound to `action` is held.
+    /// Whether any input bound to `action` is held, vanilla
+    /// `KeyMapping.isDown`.
     pub fn action_held(&self, action: Action) -> bool {
         self.key_bindings
             .inputs_for_action(action)
-            .any(|input| self.input_pressed(input))
+            .any(|input| match input {
+                InputKey::Mouse(button) if self.mouse_buttons_let_go.contains(button) => false,
+                _ => self.input_pressed(input),
+            })
+    }
+
+    /// A screen came up: `KeyMapping.releaseAll`. As it goes `setAll` takes
+    /// the keyboard's keys up again, but not the mouse's buttons.
+    pub fn let_go_of_mouse(&mut self) {
+        self.mouse_buttons_let_go
+            .extend(self.mouse_buttons_down.iter().copied());
     }
 
     /// Whether any input bound to `action` was pressed since `end_frame`.
@@ -1221,6 +1236,12 @@ impl InputState {
         };
 
         let (at, shift) = (self.cursor_pos, self.shift_held());
+        // `MouseHandler.onButton`: a press a screen gets is not the game's,
+        // though it may close the screen.
+        self.mouse_buttons_let_go.remove(&button);
+        if was_pressed && (self.menu_capture || self.text_capture) {
+            self.mouse_buttons_let_go.insert(button);
+        }
         if was_pressed {
             self.mouse_buttons_down.insert(button);
             self.mouse_buttons_just_pressed.insert(button);
@@ -1377,6 +1398,28 @@ mod binding_capture_tests {
         assert!(!input.performing_action(Action::Close));
         input.set_key_pressed_for_test(KeyCode::Escape, false);
         assert!(!input.performing_action(Action::OpenMenu));
+    }
+
+    #[test]
+    fn a_screen_lets_go_of_the_mouse_but_not_the_keys() {
+        let mut input = InputState::released();
+        input.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+        input.set_key_pressed_for_test(KeyCode::KeyW, true);
+        assert!(input.performing_action(Action::Destroy));
+        input.let_go_of_mouse();
+        assert!(!input.performing_action(Action::Destroy));
+        assert!(input.action_held(Action::Forward));
+        // The screen itself still sees the button down.
+        assert!(input.left_held());
+        input.on_mouse_button(MouseButton::Left, ElementState::Released);
+        input.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+        assert!(input.performing_action(Action::Destroy));
+
+        // A press that closes the screen does not go on to dig.
+        input.menu_capture = true;
+        input.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+        input.menu_capture = false;
+        assert!(!input.performing_action(Action::Destroy));
     }
 
     #[test]
