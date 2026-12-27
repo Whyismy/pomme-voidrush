@@ -5546,8 +5546,8 @@ fn holds_text(shape: &pomme_protocol::item::Shape, depth: u32) -> bool {
         Optional(inner) | List(_, inner) | Ref(inner) | EitherHolder(inner) => within(inner),
         Holder(inner) | RegistryHolder(_, inner) => within(inner),
         Map(one, other) | Either(one, other) => within(one) || within(other),
-        Struct(fields) => fields.iter().any(|field| within(field)),
-        ById(arms) => arms.iter().any(|arm| within(arm)),
+        Struct(fields) => fields.iter().any(within),
+        ById(arms) => arms.iter().any(within),
         ByRegistry(_, arms) | ByRegistryOr(_, arms, _) => arms.iter().any(|(_, arm)| within(arm)),
         _ => false,
     }

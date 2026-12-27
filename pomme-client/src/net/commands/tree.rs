@@ -197,7 +197,7 @@ impl CommandParse {
                     true
                 }
                 Kind::Argument { parser, source, .. } => match source {
-                    Some(source) => builder.from_source(*source, &tree.words, known),
+                    Some(source) => builder.offer_from(*source, &tree.words, known),
                     None => builder.argument(parser, &tree.words, known),
                 },
             };

@@ -273,9 +273,11 @@ fn before_play(protocol: i32, sent: &mut Sent) {
 }
 
 fn information() -> ClientInformation {
-    let mut skin = crate::ui::menu::SkinOptions::default();
-    skin.main_hand_right = false;
-    skin.cape = false;
+    let skin = crate::ui::menu::SkinOptions {
+        main_hand_right: false,
+        cape: false,
+        ..Default::default()
+    };
     super::client_information(12, crate::ui::chat::ChatOptions::default(), skin)
 }
 

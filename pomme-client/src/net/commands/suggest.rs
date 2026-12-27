@@ -367,7 +367,7 @@ impl<'a> Builder<'a> {
 
     /// What the node says to suggest in place of its type's. False if the
     /// server is to be asked.
-    pub(super) fn from_source(&mut self, source: Source, words: &Words, known: &Known) -> bool {
+    pub(super) fn offer_from(&mut self, source: Source, words: &Words, known: &Known) -> bool {
         match source {
             Source::Server => return false,
             Source::Sounds => self.ids(known.sounds.iter()),

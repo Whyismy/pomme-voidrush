@@ -82,11 +82,11 @@ impl Menu<'_> {
             }
             (ContainerKind::Merchant, _) => self.find_offer(),
             // `EnchantmentMenu.slotsChanged`: no costs, no clues.
-            (ContainerKind::Enchantment, _) => {
-                if !self.own[0].as_present().is_some_and(is_enchantable) {
-                    self.state.data[..3].fill(0);
-                    self.state.data[4..].fill(-1);
-                }
+            (ContainerKind::Enchantment, _)
+                if !self.own[0].as_present().is_some_and(is_enchantable) =>
+            {
+                self.state.data[..3].fill(0);
+                self.state.data[4..].fill(-1);
             }
             _ => {}
         }

@@ -387,7 +387,7 @@ impl WireItems {
             state_id: click.state_id,
             slot: click.slot,
             button: click.button,
-            input: click.input.clone() as u32,
+            input: click.input as u32,
             changed: click
                 .changed
                 .iter()

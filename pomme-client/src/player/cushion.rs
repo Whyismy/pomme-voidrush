@@ -153,13 +153,12 @@ mod tests {
     use crate::world::block::{BlockStateTable, block_tags_for_test};
     use crate::world::chunk::ChunkStore;
 
+    /// Where a block is, its name and its properties.
+    type Placed<'a> = ([i32; 3], &'a str, &'a [(&'a str, &'a str)]);
+
     /// Lays a cushion on `face` of the block at 8, 104, 8 with a click at
     /// `at`, among `blocks`.
-    fn lay_on(
-        blocks: &[([i32; 3], &str, &[(&str, &str)])],
-        face: Direction,
-        at: [f64; 3],
-    ) -> UseResult {
+    fn lay_on(blocks: &[Placed], face: Direction, at: [f64; 3]) -> UseResult {
         let table = BlockStateTable::for_protocol(777);
         let chunks = ChunkStore::with_origin_chunk();
         for ([x, y, z], id, properties) in blocks {

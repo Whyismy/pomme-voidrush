@@ -147,7 +147,7 @@ pub(super) fn suggest(builder: &mut Builder<'_>, words: &Words, is_allowed: bool
             }
         }
         Next::MoreOrEnd => builder.offer_all(&[",", "]"]),
-        Next::Order => builder.names(&ORDERS),
+        Next::Order => builder.names(ORDERS),
         Next::GameMode => read.suggest_game_modes(builder),
         Next::Type => read.suggest_types(builder),
     }
