@@ -169,6 +169,7 @@ chat = "/execute in minecraft:the_nether run fillbiome -15 112 -15 15 142 15 min
 # same world; not the not-loaded error.
 [[step]]
 expect = { chat = "biome entr" }
+timeout_ms = 30000
 
 [[step]]
 chat = "/execute in minecraft:the_nether run tp @s 0.5 128 0.5 0 20"

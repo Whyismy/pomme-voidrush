@@ -40,7 +40,7 @@ mouse_down = "right"
 
 # Released before the 4-tick repeat could place a second block.
 [[step]]
-wait_ms = 100
+wait_ms = 30
 
 [[step]]
 mouse_up = "right"
@@ -93,7 +93,7 @@ expect = { slot = 36, item = "iron_helmet" }
 mouse_down = "right"
 
 [[step]]
-wait_ms = 100
+wait_ms = 30
 
 [[step]]
 mouse_up = "right"

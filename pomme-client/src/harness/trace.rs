@@ -524,10 +524,11 @@ pub(super) fn act(
     {
         return Ok(());
     }
-    WANTS_FRAME.set(matches!(
-        words[..],
-        ["type" | "press", ..] | ["key", "chat" | "command" | "inventory", _]
-    ));
+    WANTS_FRAME.set(match words[..] {
+        ["type" | "press", ..] | ["key", "chat" | "command" | "inventory", _] => true,
+        ["key" | "mouse", ..] => game.menu_is_up(),
+        _ => false,
+    });
     match words[..] {
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
