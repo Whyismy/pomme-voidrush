@@ -20,7 +20,7 @@
 //! `creative` has the creative inventory on screen ([`creative`]).
 //!
 //! `POMME_MENU_CLICKS=<file>`, made by a client of `POMME_PROTOCOL`, is a
-//! whole recording (`tools/menu-oracle`) to play in place of the samples.
+//! whole recording (`tools/vanilla-oracle`) to play in place of the samples.
 
 mod creative;
 

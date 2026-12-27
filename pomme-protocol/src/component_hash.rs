@@ -1707,7 +1707,7 @@ mod tests {
     use super::*;
     use crate::registries::RegistryRemaps;
 
-    /// `PacketCheck forms` of `tools/packet-check`: components as vanilla put
+    /// `PacketCheck forms` of `tools/vanilla-oracle`: components as vanilla put
     /// them on the wire, and the hash it told of each by.
     #[derive(serde::Deserialize)]
     struct Fixtures {
