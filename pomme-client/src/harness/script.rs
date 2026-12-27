@@ -58,6 +58,7 @@ struct StepFile {
     scroll: Option<f32>,
     text: Option<String>,
     wait_ms: Option<u64>,
+    stall_ms: Option<u64>,
     screenshot: Option<String>,
     match_screenshots: Option<[String; 2]>,
     expect: Option<Expect>,
@@ -281,6 +282,8 @@ struct ChatExpect {
 enum Step {
     Run(Command),
     Wait(Duration),
+    /// One frame this long, the ticks of which the next one catches up on.
+    Stall(Duration),
     Screenshot(String),
     /// Two of the script's screenshots, which must match pixel for pixel to
     /// within [`MATCH_TOLERANCE`], but for at most this many pixels.
@@ -358,6 +361,9 @@ impl StepFile {
         }
         if let Some(ms) = self.wait_ms {
             steps.push(Step::Wait(Duration::from_millis(ms)));
+        }
+        if let Some(ms) = self.stall_ms {
+            steps.push(Step::Stall(Duration::from_millis(ms)));
         }
         if let Some(name) = self.screenshot {
             steps.push(Step::Screenshot(name));
@@ -471,6 +477,10 @@ impl Script {
                 Outcome::Screenshot(_) => unreachable!("screenshots are their own step"),
             },
             Step::Wait(duration) => (started.elapsed() >= *duration).then_some(Ok(())),
+            Step::Stall(duration) => {
+                std::thread::sleep(*duration);
+                Some(Ok(()))
+            }
             Step::Screenshot(name) => {
                 let path = match &self.pending_shot {
                     Some(path) => path.clone(),

@@ -169,6 +169,11 @@ deterministic = true                          # holds flicker, particles,
 wait_ms = 1000
 
 [[step]]
+stall_ms = 400                                # one slow frame; the next runs
+                                              # the ticks it missed, all before
+                                              # the server is heard again
+
+[[step]]
 screenshot = "equipped"                       # target/ingame/<script>/equipped.png
 
 [[step]]
