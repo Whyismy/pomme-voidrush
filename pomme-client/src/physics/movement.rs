@@ -137,6 +137,10 @@ pub fn tick(
             use_speed_multiplier
         },
     );
+    if player.sees_through_other {
+        // `LivingEntity.applyInput`: what the player last asked for fades.
+        (forward, strafe) = (player.move_forward * 0.98, player.move_strafe * 0.98);
+    }
     let forward_pressed = has_forward_impulse(input);
     // 26.3 leaves a passenger where its vehicle has it.
     let protocol = crate::version::session_protocol();
@@ -178,7 +182,7 @@ pub fn tick(
         player.velocity.y -= f64::from(LIQUID_JUMP_ACCELERATION);
     }
 
-    if player.flying {
+    if player.flying && !player.sees_through_other {
         let mut input_ya = 0.0f32;
         if input.performing_action(input::Action::Sneak) {
             input_ya -= 1.0;
@@ -197,7 +201,7 @@ pub fn tick(
 
     // `Player.isImmobile` (asleep) zeroes locomotion and jump input; travel
     // still runs.
-    let mut jump_held = raw_jump_held;
+    let mut jump_held = raw_jump_held && !player.sees_through_other;
     apply_living_immobility(player, &mut forward, &mut strafe, &mut jump_held);
 
     // Vanilla `LivingEntity.aiStep`: swim upward when submerged past the jump
@@ -2964,6 +2968,34 @@ mod tests {
         let (left, forward) = square_movement(left * INPUT_DAMPING, forward * INPUT_DAMPING);
         assert_eq!(left.to_bits(), 0x00000000);
         assert_eq!(forward.to_bits(), 0x3f7ae148);
+    }
+
+    #[test]
+    fn a_spectator_inside_a_mob_stays_where_they_are() {
+        let chunks = ChunkStore::new(2);
+        let block_entity_anim = BlockEntityAnimStore::default();
+        let mut input = InputState::released();
+        input.set_key_pressed_for_test(KeyCode::KeyW, true);
+        input.set_key_pressed_for_test(KeyCode::Space, true);
+        let moved = |sees_through_other| {
+            let mut player = LocalPlayer::new();
+            player.position = dvec3(0.0, 80.0, 0.0).into();
+            (player.game_mode, player.flying) = (3, true);
+            player.sees_through_other = sees_through_other;
+            tick(
+                &mut player,
+                &input,
+                test_world(&chunks, &block_entity_anim),
+                &BlockTags::default(),
+                1.0,
+                false,
+                None,
+            );
+            DVec3::from(player.position) - dvec3(0.0, 80.0, 0.0)
+        };
+        assert_eq!(moved(true), DVec3::ZERO);
+        let free = moved(false);
+        assert!(free.y > 0.0 && free.z > 0.0, "{free}");
     }
 
     #[test]

@@ -5017,6 +5017,7 @@ impl AppCore {
             can_sprint: game.vehicle_can_sprint(),
         });
         let solid = solid_entities(game);
+        game.player.sees_through_other = game.camera_entity.is_some();
         movement::tick(
             &mut game.player,
             input,

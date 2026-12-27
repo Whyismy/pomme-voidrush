@@ -2797,7 +2797,8 @@ pub fn update_game(
             gfx.renderer.tick_texture_animations();
         }
     }
-    for _ in 0..ticks {
+    #[cfg_attr(not(feature = "test-harness"), allow(unused_labels))]
+    'ticks: for _ in 0..ticks {
         #[cfg(feature = "test-harness")]
         if crate::harness::trace::plays() {
             // However few frames are drawn, a scenario hears the server
@@ -2809,7 +2810,11 @@ pub fn update_game(
                 {
                     return GameUpdateResult::Disconnected { reason };
                 }
-                if crate::harness::trace::before_tick(core, gfx, connection, game) {
+                let ready = crate::harness::trace::before_tick(core, gfx, connection, game);
+                if crate::harness::trace::wants_frame() {
+                    break 'ticks;
+                }
+                if ready {
                     break;
                 }
             }
@@ -2820,6 +2825,16 @@ pub fn update_game(
             game.close_container();
         }
         if game.close_for_portal(connection) || is_dead {
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
+        // `Gui.tick`: the bed chat follows the sleeping state, before the keys
+        // held are asked for.
+        if !game.player.is_sleeping() && game.chat.on_player_woke_up(&game.commands) {
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
+        if game.player.is_sleeping() && game.input_live() {
+            game.refresh_known();
+            game.chat.open_in_bed(&game.commands);
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
         game.tell_left_menu(connection);
@@ -3114,15 +3129,6 @@ pub fn update_game(
         core.send_stop_sleeping(connection, game);
     }
 
-    // Vanilla `Gui.tick`: the bed chat follows the sleeping state.
-    if !game.player.is_sleeping() && game.chat.on_player_woke_up(&game.commands) {
-        core.apply_cursor_grab(&gfx.window, Some(game));
-    }
-    if game.player.is_sleeping() && game.input_live() {
-        game.refresh_known();
-        game.chat.open_in_bed(&game.commands);
-        core.apply_cursor_grab(&gfx.window, Some(game));
-    }
     // TODO: remaining vanilla keybinds with no backing feature yet:
     // L advancements, P social interactions, O friends overlay (in-game),
     // G quick actions, C/X creative saved hotbars, spectator hotbar select.

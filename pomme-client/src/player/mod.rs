@@ -323,6 +323,9 @@ pub struct LocalPlayer {
     /// Vanilla `zza`/`xxa`: the move input the last `aiStep` travelled with.
     pub move_forward: f32,
     pub move_strafe: f32,
+    /// Not vanilla `isControlledCamera`: a spectator looks through a mob's
+    /// eyes, and the keys don't move them.
+    pub sees_through_other: bool,
     pub sprint_toggle_timer: u32,
     /// Last tick's input, as `LocalPlayer.aiStep` samples it.
     pub was_forward_pressed: bool,
@@ -485,6 +488,7 @@ impl LocalPlayer {
             piston_deltas_tick: 0,
             move_forward: 0.0,
             move_strafe: 0.0,
+            sees_through_other: false,
             sprint_toggle_timer: 0,
             was_forward_pressed: false,
             was_shift_pressed: false,

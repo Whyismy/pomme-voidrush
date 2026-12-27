@@ -42,6 +42,14 @@ thread_local! {
     /// The keys and buttons held down, as `key right` and `mouse right`.
     static HELD: std::cell::RefCell<std::collections::BTreeSet<String>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// Whether something was done that a screen hears of in the next frame.
+    static WANTS_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the client has to draw a frame before it ticks again: what is
+/// typed goes to a screen there, and vanilla hands it over at once.
+pub fn wants_frame() -> bool {
+    WANTS_FRAME.take()
 }
 
 /// Plays `trace` from the next client tick on.
@@ -515,6 +523,10 @@ pub(super) fn act(
     {
         return Ok(());
     }
+    WANTS_FRAME.set(matches!(
+        words[..],
+        ["type" | "press", ..] | ["key", "chat" | "command" | "inventory", _]
+    ));
     match words[..] {
         // The key opens and closes the screen between frames, not in a tick.
         ["key", "inventory", state] => {
