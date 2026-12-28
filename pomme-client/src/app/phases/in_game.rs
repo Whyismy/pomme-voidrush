@@ -203,6 +203,11 @@ pub struct GameState {
     /// Vanilla `ClientPacketListener.levelLoadTracker`: present from login or
     /// respawn until the level is ready and `player_loaded` has been sent.
     pub level_load: Option<LevelLoadTracker>,
+    /// Where the last frame was drawn from (vanilla `mainCamera`, which only
+    /// the frames move).
+    pub drawn_camera: glam::DVec3,
+    /// A respawn kept the level, which may have left columns behind.
+    pub level_kept: bool,
     /// Vanilla `ClientPacketListener.clientLoaded`. While false, the local
     /// player doesn't tick and sends no movement.
     pub client_loaded: bool,
@@ -516,6 +521,9 @@ pub struct GameState {
     /// any geometry, uploaded — vanilla's "not `UNCOMPILED`", where an empty
     /// mesh counts too. The level load gate waits on the camera's bit.
     pub compiled: HashMap<ChunkPos, u32>,
+    /// When each of them first was (`RenderSection.uploadedTime`), those
+    /// meshed together as one bitmask.
+    pub compiled_at: HashMap<ChunkPos, Vec<(u32, std::time::Instant)>>,
     /// Highest upload epoch each `section_vis` entry was set from; mirrors the
     /// buffer's per-section geometry gate so a stale bulk can't re-stale an
     /// edited section's visibility.
@@ -646,6 +654,8 @@ impl GameState {
             silent_entities: HashSet::new(),
             position_set: false,
             level_load: None,
+            drawn_camera: glam::DVec3::ZERO,
+            level_kept: false,
             client_loaded: false,
             options_from_game: false,
             last_render_distance: render_distance,
@@ -833,6 +843,7 @@ impl GameState {
             in_view_masks: HashMap::new(),
             section_vis: HashMap::new(),
             compiled: HashMap::new(),
+            compiled_at: HashMap::new(),
             section_vis_epoch: HashMap::new(),
             mesh_gate: MeshGate::default(),
             vis_valid: false,
@@ -1788,7 +1799,14 @@ impl GameState {
     /// `camera_block` may only have compiled once its column's whole 3x3
     /// neighbourhood was loaded and lit, and it must have a mesh — an empty one
     /// counts, as vanilla's empty `CompiledSectionMesh` does.
-    pub fn camera_section_ready(&self, camera_block: glam::IVec3) -> bool {
+    /// It has to have faded in as well, and one the player `started` this load
+    /// with waits for no neighbours any more.
+    pub fn camera_section_ready(
+        &self,
+        camera_block: glam::IVec3,
+        started: std::time::Instant,
+    ) -> bool {
+        let fade = crate::app::level_load::section_fade(crate::version::session_protocol());
         let column = ChunkPos::new(camera_block.x >> 4, camera_block.z >> 4);
         let neighbourhood_lit = crate::world::chunk::column_neighborhood(column).all(|p| {
             self.chunk_store.get_chunk(&p).is_some()
@@ -1799,7 +1817,14 @@ impl GameState {
             .compiled
             .get(&column)
             .is_some_and(|mask| mask & section_bit(section) != 0);
-        neighbourhood_lit && compiled
+        let since = self.compiled_at.get(&column).and_then(|meshed| {
+            meshed
+                .iter()
+                .find(|(mask, _)| mask & section_bit(section) != 0)
+                .map(|(_, at)| *at)
+        });
+        compiled
+            && since.is_some_and(|at| at.elapsed() >= fade && (neighbourhood_lit || at < started))
     }
 
     /// Vanilla `ClientPacketListener.handleLogin`/`handleRespawn`: clear the
@@ -1838,6 +1863,11 @@ impl GameState {
         let meshed = section_bits(mesh.replaced.clone());
         self.mesh_columns.meshed(pos, mesh.content_gen, meshed);
         *self.compiled.entry(pos).or_default() |= meshed;
+        let known = self.compiled_at.entry(pos).or_default();
+        let first = known.iter().fold(meshed, |first, (mask, _)| first & !mask);
+        if first != 0 {
+            known.push((first, std::time::Instant::now()));
+        }
     }
 
     /// Sections dropped on pool exhaustion were retired from the buffer; mark
@@ -2914,7 +2944,7 @@ pub fn update_game(
         // tick (and so the level load tracker) before the level's entities,
         // i.e. before the local player moves or sends anything.
         core.tell_carried_item(connection, game);
-        AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+        AppCore::tick_level_load(connection, game);
         if was_between_levels && !game.between_levels() {
             // `LevelLoadingScreen.onClose`.
             core.apply_cursor_grab(&gfx.window, Some(game));
@@ -6533,6 +6563,7 @@ pub fn update_game(
     gfx.renderer.set_screen_fire(
         game.player.on_fire && !crate::player::is_spectator(game.player.game_mode),
     );
+    game.level_drawn(gfx.renderer.camera_render_position());
     let render_start = Instant::now();
     gfx.renderer.set_lightning(
         game.lightning

@@ -93,7 +93,7 @@ pub(super) fn login_events(
     registry_holder: &RegistryHolder,
     event_tx: &Sender<NetworkEvent>,
 ) {
-    spawn_events(&login.spawn, registry_holder, event_tx);
+    spawn_events(&login.spawn, false, registry_holder, event_tx);
     send_ordered(
         event_tx,
         NetworkEvent::ServerViewDistance {
@@ -149,7 +149,7 @@ fn handle(
                     keep_attribute_modifiers: data_to_keep & 1 != 0,
                 },
             );
-            spawn_events(&spawn, registry_holder, event_tx);
+            spawn_events(&spawn, true, registry_holder, event_tx);
             // Vanilla recreates the player on respawn; the server re-sends any
             // effects kept across it.
             send_ordered(event_tx, NetworkEvent::ClearMobEffects);
@@ -348,6 +348,7 @@ fn handle(
 /// What login and respawn share: the dimension and the game modes.
 fn spawn_events(
     spawn: &SpawnInfo,
+    respawn: bool,
     registry_holder: &RegistryHolder,
     event_tx: &Sender<NetworkEvent>,
 ) {
@@ -357,10 +358,11 @@ fn spawn_events(
         .get_index(spawn.dimension_type as usize)
     {
         Some((_, dim)) => {
-            send_ordered(
-                event_tx,
-                dimension_info(dim, &spawn.dimension, spawn.is_flat, registry_holder),
-            );
+            let mut info = dimension_info(dim, &spawn.dimension, spawn.is_flat, registry_holder);
+            if let NetworkEvent::DimensionInfo(info) = &mut info {
+                info.respawn_in = respawn.then(|| spawn.dimension.clone());
+            }
+            send_ordered(event_tx, info);
         }
         None => tracing::error!("Unknown dimension_type {}", spawn.dimension_type),
     }
@@ -420,6 +422,7 @@ fn dimension_info(
     let has_weather =
         has_skylight && !flag("has_ceiling").unwrap_or(false) && dimension != "minecraft:the_end";
     NetworkEvent::DimensionInfo(DimensionInfo {
+        respawn_in: None,
         height: dim.height,
         min_y: dim.min_y,
         has_skylight,
@@ -532,6 +535,35 @@ mod tests {
             panic!("expected TimeUpdate");
         };
         assert_eq!(clocks, [(OLD_DAY_CLOCK.to_owned(), state)]);
+    }
+
+    #[test]
+    fn only_a_respawn_says_the_level_may_stay() {
+        let mut registries = RegistryHolder::default();
+        registries
+            .dimension_type
+            .map
+            .insert(Identifier::new("overworld"), dimension(&[]));
+        let spawn = SpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld".into(),
+            seed: 0,
+            game_type: 0,
+            previous_game_type: None,
+            is_debug: false,
+            is_flat: true,
+            last_death: None,
+            portal_cooldown: 0,
+            sea_level: 63,
+        };
+        for (respawn, expected) in [(false, None), (true, Some("minecraft:overworld"))] {
+            let (event_tx, event_rx) = crossbeam_channel::unbounded();
+            spawn_events(&spawn, respawn, &registries, &event_tx);
+            let NetworkEvent::DimensionInfo(info) = event_rx.try_recv().unwrap() else {
+                panic!("the dimension comes first");
+            };
+            assert_eq!(info.respawn_in.as_deref(), expected);
+        }
     }
 
     #[test]

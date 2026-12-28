@@ -1199,9 +1199,9 @@ impl Drop for MeshDispatcher {
         // unblocks with a disconnect error instead of deadlocking the joins.
         let (_tx, rx) = crossbeam_channel::bounded(0);
         drop(std::mem::replace(&mut self.result_rx, rx));
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        // They end by themselves, each after the column it is at. Waiting for
+        // that held up every change of dimension.
+        self.workers.clear();
     }
 }
 

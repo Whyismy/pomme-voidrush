@@ -15,7 +15,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window};
 
 use crate::app::entity_ticks::Turns;
 use crate::app::input::{Action, InputState, STICK_MOVEMENT_THRESHOLD};
-use crate::app::level_load::ReadyInputs;
+use crate::app::level_load::{LevelLoadTracker, ReadyInputs};
 use crate::app::phases::in_game::GameState;
 use crate::app::phases::{ConnectionPhase, Gfx};
 use crate::app::server_packs::{PackDownload, PackRequest, PackWork, ServerPacks};
@@ -531,6 +531,7 @@ impl GameState {
             default_clock,
             flat,
             environment,
+            respawn_in: _,
         } = dim;
         tracing::info!(
             "Dimension: height={height}, min_y={min_y}, skylight={has_skylight}, cardinal_light={cardinal_light:?}"
@@ -549,23 +550,15 @@ impl GameState {
         // The old level's block entities, moving blocks among them.
         self.block_entity_anim = Default::default();
         self.end_portals.clear();
-        self.position_set = false;
-        // Login/respawn recreate vanilla's LocalPlayer, resetting
-        // the XP display sentinel; waypoints persist.
-        self.xp_display_start_tick = i64::MIN;
-        self.riding_vehicle_id = None;
-        self.rider_turn = None;
-        self.interaction.hands_busy = false;
-        self.player.jump_riding_ticks = 0;
-        self.player.jump_riding_scale = 0.0;
-        self.player.reset_hurt_state();
-        self.player.cooldowns.clear();
+        self.level_kept = false;
+        self.become_new_player();
         // The meshes went with the old level, so their bookkeeping
         // has to go too, or the new level's camera section reads as
         // already meshed.
         self.section_vis.clear();
         self.section_vis_epoch.clear();
         self.compiled.clear();
+        self.compiled_at.clear();
         self.clear_visibility();
         self.mesh_dispatcher = mesh_source.create_mesh_dispatcher(
             self.block_registry.owned_render_view(),
@@ -574,6 +567,61 @@ impl GameState {
             cardinal_light,
         );
         self.reset_mesh_columns();
+    }
+
+    /// Vanilla `handleRespawn` in the dimension the player is in already: the
+    /// level stays, and all that is in it.
+    pub fn stay_in_level(&mut self) {
+        self.level_kept = true;
+        self.become_new_player();
+    }
+
+    /// Login and respawn recreate vanilla's `LocalPlayer`, resetting the XP
+    /// display sentinel; waypoints persist.
+    fn become_new_player(&mut self) {
+        self.position_set = false;
+        self.xp_display_start_tick = i64::MIN;
+        self.riding_vehicle_id = None;
+        self.rider_turn = None;
+        self.interaction.hands_busy = false;
+        self.player.jump_riding_ticks = 0;
+        self.player.jump_riding_scale = 0.0;
+        self.player.reset_hurt_state();
+        self.player.cooldowns.clear();
+    }
+
+    /// The loaded columns a respawn far away in the same level left behind:
+    /// the server forgets them without a word, as their player was dead.
+    pub fn take_left_behind(&mut self) -> Vec<crate::position::ChunkPos> {
+        if !std::mem::take(&mut self.level_kept) {
+            return Vec::new();
+        }
+        // 0 is a server that goes as far as was asked for.
+        let view_distance = match self.server_render_distance {
+            0 => self.last_render_distance,
+            distance => distance,
+        };
+        let left = self.chunk_store.out_of_range(view_distance);
+        for pos in &left {
+            self.unload_chunk(*pos);
+        }
+        left
+    }
+
+    /// Vanilla `LevelRenderer.render`, once a frame is drawn from `camera`: the
+    /// level load looks where that was, and since 26.2 whether its section was
+    /// there.
+    pub fn level_drawn(&mut self, camera: glam::DVec3) {
+        self.drawn_camera = camera;
+        let Some(started) = self.level_load.as_ref().map(LevelLoadTracker::started) else {
+            return;
+        };
+        if self.position_set
+            && self.camera_section_ready(camera.floor().as_ivec3(), started)
+            && let Some(tracker) = &mut self.level_load
+        {
+            tracker.section_drawn();
+        }
     }
 
     pub fn load_chunk(
@@ -678,6 +726,7 @@ impl GameState {
             });
         self.forget_mesh_column(pos);
         self.compiled.remove(&pos);
+        self.compiled_at.remove(&pos);
         if let Some(mask) = self.in_view_masks.remove(&pos) {
             let sections = self.chunk_store.section_count() as u32;
             self.mesh_gate.remove(mask, sections);
@@ -2174,8 +2223,12 @@ impl AppCore {
                 }
                 NetworkEvent::BiomeColors { colors } => game.set_biome_climate(colors),
                 NetworkEvent::DimensionInfo(dim) => {
-                    game.enter_dimension(dim, self.menu.render_distance, &*renderer);
-                    renderer.clear_chunk_meshes();
+                    if dim.respawn_in.as_ref() == Some(&game.dimension) {
+                        game.stay_in_level();
+                    } else {
+                        game.enter_dimension(dim, self.menu.render_distance, &*renderer);
+                        renderer.clear_chunk_meshes();
+                    }
                 }
                 NetworkEvent::DimensionName { name } => {
                     if name != game.dimension {
@@ -2201,6 +2254,9 @@ impl AppCore {
                     tracing::debug!("Chunk cache center: [{x}, {z}]");
                     game.chunk_store
                         .set_center(crate::position::ChunkPos::new(x, z));
+                    for left in game.take_left_behind() {
+                        renderer.remove_chunk_mesh(&left);
+                    }
                 }
                 NetworkEvent::Ping { id } => AppCore::send_pong(connection, id),
                 NetworkEvent::PlayerPosition {
@@ -4078,6 +4134,8 @@ impl AppCore {
                     // A respawn hands the maps on to the next level
                     // (`ClientLevel.addMapData`), a login has none.
                     game.maps.clear();
+                    // The camera follows the new player from the origin.
+                    game.drawn_camera = glam::DVec3::ZERO;
                     game.start_level_load();
                     self.input.let_go_of_mouse();
                     // `startWaitingForNewLevel` swaps in the level-loading
@@ -4295,11 +4353,7 @@ impl AppCore {
     /// (`notifyPlayerLoaded`) and drop the tracker. Runs at the start of every
     /// client tick, in the loading phase as well as in game, so a respawn or a
     /// dimension change waits and reports again.
-    pub fn tick_level_load(
-        camera: glam::DVec3,
-        connection: &ConnectionHandle,
-        game: &mut GameState,
-    ) {
+    pub fn tick_level_load(connection: &ConnectionHandle, game: &mut GameState) {
         // A session played back says itself when the level was ready.
         #[cfg(feature = "test-harness")]
         if crate::harness::replay::waits_for_level() {
@@ -4316,8 +4370,9 @@ impl AppCore {
         let min_y = game.chunk_store.min_y();
         let max_y = min_y + game.chunk_store.height() as i32 - 1;
         let outside_build_height = |y: i32| y < min_y || y > max_y;
-        // Vanilla reads `gameRenderer.mainCamera().blockPosition()`.
-        let camera_block = camera.floor().as_ivec3();
+        // Vanilla reads `gameRenderer.mainCamera().blockPosition()`,
+        // which moves with the frames.
+        let camera_block = game.drawn_camera.floor().as_ivec3();
         let player_block = glam::DVec3::from(game.player.position).floor().as_ivec3();
         let (by_player, by_camera) =
             crate::app::level_load::ready_blocks(crate::version::session_protocol());
@@ -4329,22 +4384,24 @@ impl AppCore {
                 camera_outside_build_height: by_camera && outside_build_height(camera_block.y),
                 spectator: crate::player::is_spectator(game.player.game_mode),
                 alive: !game.dead,
-                // Until the server's first position the camera sits at the
+                // Until the server's first position the player sits at the
                 // origin, whose section says nothing about where we spawn.
-                player_section_ready: game.position_set
-                    && game.camera_section_ready(if by_camera {
-                        camera_block
-                    } else {
-                        player_block
-                    }),
+                player_section_ready: if by_camera {
+                    tracker.is_section_drawn()
+                } else {
+                    game.position_set && game.camera_section_ready(player_block, tracker.started())
+                },
             },
         );
 
         if !tracker.is_level_ready(now) {
+            tracker.wait();
             game.level_load = Some(tracker);
             return;
         }
 
+        let (ticks, time) = tracker.waited(now);
+        tracing::info!("Level ready after {ticks} ticks, {} ms", time.as_millis());
         game.client_loaded = true;
         connection
             .packet_tx

@@ -129,6 +129,9 @@ pub struct DimensionInfo {
     pub flat: bool,
     /// The lightmap's and the sky's attribute layers.
     pub environment: Box<crate::world::environment::Environment>,
+    /// The dimension a respawn names: whoever is in it already keeps the
+    /// level (`handleRespawn`).
+    pub respawn_in: Option<String>,
 }
 
 /// The events `next` hands out, those that came [`NetworkEvent::Together`]

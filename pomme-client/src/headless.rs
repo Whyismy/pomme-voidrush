@@ -247,7 +247,8 @@ fn drive(
         if ticking {
             tick_accumulator += pass_secs;
             while tick_accumulator >= TICK_RATE {
-                AppCore::tick_level_load(*game.player.eye_pos(), connection, game);
+                game.level_drawn(*game.player.eye_pos());
+                AppCore::tick_level_load(connection, game);
                 AppCore::send_client_tick_end(connection);
                 tick_accumulator -= TICK_RATE;
             }

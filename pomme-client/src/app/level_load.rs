@@ -14,6 +14,18 @@ use std::time::{Duration, Instant};
 /// long, counted from the login/respawn that started the load.
 const CLIENT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a compiled section stays too faint to let the player in: it counts
+/// as visible from 0.3 on (`LevelRenderer.isSectionCompiledAndVisible`), and
+/// fades in over `chunkSectionFadeInTime`, 0.75 s unless set otherwise. Before
+/// 26.3 a section this near the camera had no fade.
+pub fn section_fade(protocol: i32) -> Duration {
+    if protocol >= 777 {
+        Duration::from_millis(225)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// What `WaitingForPlayerChunk.isReady` reads each tick.
 pub struct ReadyInputs {
     pub player_outside_build_height: bool,
@@ -21,7 +33,8 @@ pub struct ReadyInputs {
     pub spectator: bool,
     pub alive: bool,
     /// Vanilla `playerSectionReady`: the render section at the camera block
-    /// (up to 26.1, the player's) has a compiled, uploaded mesh.
+    /// (up to 26.1, the player's) has a compiled, uploaded mesh, faded in as
+    /// far as [`section_fade`] asks.
     pub player_section_ready: bool,
 }
 
@@ -38,6 +51,8 @@ enum ClientState {
     },
     WaitingForPlayerChunk {
         timeout_after: Instant,
+        /// Vanilla's `playerSectionReady`.
+        section_drawn: bool,
     },
     ClientLevelReady {
         ready_at: Instant,
@@ -47,6 +62,9 @@ enum ClientState {
 pub struct LevelLoadTracker {
     state: ClientState,
     close_delay: Duration,
+    started: Instant,
+    /// Whole ticks waited, for the log.
+    ticks: u32,
 }
 
 impl LevelLoadTracker {
@@ -58,6 +76,8 @@ impl LevelLoadTracker {
                 timeout_after: now + CLIENT_WAIT_TIMEOUT,
             },
             close_delay,
+            started: now,
+            ticks: 0,
         }
     }
 
@@ -65,14 +85,40 @@ impl LevelLoadTracker {
     /// game event. Only the first state reacts.
     pub fn loading_packets_received(&mut self) {
         if let ClientState::WaitingForServer { timeout_after } = self.state {
-            self.state = ClientState::WaitingForPlayerChunk { timeout_after };
+            self.state = ClientState::WaitingForPlayerChunk {
+                timeout_after,
+                section_drawn: false,
+            };
         }
+    }
+
+    /// Vanilla `getPlayerCompiledSectionCallback`, which `LevelRenderer.render`
+    /// runs once a frame has drawn the camera's section.
+    pub fn section_drawn(&mut self) {
+        if let ClientState::WaitingForPlayerChunk { section_drawn, .. } = &mut self.state {
+            *section_drawn = true;
+        }
+    }
+
+    /// Whether [`Self::section_drawn`] has run since the server began.
+    pub fn is_section_drawn(&self) -> bool {
+        matches!(
+            self.state,
+            ClientState::WaitingForPlayerChunk {
+                section_drawn: true,
+                ..
+            }
+        )
+    }
+
+    pub fn started(&self) -> Instant {
+        self.started
     }
 
     /// Vanilla `tickClientLoad`. Only `WaitingForPlayerChunk` advances, so the
     /// 30s timeout doesn't apply until the server has started the level.
     pub fn tick_client_load(&mut self, now: Instant, inputs: &ReadyInputs) {
-        if let ClientState::WaitingForPlayerChunk { timeout_after } = self.state
+        if let ClientState::WaitingForPlayerChunk { timeout_after, .. } = self.state
             && Self::is_ready(now, timeout_after, inputs)
         {
             self.state = ClientState::ClientLevelReady { ready_at: now };
@@ -110,6 +156,16 @@ impl LevelLoadTracker {
             _ => false,
         }
     }
+
+    /// The level isn't ready in this tick.
+    pub fn wait(&mut self) {
+        self.ticks += 1;
+    }
+
+    /// The ticks and the time it took to be ready.
+    pub fn waited(&self, now: Instant) -> (u32, Duration) {
+        (self.ticks, now - self.started)
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +188,13 @@ mod tests {
         assert_eq!(ready_blocks(775), (true, false));
         assert_eq!(ready_blocks(776), (true, true));
         assert_eq!(ready_blocks(777), (false, true));
+    }
+
+    #[test]
+    fn only_26_3_fades_in_the_players_section() {
+        assert_eq!(section_fade(774), Duration::ZERO);
+        assert_eq!(section_fade(776), Duration::ZERO);
+        assert_eq!(section_fade(777), Duration::from_millis(225));
     }
 
     #[test]
@@ -182,6 +245,18 @@ mod tests {
         tracker.loading_packets_received();
         tracker.tick_client_load(late, &inputs(false));
         assert!(tracker.is_level_ready(late));
+    }
+
+    #[test]
+    fn a_section_drawn_counts_once_the_server_began() {
+        let now = Instant::now();
+        let mut tracker = LevelLoadTracker::start_client_load(Duration::ZERO, now);
+        tracker.section_drawn();
+        assert!(!tracker.is_section_drawn());
+        tracker.loading_packets_received();
+        assert!(!tracker.is_section_drawn());
+        tracker.section_drawn();
+        assert!(tracker.is_section_drawn());
     }
 
     #[test]

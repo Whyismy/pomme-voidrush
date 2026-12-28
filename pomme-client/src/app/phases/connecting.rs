@@ -76,7 +76,7 @@ pub fn update_connecting(
             core.tick_accumulator += dt;
             while core.tick_accumulator >= TICK_RATE {
                 core.tell_carried_item(connection, game);
-                AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+                AppCore::tick_level_load(connection, game);
                 if game.client_loaded {
                     // Vanilla closes `LevelLoadingScreen` on the same tick that
                     // sends `player_loaded`, and the local player then ticks
@@ -93,6 +93,7 @@ pub fn update_connecting(
         }
     }
 
+    game.level_drawn(gfx.renderer.camera_render_position());
     let status_text = match connect_phase {
         ConnectionPhase::StartingWorld | ConnectionPhase::Loading => "Loading terrain...",
         ConnectionPhase::Connecting => "Connecting to the server...",

@@ -533,6 +533,16 @@ impl ChunkStore {
         self.light_data.keys().map(|&(x, z)| ChunkPos::new(x, z))
     }
 
+    /// The loaded columns vanilla's cache would answer for no more, were it as
+    /// large as the server's view distance makes it (`calculateStorageRange`).
+    pub fn out_of_range(&self, view_distance: u32) -> Vec<ChunkPos> {
+        let radius = view_distance.max(2) + 3;
+        let center = self.grid.view_center;
+        self.loaded_positions()
+            .filter(|pos| pos.x.abs_diff(center.x) > radius || pos.z.abs_diff(center.z) > radius)
+            .collect()
+    }
+
     /// Loads a chunk packet's column; `biomes` is the biome registry's size.
     pub fn load_chunk(
         &mut self,
@@ -792,6 +802,24 @@ mod tests {
         // At or above the column's top section is open sky.
         assert_eq!(light.get_sky_light(3, 48, 3), 15);
         assert_eq!(light.get_block_light(3, 5, 3), 0);
+    }
+
+    #[test]
+    fn columns_far_from_a_new_centre_are_out_of_range() {
+        let mut store = ChunkStore::new_with_dimension(4, 384, -64);
+        let (near, far) = (ChunkPos::new(13, 0), ChunkPos::new(12, 0));
+        for pos in [near, far] {
+            let light = ChunkLightData {
+                sky_sections: Vec::new(),
+                block_sections: Vec::new(),
+                min_y: -64,
+                has_sky: true,
+                sky_top_section: None,
+            };
+            store.light_data.insert((pos.x, pos.z), light.into());
+        }
+        store.set_center(ChunkPos::new(20, 0));
+        assert_eq!(store.out_of_range(4), [far]);
     }
 
     #[test]
