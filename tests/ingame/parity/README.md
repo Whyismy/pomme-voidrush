@@ -33,7 +33,7 @@ each starts from the world the one before it left.
 A script's `key` and `mouse` hold down and let go of what the player has bound,
 `chat`, `command` and `inventory` among them; `turn` is the mouse. In a chat
 or a screen, `type` writes a text (`_` for a space) and `press` presses a key
-such as `tab` or `escape`.
+such as `tab` or `escape`. `resize` gives the window a new size.
 
 Vanilla's recorder runs its server in step with the client. The one pomme joins
 runs freely, so what a command does (a teleport, an effect, a block change)

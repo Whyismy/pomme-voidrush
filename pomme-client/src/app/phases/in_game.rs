@@ -2128,6 +2128,22 @@ enum ResultKind {
     ChunkLoad,
 }
 
+/// Sends what the chat has to say to the server.
+fn send_from_chat(core: &mut AppCore, connection: &ConnectionHandle, game: &mut GameState) {
+    for outgoing in game.chat.take_outgoing() {
+        match outgoing {
+            ChatOutgoing::Input(text) => core.send_chat_message(connection, game, text),
+            ChatOutgoing::Completion { id, command } => {
+                let id = id as u32;
+                let request = ServerboundCommandSuggestion { id, command };
+                connection
+                    .packet_tx
+                    .send(ServerboundGamePacket::CommandSuggestion(request));
+            }
+        }
+    }
+}
+
 fn handle_chat_ui_action(
     action: ChatUiAction,
     core: &mut AppCore,
@@ -3311,18 +3327,7 @@ pub fn update_game(
                 .handle_scroll(core.input.cursor_pos(), scroll, shift);
         }
     }
-    for outgoing in game.chat.take_outgoing() {
-        match outgoing {
-            ChatOutgoing::Input(text) => core.send_chat_message(connection, game, text),
-            ChatOutgoing::Completion { id, command } => {
-                let id = id as u32;
-                let request = ServerboundCommandSuggestion { id, command };
-                connection
-                    .packet_tx
-                    .send(ServerboundGamePacket::CommandSuggestion(request));
-            }
-        }
-    }
+    send_from_chat(core, connection, game);
 
     // Chat counts as text capture too, so digits/E/Q/F type instead of acting
     // as game keys (vanilla suppresses KeyMappings while any screen is open).
@@ -5058,6 +5063,8 @@ pub fn update_game(
         if let Some(action) = chat_action {
             handle_chat_ui_action(action, core, connection, game);
         }
+        // A click or a new window size asks at once, before the next tick.
+        send_from_chat(core, connection, game);
         // `Hud.extractChat` comes before the screen: a closed chat and the
         // titles go under whatever screens were built.
         if chat_is_hud && screens_end > hud_end {

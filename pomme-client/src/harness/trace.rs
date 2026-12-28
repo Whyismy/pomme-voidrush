@@ -354,7 +354,10 @@ impl Trace {
                 }
                 Line::Act(_, words) => {
                     act(core, gfx, connection, game, &words)?;
-                    self.asks |= matches!(words[0].as_str(), "key" | "mouse" | "type" | "press");
+                    self.asks |= matches!(
+                        words[0].as_str(),
+                        "key" | "mouse" | "type" | "press" | "resize"
+                    );
                 }
                 Line::End(_) => {
                     connection.packet_tx.trace(false);
@@ -525,7 +528,7 @@ pub(super) fn act(
         return Ok(());
     }
     WANTS_FRAME.set(match words[..] {
-        ["type" | "press", ..] | ["key", "chat" | "command" | "inventory", _] => true,
+        ["type" | "press" | "resize", ..] | ["key", "chat" | "command" | "inventory", _] => true,
         ["key" | "mouse", ..] => game.menu_is_up(),
         _ => false,
     });
@@ -587,6 +590,13 @@ pub(super) fn act(
             let code = SCREEN_KEYS.iter().find(|(id, _)| *id == name);
             let (_, code) = code.ok_or_else(|| format!("no key {name}"))?;
             core.input.harness_type(Some(*code), None);
+            Ok(())
+        }
+        ["resize", width, height] => {
+            let parse = |s: &str| s.parse::<u32>().map_err(|e| e.to_string());
+            let size = winit::dpi::PhysicalSize::new(parse(width)?, parse(height)?);
+            let _ = gfx.window.request_inner_size(size);
+            gfx.renderer.resize(size);
             Ok(())
         }
         ["mouse", button, state] => {
