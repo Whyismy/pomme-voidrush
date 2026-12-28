@@ -3,7 +3,8 @@
 oracle.py VERSION packets                 vanilla reads all the client sends
 oracle.py VERSION RECORDING [CASES SEED]  vanilla is played, for the client's
                                           tests to do the same; a RECORDING is
-                                          menus, screens, creative or commands
+                                          menus, screens, creative, commands
+                                          or chat
 oracle.py samples                         cuts what those tests come with from
                                           the recordings
 oracle.py hashes                          and what the hashes of components are
@@ -32,6 +33,7 @@ RECORDERS = {
     "screens": "ScreenOracle",
     "creative": "CreativeOracle",
     "commands": "SuggestOracle",
+    "chat": "ChatOracle",
 }
 
 
@@ -251,10 +253,17 @@ def cut_commands(version):
     write_sample("typed-commands", version, head, "knows", parts[:40])
 
 
+def cut_chat(version):
+    head, parts = split(version, "chat", "login")
+    write_sample("signed-chat", version, head, "login", parts[:12])
+
+
 def samples():
     for version in SAMPLED:
         cut_menus(version)
         cut_commands(version)
+    for version in PROTOCOLS:
+        cut_chat(version)
 
 
 def registry_names(version):

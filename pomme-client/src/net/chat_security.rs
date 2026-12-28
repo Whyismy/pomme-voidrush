@@ -432,8 +432,12 @@ impl ChatSender {
         {
             return None;
         }
+        Some(self.start_session(key_pair, Uuid::new_v4()))
+    }
+
+    fn start_session(&mut self, key_pair: Arc<ProfileKeyPair>, session_id: Uuid) -> Vec<u8> {
         let session = LocalChatSession {
-            session_id: Uuid::new_v4(),
+            session_id,
             key_pair,
             message_index: 0,
         };
@@ -444,7 +448,7 @@ impl ChatSender {
             &session.key_pair.key_signature,
         );
         self.session = Some(session);
-        Some(frame)
+        frame
     }
 
     /// Vanilla `markMessageAsProcessed` / `ignorePending`; returns a standalone
@@ -470,8 +474,15 @@ impl ChatSender {
 
     /// Vanilla `sendChat` / `sendCommand`: one frame for typed chat input.
     pub fn encode_input(&mut self, input: &ChatInput) -> Result<Vec<u8>, String> {
-        let timestamp = now_ms();
-        let salt = rand::random::<i64>();
+        self.encode_input_at(input, now_ms(), rand::random())
+    }
+
+    fn encode_input_at(
+        &mut self,
+        input: &ChatInput,
+        timestamp: u64,
+        salt: i64,
+    ) -> Result<Vec<u8>, String> {
         let Some(command) = input.text.strip_prefix('/') else {
             if input.text.encode_utf16().count() > MAX_CHAT_LENGTH {
                 return Err("chat message exceeds 256 UTF-16 code units".into());
@@ -719,6 +730,9 @@ fn decode_rsa_public_key_pem(pem: &str) -> Result<RsaPublicKey, String> {
     RsaPublicKey::from_public_key_der(&der)
         .map_err(|e| format!("invalid services RSA public key: {e}"))
 }
+
+#[cfg(test)]
+mod corpus;
 
 #[cfg(test)]
 mod tests {
