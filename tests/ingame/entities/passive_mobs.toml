@@ -2,6 +2,9 @@
 # and sulfur cubes (adult and baby), at rest from above. The snow golem is
 # sheared, since its carved pumpkin isn't drawn yet.
 
+# Sulfur cubes came with 26.2.
+min_version = "26.2"
+
 [[step]]
 wait_ms = 2000
 

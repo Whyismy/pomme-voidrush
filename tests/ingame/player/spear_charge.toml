@@ -29,12 +29,13 @@ chat = "/tp @s 460.5 -60 460.5 0 75"
 wait_ms = 1500
 
 [[step]]
-chat = "/setblock 460 -61 461 minecraft:dirt"
+chat = "/setblock 460 -61 461 minecraft:coarse_dirt"
 
 [[step]]
-expect = { block = "dirt", at = [460, -61, 461] }
+expect = { block = "coarse_dirt", at = [460, -61, 461] }
 
-# Holding attack never mines with it: dirt would go in 750 ms.
+# Holding attack never mines with it: coarse dirt, which no grass spreads to,
+# would go in 750 ms.
 [[step]]
 mouse_down = "left"
 
@@ -45,7 +46,7 @@ wait_ms = 2500
 mouse_up = "left"
 
 [[step]]
-expect = { block = "dirt", at = [460, -61, 461] }
+expect = { block = "coarse_dirt", at = [460, -61, 461] }
 
 [[step]]
 chat = "/tp @s 460.5 -60 460.5 0 10"
