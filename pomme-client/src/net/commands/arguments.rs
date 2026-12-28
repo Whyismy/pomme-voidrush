@@ -726,7 +726,7 @@ pub(super) fn criteria(words: &Words) -> impl Iterator<Item = String> {
 
 /// The names of an entity's slots, each with whether it is a single one's.
 pub(super) fn slots(protocol: i32) -> impl Iterator<Item = (String, bool)> {
-    let mob = if protocol >= 776 {
+    let mob = if protocol >= 775 {
         "mob.inventory"
     } else {
         "villager"
