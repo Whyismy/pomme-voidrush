@@ -1,6 +1,6 @@
 mod account;
 mod bedrock_screen;
-mod credits;
+pub mod credits;
 mod friends_screen;
 pub(crate) mod helpers;
 mod main_screen;
@@ -765,6 +765,8 @@ pub struct MainMenu {
     /// mask latched from presses and releases the way `WinScreen` latches its.
     credits_scroll: f32,
     credits_keys: u8,
+    /// What the credits roll shows when it is the End's.
+    end_roll: Option<credits::EndRoll>,
     last_click_index: Option<usize>,
     pub gui_scale_setting: u32,
     pub render_distance: u32,
@@ -936,6 +938,7 @@ impl MainMenu {
             last_click_time: Instant::now(),
             created: Instant::now(),
             credits_scroll: 0.0,
+            end_roll: None,
             credits_keys: 0,
             last_click_index: None,
             gui_scale_setting: settings.gui_scale,

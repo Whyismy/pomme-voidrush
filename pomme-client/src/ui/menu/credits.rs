@@ -1,11 +1,14 @@
 //! Credits & Attribution page and the scrolling credits roll, ported from
-//! vanilla `CreditsAndAttributionScreen` and `WinScreen` (`poem = false`).
+//! vanilla `CreditsAndAttributionScreen` and `WinScreen`, which also rolls
+//! the End Poem (`poem = true`) for whoever leaves the End the first time.
 
 use std::sync::OnceLock;
 
 use serde::Deserialize;
 
 use super::*;
+use crate::assets::{AssetIndex, resolve_asset_path};
+use crate::ui::text::{TextSpan, font_spans};
 
 /// Mojang's attribution page; pomme ships vanilla assets, so this stays theirs.
 const ATTRIBUTION_URL: &str = "https://aka.ms/MinecraftJavaAttribution";
@@ -19,6 +22,11 @@ const SECTION_HEADING: &str = "============";
 /// `WinScreen` line pitch and scroll speeds, for `poem = false`.
 const LINE_H: f32 = 12.0;
 const SCROLL_SPEED: f32 = 0.75;
+/// Its speed with the poem, and the poem's line width.
+const POEM_SCROLL_SPEED: f32 = 0.5;
+const POEM_WIDTH: f32 = 256.0;
+/// `WinScreen.OBFUSCATE_TOKEN`, where the poem has garbled letters.
+const OBFUSCATE_TOKEN: &str = "\u{a7}f\u{a7}k\u{a7}a\u{a7}b";
 const SPEEDUP_FACTOR: f32 = 5.0;
 const SPEEDUP_FACTOR_FAST: f32 = 15.0;
 const CREDITS_KEY_CTRL: u8 = CREDITS_KEY_CTRL_L | CREDITS_KEY_CTRL_R;
@@ -79,6 +87,68 @@ impl Line {
     fn blank() -> Self {
         Self::new("", false, WHITE)
     }
+}
+
+/// The End Poem's roll, from the player's own copy of the game.
+#[derive(Default)]
+pub struct EndRoll {
+    poem: String,
+    epilogue: String,
+    /// The poem, the credits and the epilogue, once laid out.
+    lines: Vec<PoemLine>,
+}
+
+/// A line of the poem's roll and whether it is centered.
+type PoemLine = (Vec<TextSpan>, bool);
+
+impl EndRoll {
+    pub fn load(jar_assets_dir: &Path, asset_index: &Option<AssetIndex>, username: &str) -> Self {
+        let read = |name: &str| {
+            let path = resolve_asset_path(jar_assets_dir, asset_index, name);
+            std::fs::read_to_string(&path)
+                .inspect_err(|e| tracing::error!("couldn't load credits from {name}: {e}"))
+                .unwrap_or_default()
+                .replace("PLAYERNAME", username)
+        };
+        Self {
+            poem: read("minecraft/texts/end.txt"),
+            epilogue: read("minecraft/texts/postcredits.txt"),
+            lines: Vec::new(),
+        }
+    }
+
+    fn lay_out(&mut self, text_width_fn: common::TextWidthFn) {
+        self.lines = poem_lines(&self.poem, text_width_fn);
+        self.lines.extend(credits().iter().map(|line| {
+            let spans = vec![TextSpan::new(line.text.clone(), line.color)];
+            (spans, line.centered)
+        }));
+        self.lines.extend(poem_lines(&self.epilogue, text_width_fn));
+    }
+}
+
+/// `WinScreen.addPoemFile`: each line wrapped with an empty one after it, and
+/// eight more at the end.
+fn poem_lines(text: &str, text_width_fn: common::TextWidthFn) -> Vec<PoemLine> {
+    let width = |spans: &[TextSpan]| {
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        text_width_fn(&text, common::FONT_SIZE)
+    };
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut line = line.to_owned();
+        while line.contains(OBFUSCATE_TOKEN) {
+            let garbled = &"XXXXXXXX"[..fastrand::usize(3..7)];
+            let garbled = format!("\u{a7}f\u{a7}k{garbled}");
+            line = line.replacen(OBFUSCATE_TOKEN, &garbled, 1);
+        }
+        let spans = [TextSpan::new(line, WHITE)];
+        let wrapped = crate::ui::chat::wrap_spans(&font_spans(&spans), POEM_WIDTH, &width);
+        lines.extend(wrapped.into_iter().map(|spans| (spans, false)));
+        lines.push((Vec::new(), false));
+    }
+    lines.extend(std::iter::repeat_n((Vec::new(), false), 8));
+    lines
 }
 
 /// `WinScreen` skips anything scrolled past the top or not yet risen into view.
@@ -142,12 +212,12 @@ fn latch_keys(state: &mut u8, down: u8, pressed: u8) -> u8 {
 
 /// `WinScreen.calculateScrollSpeed`, without its direction term; the control
 /// keys count only while Space is down.
-fn scroll_speed(keys: u8) -> f32 {
+fn scroll_speed(unmodified: f32, keys: u8) -> f32 {
     if keys & CREDITS_KEY_SPACE == 0 {
-        return SCROLL_SPEED;
+        return unmodified;
     }
     let modifiers = (keys & CREDITS_KEY_CTRL).count_ones() as f32;
-    SCROLL_SPEED * (SPEEDUP_FACTOR + modifiers * SPEEDUP_FACTOR_FAST)
+    unmodified * (SPEEDUP_FACTOR + modifiers * SPEEDUP_FACTOR_FAST)
 }
 
 impl MainMenu {
@@ -236,17 +306,35 @@ impl MainMenu {
         }
     }
 
+    /// `WinScreen` with `poem = true`, over the game: the poem, then the
+    /// credits. [`Self::take_end_roll_over`] says when it is done.
+    pub fn open_end_roll(&mut self, roll: EndRoll, key_bindings: &KeyBindings) {
+        self.open_credits_roll(key_bindings);
+        self.end_roll = Some(roll);
+    }
+
+    /// Whether the End's roll was up and has ended or been skipped.
+    pub fn take_end_roll_over(&mut self) -> bool {
+        !matches!(self.screen, Screen::CreditsRoll) && self.end_roll.take().is_some()
+    }
+
+    /// Something else took the screen's place, which asks for nothing.
+    pub fn drop_end_roll(&mut self) {
+        self.end_roll = None;
+    }
+
     /// The roll's only entry, so it can clear the key latch the way a fresh
     /// `WinScreen` starts with nothing held.
     fn open_credits_roll(&mut self, key_bindings: &KeyBindings) {
         self.set_screen(Screen::CreditsRoll, key_bindings);
         self.credits_scroll = LOGO_LEAD_IN;
         self.credits_keys = 0;
+        self.end_roll = None;
     }
 
-    /// Vanilla `WinScreen` with `poem = false`: the roll scrolls up from below
+    /// Vanilla `WinScreen`: the roll scrolls up from below
     /// the screen, Up reverses it, Space and Control speed it up, and it
-    /// returns to the credits page once the last line has passed.
+    /// returns to the credits page, or the game, once the last line has passed.
     pub(super) fn build_credits_roll(
         &mut self,
         sw: f32,
@@ -255,9 +343,15 @@ impl MainMenu {
         text_width_fn: common::TextWidthFn,
         key_bindings: &KeyBindings,
     ) -> MainMenuResult {
-        let lines = credits();
-        if input.escape || lines.is_empty() {
-            self.set_screen(Screen::OptionsCredits, key_bindings);
+        if let Some(roll) = self.end_roll.as_mut().filter(|roll| roll.lines.is_empty()) {
+            roll.lay_out(text_width_fn);
+        }
+        let (count, speed, after) = match &self.end_roll {
+            Some(roll) => (roll.lines.len(), POEM_SCROLL_SPEED, Screen::Main),
+            None => (credits().len(), SCROLL_SPEED, Screen::OptionsCredits),
+        };
+        if input.escape || count == 0 {
+            self.set_screen(after, key_bindings);
             return empty_result();
         }
 
@@ -276,13 +370,13 @@ impl MainMenu {
         };
         // Vanilla advances by partial ticks, so scale the delta by 20 tps, and
         // floors the rewind at its own start of 0; ours is the lead-in.
-        let step = input.dt * 20.0 * scroll_speed(keys) * direction;
+        let step = input.dt * 20.0 * scroll_speed(speed, keys) * direction;
         self.credits_scroll = (self.credits_scroll + step).max(LOGO_LEAD_IN);
 
         let sh_units = sh / gs;
-        let total_scroll_length = lines.len() as f32 * LINE_H;
+        let total_scroll_length = count as f32 * LINE_H;
         if self.credits_scroll > total_scroll_length + 2.0 * sh_units + 24.0 {
-            self.set_screen(Screen::OptionsCredits, key_bindings);
+            self.set_screen(after, key_bindings);
             return empty_result();
         }
 
@@ -334,16 +428,31 @@ impl MainMenu {
             });
         }
 
-        for (i, line) in lines.iter().enumerate() {
+        for i in 0..count {
             let y = first_line_y + i as f32 * LINE_H * gs + y_offs;
             // Vanilla parks only the final line at mid-screen, and still culls
             // it on its unparked position, so it leaves once that scrolls out.
-            let draw_y = if i == lines.len() - 1 {
+            let draw_y = if i == count - 1 {
                 y - (y - (sh / 2.0 - LINE_H / 2.0 * gs)).min(0.0)
             } else {
                 y
             };
-            if line.text.is_empty() || !visible(y, (LINE_H + 8.0) * gs, sh) {
+            if !visible(y, (LINE_H + 8.0) * gs, sh) {
+                continue;
+            }
+            if let Some(roll) = &self.end_roll {
+                let (spans, centered) = &roll.lines[i];
+                elements.push(MenuElement::TextSpans {
+                    x: if *centered { cx } else { left_x },
+                    y: draw_y,
+                    spans: spans.clone(),
+                    scale: fs,
+                    centered: *centered,
+                });
+                continue;
+            }
+            let line = &credits()[i];
+            if line.text.is_empty() {
                 continue;
             }
             elements.push(MenuElement::Text {
@@ -400,6 +509,21 @@ mod tests {
     }
 
     #[test]
+    fn poem_lines_are_wrapped_and_spaced() {
+        let width = |text: &str, _: f32| text.chars().count() as f32 * 6.0;
+        let long = "word ".repeat(10);
+        let text = format!("\u{a7}3Hi {OBFUSCATE_TOKEN}!\n{long}");
+        let lines = poem_lines(&text, &width);
+        // One line, then two of the wrapped one, each paragraph with its gap.
+        assert_eq!(lines.len(), 1 + 1 + 2 + 1 + 8);
+        let first = &lines[0].0;
+        assert_eq!(first[0].text, "Hi ");
+        assert!(first[1].obfuscated && (4..=7).contains(&first[1].text.len()));
+        assert!(lines[1].0.is_empty() && lines[4].0.is_empty());
+        assert!(!lines[2].0.is_empty() && !lines[3].0.is_empty());
+    }
+
+    #[test]
     fn held_key_counts_only_from_its_next_press() {
         // Space activated the button on the previous screen, so the roll opens
         // with it down but unpressed; only its repeat starts the speed-up.
@@ -419,10 +543,19 @@ mod tests {
     #[test]
     fn scroll_speed_matches_calculate_scroll_speed() {
         // `speedupModifiers` is only consulted while `speedupActive`.
-        assert_eq!(scroll_speed(0), 0.75);
-        assert_eq!(scroll_speed(CREDITS_KEY_UP | CREDITS_KEY_CTRL), 0.75);
-        assert_eq!(scroll_speed(CREDITS_KEY_SPACE), 3.75);
-        assert_eq!(scroll_speed(CREDITS_KEY_SPACE | CREDITS_KEY_CTRL_L), 15.0);
-        assert_eq!(scroll_speed(CREDITS_KEY_SPACE | CREDITS_KEY_CTRL), 26.25);
+        assert_eq!(scroll_speed(SCROLL_SPEED, 0), 0.75);
+        assert_eq!(
+            scroll_speed(SCROLL_SPEED, CREDITS_KEY_UP | CREDITS_KEY_CTRL),
+            0.75
+        );
+        assert_eq!(scroll_speed(SCROLL_SPEED, CREDITS_KEY_SPACE), 3.75);
+        assert_eq!(
+            scroll_speed(SCROLL_SPEED, CREDITS_KEY_SPACE | CREDITS_KEY_CTRL_L),
+            15.0
+        );
+        assert_eq!(
+            scroll_speed(SCROLL_SPEED, CREDITS_KEY_SPACE | CREDITS_KEY_CTRL),
+            26.25
+        );
     }
 }

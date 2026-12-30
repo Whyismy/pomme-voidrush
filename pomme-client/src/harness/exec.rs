@@ -79,7 +79,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         Command::Hud => to_value(protocol::hud(game)),
         Command::Sounds => to_value(&game.recent_sounds),
         Command::Block { at } => Ok(json!(protocol::block(game, *at))),
-        Command::Press(press) => press_key(core, press),
+        Command::Press(press) => press_key(core, press, game.options_from_game),
         Command::Bind(bind) => bind_keys(core, bind),
         Command::Option(options) => set_options(core, options),
         Command::ResourcePack { url, sha1 } => {
@@ -230,7 +230,7 @@ fn input_key(id: &str) -> Result<InputKey, String> {
 }
 
 /// A binding's default key, or a physical key, through the real key path.
-fn press_key(core: &mut AppCore, press: &protocol::Press) -> Result<Value, String> {
+fn press_key(core: &mut AppCore, press: &protocol::Press, on_menu: bool) -> Result<Value, String> {
     let code = match (&press.action, &press.key) {
         (Some(id), None) => action(id)?
             .default_key()
@@ -243,6 +243,8 @@ fn press_key(core: &mut AppCore, press: &protocol::Press) -> Result<Value, Strin
     };
     match press.hold {
         Some(down) => core.input.hold_key(code, down),
+        // As `App::window_event` sends a key to a menu over the game.
+        None if on_menu => core.input.on_menu_key_press(Some(code), None),
         None => core.input.press_key(code, press.ctrl),
     }
     Ok(Value::Null)

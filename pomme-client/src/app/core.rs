@@ -271,6 +271,10 @@ impl crate::world::piston::PistonLevel for ClientPistonLevel<'_> {
         &mut self.game.block_entity_anim.pistons
     }
 
+    fn is_within_border(&self, pos: crate::position::BlockPos) -> bool {
+        self.game.world_border.bounds(1.0).contains_block(pos)
+    }
+
     fn destroy_effect(&mut self, pos: crate::position::BlockPos, state: azalea_block::BlockState) {
         self.destroyed.push((pos, state));
     }
@@ -1514,6 +1518,7 @@ impl AppCore {
 
     /// The options screen's `removed`, which saves.
     fn close_options(&mut self, game: &mut GameState) {
+        self.menu.drop_end_roll();
         if std::mem::take(&mut game.options_from_game) {
             self.menu.flush_settings(&self.input.key_bindings);
         }
@@ -4240,9 +4245,17 @@ impl AppCore {
                 }
                 NetworkEvent::ResourcePackPop { id } => self.server_packs.pop(id),
                 NetworkEvent::WinGame => {
-                    // TODO: roll the credits, and respawn once they're done.
-                    game.respawn_sent = false;
-                    self.send_respawn(connection, game);
+                    // The respawn is asked for once the roll is over
+                    // (`in_game::update`).
+                    self.replace_screen(connection, game);
+                    let roll = crate::ui::menu::credits::EndRoll::load(
+                        &self.data_dirs.jar_assets_dir,
+                        &self.asset_index,
+                        &self.user.username,
+                    );
+                    self.menu.open_end_roll(roll, &self.input.key_bindings);
+                    game.options_from_game = true;
+                    self.apply_cursor_grab(window, Some(game));
                 }
                 NetworkEvent::CodeOfConduct { text } => {
                     game.code_of_conduct =

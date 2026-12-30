@@ -6742,9 +6742,14 @@ pub fn update_game(
         core.apply_font_options(&mut gfx.renderer);
         if !core.menu.is_options_screen() {
             game.options_from_game = false;
-            // Chat Settings opened from chat return to it, unpaused.
             game.refresh_known();
-            game.paused = !game.chat.return_from_settings(&game.commands);
+            if core.menu.take_end_roll_over() {
+                game.respawn_sent = false;
+                core.send_respawn(connection, game);
+            } else {
+                // Chat Settings opened from chat return to it, unpaused.
+                game.paused = !game.chat.return_from_settings(&game.commands);
+            }
             core.apply_cursor_grab(&gfx.window, Some(game));
         }
     }

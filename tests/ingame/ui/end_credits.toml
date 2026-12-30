@@ -1,0 +1,47 @@
+# Leaving the End the first time rolls the poem and the credits (`WinScreen`),
+# and only once they are skipped does the client ask to respawn.
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+chat = "/gamemode creative"
+
+[[step]]
+chat = "/execute in minecraft:the_end run tp @s 200.5 100 200.5"
+
+[[step]]
+expect = { player = { dimension = "the_end" } }
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+chat = "/execute at @s run fill ~-1 ~-1 ~-1 ~1 ~1 ~1 minecraft:end_portal"
+
+[[step]]
+expect = { menu = "options" }
+
+[[step]]
+wait_ms = 16000
+
+[[step]]
+screenshot = "poem"
+
+[[step]]
+expect = { player = { dimension = "the_end" } }
+
+[[step]]
+press = { action = "key.menu" }
+
+[[step]]
+expect = { player = { dimension = "overworld" } }
+
+[[step]]
+expect = { menu = "none" }
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+screenshot = "back"

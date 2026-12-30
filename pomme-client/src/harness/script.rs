@@ -252,7 +252,8 @@ struct TerrainExpect {
 }
 
 /// The open menu: a container's menu type (`generic_9x3`), `inventory`,
-/// `creative`, `pause` or `none`, and optionally its title.
+/// `creative`, `pause`, `options` (or the credits) or `none`, and optionally
+/// its title.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MenuExpect {

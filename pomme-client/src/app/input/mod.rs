@@ -1036,7 +1036,7 @@ impl InputState {
 
     // Normalized press data keeps the screen route independent of winit's
     // platform-private KeyEvent fields.
-    fn on_menu_key_press(&mut self, code: Option<KeyCode>, text: Option<&str>) {
+    pub(crate) fn on_menu_key_press(&mut self, code: Option<KeyCode>, text: Option<&str>) {
         // The ordered event stream for caret-editing text fields. Chars are
         // suppressed while the edit modifier is held, like GLFW's char
         // callback for Ctrl (Cmd) chords.

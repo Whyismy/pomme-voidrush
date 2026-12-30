@@ -33,6 +33,8 @@ pub trait PistonLevel {
     fn is_loaded(&self, pos: BlockPos) -> bool;
     fn min_y(&self) -> i32;
     fn max_y(&self) -> i32;
+    /// `WorldBorder.isWithinBounds`.
+    fn is_within_border(&self, pos: BlockPos) -> bool;
     fn pistons(&mut self) -> &mut MovingPistons;
     /// Vanilla level event 2001, raised client-side for a destroyed block:
     /// its break particles and sound.
@@ -387,8 +389,7 @@ fn is_pushable(
     allow_destroyable: bool,
     connection_direction: Direction,
 ) -> bool {
-    // TODO: the world border, which the client doesn't track yet.
-    if pos.y < level.min_y() || pos.y > level.max_y() {
+    if pos.y < level.min_y() || pos.y > level.max_y() || !level.is_within_border(pos) {
         return false;
     }
     let blocks = level.blocks();
@@ -740,6 +741,8 @@ mod tests {
         blocks: HashMap<BlockPos, BlockState>,
         pistons: MovingPistons,
         destroyed: Vec<BlockPos>,
+        /// Where the world border is, to the east.
+        border: i32,
     }
 
     impl PistonLevel for TestLevel {
@@ -768,6 +771,10 @@ mod tests {
 
         fn max_y(&self) -> i32 {
             319
+        }
+
+        fn is_within_border(&self, pos: BlockPos) -> bool {
+            pos.x < self.border
         }
 
         fn pistons(&mut self) -> &mut MovingPistons {
@@ -804,6 +811,7 @@ mod tests {
             blocks: HashMap::new(),
             pistons: MovingPistons::default(),
             destroyed: Vec::new(),
+            border: 1000,
         };
         level.set_block(
             at(0),
@@ -858,6 +866,15 @@ mod tests {
         assert!(!trigger_event(&mut level, at(0), 0, 5));
         assert_eq!(name(&level, at(1)), "stone");
         assert_eq!(name(&level, at(2)), "obsidian");
+    }
+
+    #[test]
+    fn a_block_outside_the_world_border_is_not_pushed() {
+        for (border, pushed) in [(2, true), (1, false)] {
+            let mut level = level(false, &["stone"]);
+            level.border = border;
+            assert_eq!(trigger_event(&mut level, at(0), 0, 5), pushed);
+        }
     }
 
     #[test]

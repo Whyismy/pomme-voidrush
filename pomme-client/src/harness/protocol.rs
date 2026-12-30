@@ -288,6 +288,7 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
             None if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) => {
                 "pause".into()
             }
+            None if game.options_from_game => "options".into(),
             None => "none".into(),
         }
     };
