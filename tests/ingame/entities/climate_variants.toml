@@ -1,0 +1,216 @@
+# The mobs that change with the climate they spawn in: each wears its own
+# texture, and the cold and warm cows, the cold pig and the warm zombie
+# nautilus a mesh of their own. Their variant's index in the entity data moved
+# by one in 26.1, so this must pass on both sides of it.
+min_version = "1.21.11"
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode creative"
+
+[[step]]
+chat = "/tp @s 0.5 -60 0.5 0 12"
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+chat = '/summon minecraft:cow 4.5 -60 7.5 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:cow 0.5 -60 7.5 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:cow -3.5 -60 7.5 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:pig 2.9 -60 4.0 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:pig 0.5 -60 4.0 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:pig -1.9000000000000001 -60 4.0 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+expect = { entity = "cow", variant = "temperate" }
+
+[[step]]
+expect = { entity = "cow", variant = "cold" }
+
+[[step]]
+expect = { entity = "cow", variant = "warm" }
+
+[[step]]
+expect = { entity = "pig", variant = "temperate" }
+
+[[step]]
+expect = { entity = "pig", variant = "cold" }
+
+[[step]]
+expect = { entity = "pig", variant = "warm" }
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+screenshot = "cows_and_pigs"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/tp @e[tag=climate] 0 -300 0"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+chat = '/summon minecraft:chicken 2.45 -60 4.5 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:chicken 0.45 -60 4.5 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:chicken -1.55 -60 4.5 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:frog 2.0 -60 3.0 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:frog 0.4 -60 3.0 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:frog -1.2000000000000002 -60 3.0 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+expect = { entity = "chicken", variant = "temperate" }
+
+[[step]]
+expect = { entity = "chicken", variant = "cold" }
+
+[[step]]
+expect = { entity = "chicken", variant = "warm" }
+
+[[step]]
+expect = { entity = "frog", variant = "temperate" }
+
+[[step]]
+expect = { entity = "frog", variant = "cold" }
+
+[[step]]
+expect = { entity = "frog", variant = "warm" }
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+screenshot = "chickens_and_frogs"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/tp @e[tag=climate] 0 -300 0"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+chat = '/summon minecraft:cow 2.9 -60 5.0 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+chat = '/summon minecraft:cow 0.5 -60 5.0 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+chat = '/summon minecraft:cow -1.9000000000000001 -60 5.0 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+chat = '/summon minecraft:pig 2.0 -60 3.2 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+chat = '/summon minecraft:pig 0.4 -60 3.2 {variant:"minecraft:cold",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+chat = '/summon minecraft:pig -1.2000000000000002 -60 3.2 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f],Age:-24000}'
+
+[[step]]
+expect = { entity = "cow", variant = "temperate" }
+
+[[step]]
+expect = { entity = "cow", variant = "cold" }
+
+[[step]]
+expect = { entity = "cow", variant = "warm" }
+
+[[step]]
+expect = { entity = "pig", variant = "temperate" }
+
+[[step]]
+expect = { entity = "pig", variant = "cold" }
+
+[[step]]
+expect = { entity = "pig", variant = "warm" }
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+screenshot = "babies"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/tp @e[tag=climate] 0 -300 0"
+
+[[step]]
+wait_ms = 500
+
+# A roof, or the sun sets them alight.
+[[step]]
+chat = "/fill -4 -56 2 5 -56 7 minecraft:stone"
+
+[[step]]
+chat = '/summon minecraft:zombie_nautilus 2.0 -60 4.5 {variant:"minecraft:temperate",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+chat = '/summon minecraft:zombie_nautilus -1.0 -60 4.5 {variant:"minecraft:warm",NoAI:1b,Silent:1b,Tags:["climate"],Rotation:[150f,0f]}'
+
+[[step]]
+expect = { entity = "zombie_nautilus", variant = "temperate" }
+
+[[step]]
+expect = { entity = "zombie_nautilus", variant = "warm" }
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+screenshot = "zombie_nautiluses"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/tp @e[tag=climate] 0 -300 0"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+chat = "/fill -4 -56 2 5 -56 7 minecraft:air"

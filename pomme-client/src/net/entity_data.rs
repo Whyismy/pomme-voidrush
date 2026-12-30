@@ -337,12 +337,21 @@ fn send_data_value(
             };
             NetworkEvent::PaintingVariant { id, variant }
         }
-        (18, Value::Variant(Variant::Cow, v)) => variant(EntityKind::Cow, *v),
-        (18, Value::Variant(Variant::Chicken, v)) => variant(EntityKind::Chicken, *v),
-        // Cat / wolf variants: 20 / 23 on 26.x, one lower on 1.21.9-1.21.11
-        // (no AgeableMob age-locked slot).
-        (19 | 20, Value::Variant(Variant::Cat, v)) => variant(EntityKind::Cat, *v),
-        (22 | 23, Value::Variant(Variant::Wolf, v)) => variant(EntityKind::Wolf, *v),
+        // The mobs' variants, each the only value of its kind. Their index
+        // depends on the wire version: 26.1 put `AgeableMob`'s age-locked
+        // flag before them.
+        (_, Value::Variant(kind, v)) => variant(
+            match kind {
+                Variant::Cat => EntityKind::Cat,
+                Variant::Cow => EntityKind::Cow,
+                Variant::Wolf => EntityKind::Wolf,
+                Variant::Frog => EntityKind::Frog,
+                Variant::Pig => EntityKind::Pig,
+                Variant::Chicken => EntityKind::Chicken,
+                Variant::ZombieNautilus => EntityKind::ZombieNautilus,
+            },
+            *v,
+        ),
         // Villagers at 19 (18 on 1.21.9-1.21.11), zombie villagers at 20.
         (
             18..=20,
@@ -459,7 +468,12 @@ pub(super) fn from_azalea(value: &EntityDataValue) -> Option<Value> {
         EntityDataValue::CatVariant(v) => Value::Variant(Variant::Cat, v.protocol_id()),
         EntityDataValue::CowVariant(v) => Value::Variant(Variant::Cow, v.protocol_id()),
         EntityDataValue::WolfVariant(v) => Value::Variant(Variant::Wolf, v.protocol_id()),
+        EntityDataValue::FrogVariant(v) => Value::Variant(Variant::Frog, v.protocol_id()),
+        EntityDataValue::PigVariant(v) => Value::Variant(Variant::Pig, v.protocol_id()),
         EntityDataValue::ChickenVariant(v) => Value::Variant(Variant::Chicken, v.protocol_id()),
+        EntityDataValue::ZombieNautilusVariant(v) => {
+            Value::Variant(Variant::ZombieNautilus, v.protocol_id())
+        }
         // The same bytes azalea read it from.
         EntityDataValue::Particle(particle) => {
             let mut bytes = Vec::new();

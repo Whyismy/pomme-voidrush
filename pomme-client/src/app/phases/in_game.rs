@@ -10938,7 +10938,11 @@ fn entity_extras(
     game_time: i64,
 ) -> EntityExtras {
     match e.entity_type {
-        EntityKind::Cow | EntityKind::Mooshroom => EntityExtras {
+        EntityKind::Cow
+        | EntityKind::Mooshroom
+        | EntityKind::Pig
+        | EntityKind::Frog
+        | EntityKind::ZombieNautilus => EntityExtras {
             variant_index: e.variant,
             ..Default::default()
         },

@@ -14,7 +14,10 @@ pub enum Variant {
     Cat,
     Cow,
     Wolf,
+    Frog,
+    Pig,
     Chicken,
+    ZombieNautilus,
 }
 
 /// How a serializer's value is read: decoded for the ones the client uses,
@@ -214,17 +217,14 @@ macro_rules! serializers_26_2 {
     S::Variant(Variant::Wolf),
     // WOLF_SOUND_VARIANT
     S::Skip(REGISTRY_ID),
-    // FROG_VARIANT
-    S::Skip(REGISTRY_ID),
-    // PIG_VARIANT
-    S::Skip(REGISTRY_ID),
+    S::Variant(Variant::Frog),
+    S::Variant(Variant::Pig),
     // PIG_SOUND_VARIANT
     S::Skip(REGISTRY_ID),
     S::Variant(Variant::Chicken),
     // CHICKEN_SOUND_VARIANT
     S::Skip(REGISTRY_ID),
-    // ZOMBIE_NAUTILUS_VARIANT
-    S::Skip(REGISTRY_ID),
+    S::Variant(Variant::ZombieNautilus),
     // OPTIONAL_GLOBAL_POS: GlobalPos.java:29, a dimension then a BlockPos.
     S::Skip(Optional(&Struct(&[Utf(MAX_STRING_LENGTH), Long]))),
     // PAINTING_VARIANT: PaintingVariant.java:30-32, a direct-capable holder.

@@ -705,14 +705,19 @@ impl Server {
         self.command("save-all flush");
         self.wait_for("Saved the game", SERVER_STOP_TIMEOUT)?;
         let uuid = offline_uuid(PLAYER);
-        let players = self.dir.join("world/players");
+        let world = self.dir.join("world");
         for file in [
-            format!("data/{uuid}.dat"),
-            format!("data/{uuid}.dat_old"),
+            format!("players/data/{uuid}.dat"),
+            format!("players/data/{uuid}.dat_old"),
+            format!("players/advancements/{uuid}.json"),
+            format!("players/stats/{uuid}.json"),
+            // Where they were before 26.1.
+            format!("playerdata/{uuid}.dat"),
+            format!("playerdata/{uuid}.dat_old"),
             format!("advancements/{uuid}.json"),
             format!("stats/{uuid}.json"),
         ] {
-            let _ = std::fs::remove_file(players.join(file));
+            let _ = std::fs::remove_file(world.join(file));
         }
         // Twice: the first kill makes mobs drop loot and orbs, which the next
         // player would otherwise pick up.

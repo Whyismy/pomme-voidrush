@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::phases::in_game::GameState;
 use crate::player::menu_click::MenuClick;
 use crate::renderer::pipelines::entity_renderer::{
-    CAT_VARIANT_ORDER, CHICKEN_VARIANT_ORDER, COW_VARIANT_ORDER, WOLF_VARIANT_ORDER,
+    CAT_VARIANT_ORDER, CHICKEN_VARIANT_ORDER, COW_VARIANT_ORDER, FROG_VARIANT_ORDER,
+    PIG_VARIANT_ORDER, WOLF_VARIANT_ORDER, ZOMBIE_NAUTILUS_VARIANT_ORDER,
 };
 use crate::ui::pause::PauseScreen;
 
@@ -377,6 +378,9 @@ pub fn entities(game: &GameState) -> EntitiesInfo {
                 EntityKind::Chicken => CHICKEN_VARIANT_ORDER,
                 EntityKind::Cat => CAT_VARIANT_ORDER,
                 EntityKind::Wolf => WOLF_VARIANT_ORDER,
+                EntityKind::Pig => PIG_VARIANT_ORDER,
+                EntityKind::Frog => FROG_VARIANT_ORDER,
+                EntityKind::ZombieNautilus => ZOMBIE_NAUTILUS_VARIANT_ORDER,
                 _ => &[],
             };
             let villager = matches!(

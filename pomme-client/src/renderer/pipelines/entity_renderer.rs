@@ -725,6 +725,9 @@ pub const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// constructor asserts the pools line up.
 pub const CHICKEN_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 pub const COW_VARIANT_ORDER: &[&str] = &["temperate", "cold", "warm"];
+pub const PIG_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
+pub const FROG_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
+pub const ZOMBIE_NAUTILUS_VARIANT_ORDER: &[&str] = &["temperate", "warm"];
 /// Wolf pool interleaves 3 state textures (wild/tame/angry) per variant.
 pub const WOLF_VARIANT_ORDER: &[&str] = &[
     "pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped",
@@ -749,6 +752,9 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
     match kind {
         EntityKind::Chicken => Some(CHICKEN_VARIANT_ORDER.len()),
         EntityKind::Cow => Some(COW_VARIANT_ORDER.len()),
+        EntityKind::Pig => Some(PIG_VARIANT_ORDER.len()),
+        EntityKind::Frog => Some(FROG_VARIANT_ORDER.len()),
+        EntityKind::ZombieNautilus => Some(ZOMBIE_NAUTILUS_VARIANT_ORDER.len()),
         EntityKind::Wolf => Some(WOLF_VARIANT_ORDER.len() * 3),
         EntityKind::Cat => Some(CAT_VARIANT_ORDER.len()),
         _ => None,
@@ -1983,19 +1989,27 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
         };
     }
 
-    const PIG_ADULT_TEX: &[&[&str]] = &[&[
-        "minecraft/textures/entity/pig/pig_temperate.png",
-        "minecraft/textures/entity/pig/temperate_pig.png",
-    ]];
-    const PIG_BABY_TEX: &[&[&str]] = &[&["minecraft/textures/entity/pig/pig_temperate_baby.png"]];
-    const COW_ADULT_TEX: &[&[&str]] = &[
+    // The cold pig has a mesh of its own, the cold and the warm cow one each;
+    // the flattened pools follow the `*_VARIANT_ORDER`s.
+    const PIG_NORMAL_TEX: &[&[&str]] = &[
         &[
-            "minecraft/textures/entity/cow/cow_temperate.png",
-            "minecraft/textures/entity/cow/cow.png",
+            "minecraft/textures/entity/pig/pig_temperate.png",
+            "minecraft/textures/entity/pig/temperate_pig.png",
         ],
-        &["minecraft/textures/entity/cow/cow_cold.png"],
-        &["minecraft/textures/entity/cow/cow_warm.png"],
+        &["minecraft/textures/entity/pig/pig_warm.png"],
     ];
+    const PIG_COLD_TEX: &[&[&str]] = &[&["minecraft/textures/entity/pig/pig_cold.png"]];
+    const PIG_BABY_TEX: &[&[&str]] = &[
+        &["minecraft/textures/entity/pig/pig_temperate_baby.png"],
+        &["minecraft/textures/entity/pig/pig_warm_baby.png"],
+        &["minecraft/textures/entity/pig/pig_cold_baby.png"],
+    ];
+    const COW_NORMAL_TEX: &[&[&str]] = &[&[
+        "minecraft/textures/entity/cow/cow_temperate.png",
+        "minecraft/textures/entity/cow/cow.png",
+    ]];
+    const COW_COLD_TEX: &[&[&str]] = &[&["minecraft/textures/entity/cow/cow_cold.png"]];
+    const COW_WARM_TEX: &[&[&str]] = &[&["minecraft/textures/entity/cow/cow_warm.png"]];
     const COW_BABY_TEX: &[&[&str]] = &[
         &["minecraft/textures/entity/cow/cow_temperate_baby.png"],
         &["minecraft/textures/entity/cow/cow_cold_baby.png"],
@@ -2474,7 +2488,18 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
         MobDef {
             kind: EntityKind::Pig,
             anim: AnimationType::Quadruped,
-            adult: vec![opaque(entity_model::bake_pig_model(), PIG_ADULT_TEX, 64)],
+            adult: vec![
+                opaque(entity_model::bake_pig_model(), PIG_NORMAL_TEX, 64),
+                opaque(
+                    entity_model::bake_exported_like(
+                        &entity_model::bake_pig_model(),
+                        entity_model::exported_data::COLD_PIG,
+                        None,
+                    ),
+                    PIG_COLD_TEX,
+                    64,
+                ),
+            ],
             baby: Some(opaque(
                 entity_model::bake_baby_pig_model(),
                 PIG_BABY_TEX,
@@ -2493,7 +2518,27 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
         MobDef {
             kind: EntityKind::Cow,
             anim: AnimationType::Quadruped,
-            adult: vec![opaque(entity_model::bake_cow_model(), COW_ADULT_TEX, 64)],
+            adult: vec![
+                opaque(entity_model::bake_cow_model(), COW_NORMAL_TEX, 64),
+                opaque(
+                    entity_model::bake_exported_like(
+                        &entity_model::bake_cow_model(),
+                        entity_model::exported_data::COLD_COW,
+                        None,
+                    ),
+                    COW_COLD_TEX,
+                    64,
+                ),
+                opaque(
+                    entity_model::bake_exported_like(
+                        &entity_model::bake_cow_model(),
+                        entity_model::exported_data::WARM_COW,
+                        None,
+                    ),
+                    COW_WARM_TEX,
+                    64,
+                ),
+            ],
             baby: Some(opaque(
                 entity_model::bake_baby_cow_model(),
                 COW_BABY_TEX,
@@ -3462,7 +3507,7 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
         exported(
             EntityKind::Frog,
             exported_data::FROG,
-            tex_table!("frog" => "frog_temperate"),
+            tex_table!("frog" => "frog_temperate", "frog_warm", "frog_cold"),
         ),
         exported(
             EntityKind::Guardian,
@@ -3600,12 +3645,26 @@ fn mob_and_projectile_definitions() -> Vec<MobDef> {
                 tex_table!("nautilus" => "nautilus"),
             )
         },
-        // TODO: the warm variant's coral model.
-        exported(
-            EntityKind::ZombieNautilus,
-            exported_data::ZOMBIE_NAUTILUS,
-            tex_table!("nautilus" => "zombie_nautilus"),
-        ),
+        // The warm variant wears corals (`NautilusModel`'s other layer).
+        MobDef {
+            adult: vec![
+                opaque(
+                    entity_model::bake_exported(exported_data::ZOMBIE_NAUTILUS),
+                    tex_table!("nautilus" => "zombie_nautilus"),
+                    64,
+                ),
+                opaque(
+                    entity_model::bake_exported_like(
+                        &entity_model::bake_exported(exported_data::ZOMBIE_NAUTILUS),
+                        exported_data::ZOMBIE_NAUTILUS_CORAL,
+                        None,
+                    ),
+                    tex_table!("nautilus" => "zombie_nautilus_coral"),
+                    64,
+                ),
+            ],
+            ..exported(EntityKind::ZombieNautilus, &[], &[])
+        },
         // Slot 0: its harness, in its colour.
         MobDef {
             adult_overlays: vec![worn(
