@@ -338,9 +338,14 @@ impl GameState {
         let (chunks, blocks) = (&self.chunk_store, &self.block_registry);
         let yields = |mob: &LivingEntity| is_pushable(mob, chunks, blocks);
         let push = match self.model_entities.entities.get_mut(&id) {
-            // TODO: a boat put on a team by its UUID.
-            Some(boat) if scoreboard.pushable_by("", local_name) => boat.push_player(at, push_box),
-            Some(_) => None,
+            Some(boat) => {
+                // Teams list a boat by its UUID too.
+                let uuid = (self.name_store.entities.get(&id)).and_then(|named| named.uuid);
+                let name = uuid.map_or_else(String::new, |uuid| uuid.to_string());
+                (scoreboard.pushable_by(&name, local_name))
+                    .then(|| boat.push_player(at, push_box))
+                    .flatten()
+            }
             None => (self.entity_store).push_player(id, at, push_box, allowed, yields),
         };
         // Nor does it move somebody who carries something.

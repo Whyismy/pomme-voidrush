@@ -1,0 +1,42 @@
+# A boat on a team that pushes nobody leaves the player beside it alone
+# (`EntitySelector.pushableBy`): teams list a boat by its UUID.
+
+[[step]]
+chat = "/gamerule send_command_feedback false"
+
+[[step]]
+chat = "/gamemode survival"
+
+[[step]]
+chat = "/tp @s 1400.5 -60 606.5 0 0"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/team add still"
+
+[[step]]
+chat = "/team modify still collisionRule never"
+
+[[step]]
+chat = "/summon minecraft:oak_boat 1400.5 -60 602.5 {Rotation:[0f,0f],Tags:[\"still\"]}"
+
+[[step]]
+chat = "/team join still @e[tag=still]"
+
+[[step]]
+wait_ms = 1000
+
+# Its box is 0.09 away, near enough to push.
+[[step]]
+chat = "/tp @s 1401.58 -60 602.5 0 0"
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+expect = { player = { position = [1401.58, -60.0, 602.5] } }
+
+[[step]]
+chat = "/team remove still"
