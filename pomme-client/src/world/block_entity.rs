@@ -94,6 +94,14 @@ fn is_rendered(kind: BlockEntityKind) -> bool {
     )
 }
 
+/// Whether the client has any use for the server's entry of a block entity.
+/// An end portal's says nothing (`world::end_portals` goes by the blocks), and
+/// a floor of them would have everything that goes through the entries each
+/// frame go through a hundred thousand more.
+pub fn is_kept(kind: BlockEntityKind) -> bool {
+    kind != BlockEntityKind::EndPortal
+}
+
 /// Sync the client-side entry for `pos` after a block update. The server sends
 /// no block-entity data for e.g. a freshly placed chest, so blocks the BE
 /// pipeline renders get an entry synthesized from the block state (vanilla

@@ -9,11 +9,24 @@ layout(set = 0, binding = 0) uniform CameraUniform {
     vec4 fog_color;
 };
 
-layout(location = 0) in vec3 position;
-layout(location = 1) in float layers;
+// A face an instance: its block's corner and its side.
+layout(location = 0) in vec3 origin;
+layout(location = 1) in uint side;
 
 layout(location = 0) out vec4 tex_proj;
 layout(location = 1) flat out int portal_layers;
+
+// `AbstractEndPortalRenderer`'s cube, by `Direction` (down, up, north, south,
+// west, east).
+const vec3[] CORNERS = vec3[](
+    vec3(0, 0, 0), vec3(1, 0, 0), vec3(1, 0, 1), vec3(0, 0, 1),
+    vec3(0, 1, 1), vec3(1, 1, 1), vec3(1, 1, 0), vec3(0, 1, 0),
+    vec3(0, 1, 0), vec3(1, 1, 0), vec3(1, 0, 0), vec3(0, 0, 0),
+    vec3(0, 0, 1), vec3(1, 0, 1), vec3(1, 1, 1), vec3(0, 1, 1),
+    vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 1, 1), vec3(0, 1, 0),
+    vec3(1, 1, 0), vec3(1, 1, 1), vec3(1, 0, 1), vec3(1, 0, 0)
+);
+const uint[] TRIANGLES = uint[](0, 1, 2, 0, 2, 3);
 
 // Vanilla `projection_from_position` (projection.glsl).
 vec4 projection_from_position(vec4 pos) {
@@ -24,8 +37,15 @@ vec4 projection_from_position(vec4 pos) {
 }
 
 void main() {
+    bool gateway = side >= 8u;
+    vec3 corner = CORNERS[(side & 7u) * 4u + TRIANGLES[gl_VertexIndex]];
+    if (!gateway) {
+        // The end portal is a slab.
+        corner.y = mix(0.375, 0.75, corner.y);
+    }
+    vec3 position = origin + corner;
     // Anchor-relative in, eye-relative for `view_proj`.
     gl_Position = view_proj * vec4(position - camera_pos.xyz, 1.0);
     tex_proj = projection_from_position(gl_Position);
-    portal_layers = int(layers);
+    portal_layers = gateway ? 16 : 15;
 }

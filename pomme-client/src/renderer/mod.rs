@@ -1335,14 +1335,14 @@ impl Renderer {
         self.hit_outline_pipeline.set_target(target);
     }
 
-    /// This frame's end portal and gateway blocks (see
-    /// [`pipelines::end_portal::EndPortalPipeline::set_blocks`]).
+    /// This frame's end portal and gateway faces (see
+    /// [`pipelines::end_portal::EndPortalPipeline::set_faces`]).
     pub fn set_end_portals(
         &mut self,
-        blocks: Vec<pipelines::end_portal::EndPortalBlock>,
+        faces: Vec<crate::world::end_portals::PortalFace>,
         clock_ticks: f32,
     ) {
-        self.end_portal_pipeline.set_blocks(blocks, clock_ticks);
+        self.end_portal_pipeline.set_faces(faces, clock_ticks);
     }
 
     /// See [`Camera::set_confusion`].

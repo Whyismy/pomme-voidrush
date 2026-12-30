@@ -62,6 +62,7 @@ use crate::world::block::block_registry::{BlockDefinitions, BlockRegistry};
 use crate::world::block::model::CardinalLightType;
 use crate::world::block_entity_anim::BlockEntityAnimStore;
 use crate::world::chunk::ChunkStore;
+use crate::world::end_portals::{EndPortals, PortalFace};
 
 /// The F3 "Mesh gate" line: among in-frustum columns, the sections drawn and
 /// those skipped as occluded (the per-section occlusion win). Kept as each
@@ -431,9 +432,9 @@ pub struct GameState {
     pub name_store: crate::entity::name_tags::NameStore,
     pub falling_blocks: crate::entity::falling_block::FallingBlockStore,
     pub interactions: crate::entity::interaction::InteractionStore,
-    /// The loaded end portal and gateway blocks (`TheEndPortalRenderer`'s),
-    /// found when their chunk loads and kept up as blocks change.
-    pub end_portals: std::collections::HashSet<BlockPos>,
+    /// The loaded end portal and gateway blocks, found when their chunk loads
+    /// and kept up as blocks change.
+    pub end_portals: EndPortals,
     /// The level's maps, as the server has sent them.
     pub maps: crate::world::map::MapStore,
     pub end_crystals: crate::entity::end_crystal::EndCrystalStore,
@@ -6409,12 +6410,13 @@ pub fn update_game(
 
     gfx.renderer
         .set_hit_outline(hit_outline(game, core.input.selected_slot() as usize));
+    let portal_faces = if benchmark_running {
+        Vec::new()
+    } else {
+        end_portal_faces(game, gfx.renderer.camera_render_position())
+    };
     gfx.renderer.set_end_portals(
-        if benchmark_running {
-            Vec::new()
-        } else {
-            end_portal_blocks(game)
-        },
+        portal_faces,
         (game.sky_state.game_time % 24000) as f32 + partial_tick,
     );
 
@@ -8647,7 +8649,7 @@ fn build_conduits(
 /// starting from the age the server gave it, and its cooldown runs down.
 fn tick_gateways(game: &mut GameState) {
     use azalea_registry::builtin::BlockEntityKind;
-    let mut loaded = Vec::new();
+    let mut loaded = std::collections::HashSet::new();
     for (pos, be) in &game.chunk_store.block_entities {
         if be.kind != BlockEntityKind::EndGateway {
             continue;
@@ -8658,7 +8660,7 @@ fn tick_gateways(game: &mut GameState) {
             .or_insert_with(|| (be.nbt.long("Age").unwrap_or(0), 0));
         gateway.0 += 1;
         gateway.1 = (gateway.1 - 1).max(0);
-        loaded.push(*pos);
+        loaded.insert(*pos);
     }
     game.gateways.retain(|pos, _| loaded.contains(pos));
 }
@@ -11854,50 +11856,14 @@ fn hit_outline(
     Some((data.outline_shape_position(pos.x, pos.y, pos.z), boxes))
 }
 
-/// The end portal and gateway blocks to draw, with the faces each shows: a
-/// gateway's where its neighbour doesn't hide them (`Block.shouldRenderFace`).
-fn end_portal_blocks(
-    game: &GameState,
-) -> Vec<crate::renderer::pipelines::end_portal::EndPortalBlock> {
-    use crate::renderer::pipelines::end_portal::EndPortalBlock;
-    const NEIGHBOURS: [[i32; 3]; 6] = [
-        [0, -1, 0],
-        [0, 1, 0],
-        [0, 0, -1],
-        [0, 0, 1],
-        [-1, 0, 0],
-        [1, 0, 0],
-    ];
-    let block_at = |x, y, z| {
+/// The faces of end portals and gateways to draw. A gateway shows none that
+/// its neighbour covers (`Block.shouldRenderFace`).
+fn end_portal_faces(game: &GameState, eye: glam::DVec3) -> Vec<PortalFace> {
+    game.end_portals.faces(eye, |pos| {
         game.block_registry
-            .block_state_data(game.chunk_store.get_block_state(x, y, z))
-    };
-    game.end_portals
-        .iter()
-        .filter_map(|pos| {
-            let gateway = match block_at(pos.x, pos.y, pos.z).id() {
-                "end_portal" => false,
-                "end_gateway" => true,
-                _ => return None,
-            };
-            let faces = if gateway {
-                NEIGHBOURS
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, [dx, dy, dz])| {
-                        !block_at(pos.x + dx, pos.y + dy, pos.z + dz).occludes_neighbor_faces()
-                    })
-                    .fold(0, |faces, (i, _)| faces | 1 << i)
-            } else {
-                EndPortalBlock::PORTAL_FACES
-            };
-            Some(EndPortalBlock {
-                pos: *pos,
-                gateway,
-                faces,
-            })
-        })
-        .collect()
+            .block_state_data(game.chunk_store.get_block_state(pos.x, pos.y, pos.z))
+            .occludes_neighbor_faces()
+    })
 }
 
 /// The render distance in chunks: the client's, capped by the server's.

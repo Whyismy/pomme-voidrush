@@ -198,11 +198,8 @@ fn write_block(
     pos: crate::position::BlockPos,
     state: azalea_block::BlockState,
 ) {
-    if is_end_portal(game.block_registry.block_state_table(), state) {
-        game.end_portals.insert(pos);
-    } else {
-        game.end_portals.remove(&pos);
-    }
+    let kind = portal_kind(game.block_registry.block_state_table(), state);
+    game.end_portals.set(pos, kind);
     let (old, empty_flip) = game.chunk_store.set_block_state_tracked(
         pos.x,
         pos.y,
@@ -680,13 +677,12 @@ impl GameState {
     /// Notes a freshly loaded column's end portal and gateway blocks: only
     /// sections whose palette may hold one are read.
     fn find_end_portals(&mut self, pos: crate::position::ChunkPos) {
-        self.end_portals
-            .retain(|p| p.x.div_euclid(16) != pos.x || p.z.div_euclid(16) != pos.z);
+        self.end_portals.drop_column(pos);
         let table = self.block_registry.block_state_table();
-        let wanted = |id: u32| {
+        let kind = |id: u32| {
             table
                 .try_state(id)
-                .is_some_and(|state| is_end_portal(table, state))
+                .and_then(|state| portal_kind(table, state))
         };
         let Some(chunk) = self.chunk_store.get_chunk(&pos) else {
             return;
@@ -694,18 +690,20 @@ impl GameState {
         let min_y = self.chunk_store.min_y();
         let chunk = chunk.read();
         for (index, section) in chunk.sections.iter().enumerate() {
-            if section.block_count == 0 || !section.states.may_contain(wanted) {
+            if section.block_count == 0 || !section.states.may_contain(|id| kind(id).is_some()) {
                 continue;
             }
             for y in 0..16 {
                 for z in 0..16 {
                     for x in 0..16 {
-                        if wanted(section.states.get(x, y, z)) {
-                            self.end_portals.insert(crate::position::BlockPos::new(
+                        let kind = kind(section.states.get(x, y, z));
+                        if kind.is_some() {
+                            let at = crate::position::BlockPos::new(
                                 pos.x * 16 + x as i32,
                                 min_y + index as i32 * 16 + y as i32,
                                 pos.z * 16 + z as i32,
-                            ));
+                            );
+                            self.end_portals.set(at, kind);
                         }
                     }
                 }
@@ -718,8 +716,7 @@ impl GameState {
         self.chunk_store.unload_chunk(&pos);
         self.block_entity_anim.drop_chunk(pos.x, pos.z);
         self.light_engine.on_chunk_unloaded((pos.x, pos.z));
-        self.end_portals
-            .retain(|p| p.x.div_euclid(16) != pos.x || p.z.div_euclid(16) != pos.z);
+        self.end_portals.drop_column(pos);
         self.light_engine
             .queue_task(crate::world::light::LightTask::Remove {
                 pos: (pos.x, pos.z),
@@ -3069,6 +3066,9 @@ impl AppCore {
                             );
                             game.block_entity_anim.pistons.insert(pos, piston);
                         }
+                        if !crate::world::block_entity::is_kept(kind) {
+                            continue;
+                        }
                         game.chunk_store.block_entities.insert(
                             pos,
                             crate::world::block_entity::StoredBlockEntity::new(kind, nbt),
@@ -3090,7 +3090,9 @@ impl AppCore {
                             renderer.menu_text_width(text, crate::ui::common::FONT_SIZE)
                         });
                     }
-                    if game.chunk_store.get_chunk(&chunk_pos).is_some() {
+                    if game.chunk_store.get_chunk(&chunk_pos).is_some()
+                        && crate::world::block_entity::is_kept(kind)
+                    {
                         game.chunk_store.block_entities.insert(
                             pos,
                             crate::world::block_entity::StoredBlockEntity::new(kind, nbt),
@@ -5613,15 +5615,11 @@ fn firework_explosions(
         .collect()
 }
 
-/// An end portal or gateway block, which `TheEndPortalRenderer` draws.
-fn is_end_portal(
+fn portal_kind(
     table: crate::world::block::BlockStateTable,
     state: azalea_block::BlockState,
-) -> bool {
-    matches!(
-        table.block_state_data(state).id(),
-        "end_portal" | "end_gateway"
-    )
+) -> Option<crate::world::end_portals::PortalKind> {
+    crate::world::end_portals::PortalKind::of(table.block_state_data(state).id())
 }
 
 /// What a tick of the player still has to tell a 26.3 server once the level

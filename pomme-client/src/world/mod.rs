@@ -7,6 +7,7 @@ pub mod book;
 pub mod border;
 pub mod chunk;
 pub mod clock;
+pub mod end_portals;
 pub mod environment;
 pub mod level;
 pub mod light;

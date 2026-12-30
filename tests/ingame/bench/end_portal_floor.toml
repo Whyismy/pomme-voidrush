@@ -1,0 +1,114 @@
+# A floor of end portals as far as the server shows the world, as Void Rush's
+# Shatterdeep has: at a view distance of 10, 113,000 of them. Measured with a
+# "#bench" window; vanilla draws those within 64 blocks. Needs view-distance=10
+# in POMME_INGAME_SERVER_PROPERTIES.
+
+[[step]]
+wait_ms = 8000
+
+[[step]]
+chat = "/time set 6000"
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/tp @s 8.5 -52 8.5 0 20"
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+chat = "#bench start grass"
+
+[[step]]
+wait_ms = 6000
+
+[[step]]
+chat = "#bench stop"
+
+[[step]]
+chat = "/fill -160 -59 -160 -49 -59 -49 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill -160 -59 -48 -49 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill -160 -59 64 -49 -59 175 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill -48 -59 -160 63 -59 -49 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill -48 -59 -48 63 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill -48 -59 64 63 -59 175 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill 64 -59 -160 175 -59 -49 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill 64 -59 -48 175 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/fill 64 -59 64 175 -59 175 minecraft:end_portal"
+
+[[step]]
+wait_ms = 1500
+
+# Away and back: the chunks come with a block entity for every portal, which
+# those set above have none of on the client.
+[[step]]
+chat = "/tp @s 3000 -52 3000"
+
+[[step]]
+wait_ms = 5000
+
+[[step]]
+chat = "/tp @s 8.5 -52 8.5 0 20"
+
+[[step]]
+wait_ms = 12000
+
+[[step]]
+look_at = [8.5, -57.0, 40.5]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+chat = "#bench start portals"
+
+[[step]]
+wait_ms = 10000
+
+[[step]]
+chat = "#bench stop"
+
+[[step]]
+screenshot = "floor"

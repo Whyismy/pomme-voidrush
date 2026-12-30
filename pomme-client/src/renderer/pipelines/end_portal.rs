@@ -9,30 +9,17 @@ use crate::assets::{AssetIndex, resolve_asset_path};
 use crate::position::BlockPos;
 use crate::renderer::camera::CameraUniform;
 use crate::renderer::{rhi, shader, util};
+use crate::world::end_portals::{MAX_FACES, PortalFace, PortalKind};
 
-/// A portal block to draw and the faces it shows, a bit per `Direction`
-/// (down, up, north, south, west, east).
-#[derive(Clone, Copy, Debug)]
-pub struct EndPortalBlock {
-    pub pos: BlockPos,
-    pub gateway: bool,
-    pub faces: u8,
-}
-
-impl EndPortalBlock {
-    /// `TheEndPortalBlockEntity.shouldRenderFace`: the end portal shows only
-    /// its top and bottom.
-    pub const PORTAL_FACES: u8 = 0b11;
-}
-
+/// A face, whose corners `end_portal.vert` knows.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct PortalVertex {
-    position: [f32; 3],
-    layers: f32,
+struct FaceInstance {
+    /// The block's corner, from the camera's anchor.
+    origin: [f32; 3],
+    /// The side, as a `Direction`'s index, and 8 for a gateway's.
+    side: u32,
 }
-
-const MAX_VERTICES: usize = 6 * 6 * 4096;
 
 pub struct EndPortalPipeline {
     pipeline: rhi::backend::RenderPipeline,
@@ -41,11 +28,11 @@ pub struct EndPortalPipeline {
     texture_layout: rhi::backend::BindGroupLayout,
     camera_sets: Vec<rhi::backend::BindGroup>,
     camera_buffers: Vec<rhi::backend::Buffer>,
-    vertex_buffers: Vec<rhi::backend::Buffer>,
+    instance_buffers: Vec<rhi::backend::Buffer>,
     sampler: rhi::backend::Sampler,
     textures: [rhi::backend::Texture; 2],
     texture_sets: [rhi::backend::BindGroup; 2],
-    blocks: Vec<EndPortalBlock>,
+    faces: Vec<PortalFace>,
     /// Vanilla `GameTime`.
     game_time: f32,
 }
@@ -74,11 +61,11 @@ impl EndPortalPipeline {
             size_of::<CameraUniform>() as u64,
             "end_portal_cam",
         );
-        let vertex_buffers = util::create_per_frame_host_buffers(
+        let instance_buffers = util::create_per_frame_host_buffers(
             device,
-            (MAX_VERTICES * size_of::<PortalVertex>()) as u64,
+            (MAX_FACES * size_of::<FaceInstance>()) as u64,
             rhi::BufferUsages::VERTEX,
-            "end_portal_verts",
+            "end_portal_faces",
         );
         // `TheEndPortalRenderer.END_SKY_LOCATION` and `END_PORTAL_LOCATION`,
         // tiled across the screen.
@@ -103,11 +90,11 @@ impl EndPortalPipeline {
             texture_layout,
             camera_sets,
             camera_buffers,
-            vertex_buffers,
+            instance_buffers,
             sampler,
             textures,
             texture_sets,
-            blocks: Vec::new(),
+            faces: Vec::new(),
             game_time: 0.0,
         }
     }
@@ -125,10 +112,10 @@ impl EndPortalPipeline {
         self.camera_buffers[frame].write(bytemuck::bytes_of(uniform));
     }
 
-    /// This frame's portal blocks, and the game clock (`gameTime % 24000`
+    /// This frame's portal faces, and the game clock (`gameTime % 24000`
     /// plus the partial tick) their stars scroll by.
-    pub fn set_blocks(&mut self, blocks: Vec<EndPortalBlock>, clock_ticks: f32) {
-        self.blocks = blocks;
+    pub fn set_faces(&mut self, faces: Vec<PortalFace>, clock_ticks: f32) {
+        self.faces = faces;
         self.game_time = clock_ticks / 24000.0;
     }
 
@@ -138,24 +125,23 @@ impl EndPortalPipeline {
         frame: usize,
         anchor: glam::DVec3,
     ) {
-        if self.blocks.is_empty() {
+        if self.faces.is_empty() {
             return;
         }
-        let mut vertices = Vec::new();
-        for block in &self.blocks {
-            let origin = (glam::DVec3::new(
-                f64::from(block.pos.x),
-                f64::from(block.pos.y),
-                f64::from(block.pos.z),
-            ) - anchor)
-                .as_vec3();
-            push_cube(&mut vertices, origin, block);
-        }
-        vertices.truncate(MAX_VERTICES);
-        if vertices.is_empty() {
-            return;
-        }
-        self.vertex_buffers[frame].write(bytemuck::cast_slice(&vertices));
+        let instances: Vec<FaceInstance> = self
+            .faces
+            .iter()
+            .take(MAX_FACES)
+            .map(|face| {
+                let BlockPos { x, y, z } = face.pos;
+                let corner = glam::DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+                FaceInstance {
+                    origin: (corner - anchor).as_vec3().to_array(),
+                    side: u32::from(face.side) | u32::from(face.kind == PortalKind::Gateway) << 3,
+                }
+            })
+            .collect();
+        self.instance_buffers[frame].write(bytemuck::cast_slice(&instances));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, self.camera_sets[frame]);
         pass.set_bind_group(1, self.texture_sets[0]);
@@ -165,12 +151,12 @@ impl EndPortalPipeline {
             0,
             bytemuck::bytes_of(&self.game_time),
         );
-        pass.set_vertex_buffer(0, self.vertex_buffers[frame].handle());
-        pass.draw(vertices.len() as u32, 1, 0, 0);
+        pass.set_vertex_buffer(0, self.instance_buffers[frame].handle());
+        pass.draw(6, instances.len() as u32, 0, 0);
     }
 
     pub fn destroy(&mut self, device: &rhi::backend::Device) {
-        util::destroy_buffers(device, &mut self.vertex_buffers);
+        util::destroy_buffers(device, &mut self.instance_buffers);
         util::destroy_buffers(device, &mut self.camera_buffers);
         util::destroy_bind_groups(device, self.camera_sets.drain(..));
         util::destroy_bind_groups(device, self.texture_sets);
@@ -182,37 +168,6 @@ impl EndPortalPipeline {
         self.pipeline_layout.destroy(device);
         self.camera_layout.destroy(device);
         self.texture_layout.destroy(device);
-    }
-}
-
-/// `TheEndPortalRenderer.renderCube`: each shown face's four corners, the top
-/// at `getOffsetUp` and the bottom at `getOffsetDown`.
-fn push_cube(out: &mut Vec<PortalVertex>, origin: glam::Vec3, block: &EndPortalBlock) {
-    let (down, up, layers) = if block.gateway {
-        (0.0, 1.0, 16.0)
-    } else {
-        (0.375, 0.75, 15.0)
-    };
-    // (x0, x1, y0, y1, z0, z1, z2, z3) per `Direction`, as vanilla's calls.
-    let faces: [[f32; 8]; 6] = [
-        [0.0, 1.0, down, down, 0.0, 0.0, 1.0, 1.0],
-        [0.0, 1.0, up, up, 1.0, 1.0, 0.0, 0.0],
-        [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
-        [1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
-    ];
-    for (direction, [x0, x1, y0, y1, z0, z1, z2, z3]) in faces.into_iter().enumerate() {
-        if block.faces & (1 << direction) == 0 {
-            continue;
-        }
-        let corners = [[x0, y0, z0], [x1, y0, z1], [x1, y1, z2], [x0, y1, z3]];
-        for i in [0, 1, 2, 0, 2, 3] {
-            out.push(PortalVertex {
-                position: (origin + glam::Vec3::from_array(corners[i])).to_array(),
-                layers,
-            });
-        }
     }
 }
 
@@ -231,7 +186,14 @@ fn create_pipeline(
                 "end portal",
                 shader::include_shader!("end_portal.vert"),
                 shader::include_shader!("end_portal.frag"),
-                &[rhi::vertex_buffer!(PortalVertex, [Float32x3, Float32])],
+                &[rhi::VertexBufferLayout {
+                    stride: size_of::<FaceInstance>() as u32,
+                    step_mode: rhi::VertexStepMode::Instance,
+                    attributes: &rhi::packed_attributes(
+                        0,
+                        [rhi::VertexFormat::Float32x3, rhi::VertexFormat::Uint32],
+                    ),
+                }],
             )
         },
     )
