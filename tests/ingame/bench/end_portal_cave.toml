@@ -1,6 +1,7 @@
 # A cave between a floor and a ceiling of end portals, as Void Rush's
-# Shatterdeep is, looked at standing and flown through. Measured with "#bench"
-# windows. Needs view-distance=12 in POMME_INGAME_SERVER_PROPERTIES.
+# Shatterdeep is: as its chunks arrive, standing, and flown through. Measured
+# with "#bench" windows. Needs view-distance=12 in
+# POMME_INGAME_SERVER_PROPERTIES.
 
 [[step]]
 wait_ms = 8000
@@ -609,10 +610,16 @@ chat = "/tp @s 3000 -40 3000"
 wait_ms = 5000
 
 [[step]]
+chat = "#bench start arriving"
+
+[[step]]
 chat = "/tp @s 8.5 -40 -150.5 0 15"
 
 [[step]]
 wait_ms = 15000
+
+[[step]]
+chat = "#bench stop"
 
 [[step]]
 chat = "#bench start standing"
