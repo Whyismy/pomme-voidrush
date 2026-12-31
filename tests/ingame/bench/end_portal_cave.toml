@@ -1,0 +1,645 @@
+# A cave between a floor and a ceiling of end portals, as Void Rush's
+# Shatterdeep is, looked at standing and flown through. Measured with "#bench"
+# windows. Needs view-distance=12 in POMME_INGAME_SERVER_PROPERTIES.
+
+[[step]]
+wait_ms = 8000
+
+[[step]]
+chat = "/time set 18000"
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/tp @s 8.5 -40 8.5 0 20"
+
+[[step]]
+wait_ms = 4000
+
+[[step]]
+chat = "/fill -192 -59 -192 -65 -59 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -59 -64 -65 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -59 64 -65 -59 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -59 -192 63 -59 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -59 -64 63 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -59 64 63 -59 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -59 -192 191 -59 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -59 -64 191 -59 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -59 64 191 -59 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -20 -192 -65 -20 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -20 -64 -65 -20 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -20 64 -65 -20 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -20 -192 63 -20 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -20 -64 63 -20 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -20 64 63 -20 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -20 -192 191 -20 -65 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -20 -64 191 -20 63 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -20 64 191 -20 191 minecraft:end_portal"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -19 -192 -65 -19 -65 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -19 -64 -65 -19 63 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -192 -19 64 -65 -19 191 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -19 -192 63 -19 -65 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -19 -64 63 -19 63 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill -64 -19 64 63 -19 191 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -19 -192 191 -19 -65 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -19 -64 191 -19 63 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 64 -19 64 191 -19 191 minecraft:deepslate"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+chat = "/fill 138 -59 -50 147 -52 -41 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -53 -59 152 -49 -45 156 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 50 -59 60 57 -21 67 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -128 -59 113 -121 -52 120 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -70 -59 28 -62 -45 36 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -99 -59 -144 -93 -21 -138 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -113 -59 -180 -109 -45 -176 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -96 -59 -95 -88 -21 -87 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 96 -59 167 110 -45 181 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -80 -59 16 -72 -52 24 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 32 -59 -96 38 -21 -90 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 29 -59 -26 42 -52 -13 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 167 -59 -7 172 -21 -2 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -24 -59 66 -15 -45 75 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 61 -59 -90 65 -21 -86 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 43 -59 26 47 -21 30 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 52 -59 116 56 -21 120 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -88 -59 139 -81 -52 146 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 56 -59 -4 68 -21 8 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -52 -59 56 -47 -21 61 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -162 -59 41 -157 -45 46 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 82 -59 132 91 -45 141 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -39 -59 99 -34 -21 104 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -18 -59 -24 -12 -52 -18 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -104 -59 -22 -93 -45 -11 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -156 -59 -139 -143 -21 -126 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -59 -59 124 -50 -21 133 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 153 -59 35 159 -52 41 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -164 -59 72 -155 -45 81 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 108 -59 -113 122 -21 -99 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -94 -59 42 -85 -45 51 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 35 -59 -30 41 -21 -24 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -94 -59 87 -83 -21 98 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -18 -59 65 -10 -21 73 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 66 -59 -105 71 -21 -100 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -89 -59 141 -78 -21 152 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -135 -59 71 -127 -21 79 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 42 -59 120 56 -52 134 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 46 -59 106 60 -21 120 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -45 -59 -30 -36 -45 -21 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -175 -59 62 -163 -21 74 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 163 -59 -40 174 -21 -29 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 151 -59 164 160 -21 173 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 149 -59 -4 159 -21 6 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 50 -59 6 59 -45 15 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -95 -59 -79 -86 -21 -70 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -140 -59 163 -130 -45 173 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 117 -59 84 131 -21 98 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 139 -59 103 153 -21 117 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -166 -59 -80 -160 -21 -74 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 152 -59 -88 159 -45 -81 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -159 -59 61 -152 -45 68 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -112 -59 -124 -103 -45 -115 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -81 -59 100 -77 -21 104 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 39 -59 14 53 -52 28 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -76 -59 -59 -67 -52 -50 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 67 -59 -38 77 -52 -28 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 100 -59 11 104 -21 15 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -29 -59 99 -17 -21 111 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -30 -59 0 -24 -21 6 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 108 -59 148 120 -21 160 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -108 -59 -100 -95 -21 -87 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 64 -59 -79 70 -52 -73 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 158 -59 -180 168 -52 -170 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 109 -59 134 121 -45 146 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 142 -59 108 152 -21 118 minecraft:tuff"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -65 -59 72 -57 -21 80 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill 54 -59 16 60 -21 22 minecraft:stone"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -26 -59 74 -18 -21 82 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+chat = "/fill -17 -59 -23 -6 -21 -12 minecraft:deepslate"
+
+[[step]]
+wait_ms = 120
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/tp @s 3000 -40 3000"
+
+[[step]]
+wait_ms = 5000
+
+[[step]]
+chat = "/tp @s 8.5 -40 -150.5 0 15"
+
+[[step]]
+wait_ms = 15000
+
+[[step]]
+chat = "#bench start standing"
+
+[[step]]
+wait_ms = 8000
+
+[[step]]
+chat = "#bench stop"
+
+[[step]]
+screenshot = "standing"
+
+[[step]]
+press = { action = "key.forward", hold = true }
+
+[[step]]
+chat = "#bench start flying"
+
+[[step]]
+wait_ms = 20000
+
+[[step]]
+chat = "#bench stop"
+
+[[step]]
+press = { action = "key.forward", hold = false }
+
+[[step]]
+screenshot = "flown"

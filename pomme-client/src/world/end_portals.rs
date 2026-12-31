@@ -110,8 +110,14 @@ impl EndPortals {
     /// The faces turned to `eye` within vanilla's view distances, as its
     /// renderers draw them: an end portal's top or bottom
     /// (`TheEndPortalBlockEntity.shouldRenderFace`), and a gateway's sides
-    /// that `is_hidden` doesn't say the block there covers.
-    pub fn faces(&self, eye: DVec3, is_hidden: impl Fn(BlockPos) -> bool) -> Vec<PortalFace> {
+    /// that `is_hidden` doesn't say the block there covers. Sections whose box
+    /// (its low and high corners, from the eye) is not `in_view` are left out.
+    pub fn faces(
+        &self,
+        eye: DVec3,
+        in_view: impl Fn([f32; 3], [f32; 3]) -> bool,
+        is_hidden: impl Fn(BlockPos) -> bool,
+    ) -> Vec<PortalFace> {
         let mut near: Vec<(f64, BlockPos, &Section)> = self
             .columns
             .iter()
@@ -121,7 +127,14 @@ impl EndPortals {
                     (distance_to_section(origin, eye), origin, &**section)
                 })
             })
-            .filter(|(distance, ..)| *distance < GATEWAY_REACH)
+            .filter(|(distance, origin, _)| {
+                let low = corner(*origin) - eye;
+                *distance < GATEWAY_REACH
+                    && in_view(
+                        low.as_vec3().to_array(),
+                        (low + DVec3::splat(16.0)).as_vec3().to_array(),
+                    )
+            })
             .collect();
         near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -212,6 +225,20 @@ fn each_within(
 mod tests {
     use super::*;
 
+    fn anywhere(_: [f32; 3], _: [f32; 3]) -> bool {
+        true
+    }
+
+    #[test]
+    fn sections_out_of_view_are_left_out() {
+        let eye = DVec3::new(0.0, -50.0, 0.0);
+        // Looking east: what is wholly to the west is behind.
+        let ahead = |_: [f32; 3], high: [f32; 3]| high[0] > 0.0;
+        let faces = floor(32).faces(eye, ahead, |_| false);
+        assert_eq!(faces.len(), 32 * 64);
+        assert!(faces.iter().all(|face| face.pos.x >= 0));
+    }
+
     fn floor(half: i32) -> EndPortals {
         let mut portals = EndPortals::default();
         for x in -half..half {
@@ -225,7 +252,7 @@ mod tests {
     #[test]
     fn a_floor_shows_every_portal_in_reach_and_no_other() {
         let eye = DVec3::new(0.3, -52.0, -0.2);
-        let faces = floor(168).faces(eye, |_| unreachable!("only gateways are covered"));
+        let faces = floor(168).faces(eye, anywhere, |_| unreachable!("only gateways are covered"));
         let in_reach = |x: i32, z: i32| {
             let middle = DVec3::new(f64::from(x) + 0.5, -58.5, f64::from(z) + 0.5);
             middle.distance(eye) < 64.0
@@ -247,7 +274,7 @@ mod tests {
     fn a_portal_shows_the_side_the_eye_is_on() {
         let portals = floor(1);
         let sides = |y: f64| -> Vec<u8> {
-            let faces = portals.faces(DVec3::new(0.0, y, 0.0), |_| false);
+            let faces = portals.faces(DVec3::new(0.0, y, 0.0), anywhere, |_| false);
             faces.iter().map(|face| face.side).collect()
         };
         assert_eq!(sides(-58.2), [1; 4]);
@@ -262,7 +289,7 @@ mod tests {
         portals.set(gateway, Some(PortalKind::Gateway));
         let eye = DVec3::new(100.0, 80.0, 0.0);
         let sides = |portals: &EndPortals, covered: BlockPos| -> Vec<u8> {
-            let faces = portals.faces(eye, |pos| pos == covered);
+            let faces = portals.faces(eye, anywhere, |pos| pos == covered);
             faces.iter().map(|face| face.side).collect()
         };
         assert_eq!(sides(&portals, gateway), [1, 2, 5]);
@@ -275,7 +302,7 @@ mod tests {
     fn a_column_that_unloads_takes_its_portals_along() {
         let mut portals = floor(16);
         portals.drop_column(ChunkPos::new(-1, 0));
-        let faces = portals.faces(DVec3::new(0.0, -50.0, 0.0), |_| false);
+        let faces = portals.faces(DVec3::new(0.0, -50.0, 0.0), anywhere, |_| false);
         assert_eq!(faces.len(), 3 * 256);
         assert!(!faces.iter().any(|face| face.pos.x < 0 && face.pos.z >= 0));
     }
@@ -291,7 +318,7 @@ mod tests {
             }
         }
         let eye = DVec3::new(0.0, 20.0, 0.0);
-        let faces = portals.faces(eye, |_| false);
+        let faces = portals.faces(eye, anywhere, |_| false);
         assert_eq!(faces.len(), MAX_FACES);
         let under = |face: &&PortalFace| (face.pos.x, face.pos.z) == (0, 0);
         assert_eq!(faces.iter().filter(under).count(), 12);

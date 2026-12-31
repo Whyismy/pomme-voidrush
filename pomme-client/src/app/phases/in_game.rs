@@ -6413,7 +6413,7 @@ pub fn update_game(
     let portal_faces = if benchmark_running {
         Vec::new()
     } else {
-        end_portal_faces(game, gfx.renderer.camera_render_position())
+        end_portal_faces(game, &gfx.renderer)
     };
     gfx.renderer.set_end_portals(
         portal_faces,
@@ -11867,12 +11867,17 @@ fn hit_outline(
 
 /// The faces of end portals and gateways to draw. A gateway shows none that
 /// its neighbour covers (`Block.shouldRenderFace`).
-fn end_portal_faces(game: &GameState, eye: glam::DVec3) -> Vec<PortalFace> {
-    game.end_portals.faces(eye, |pos| {
-        game.block_registry
-            .block_state_data(game.chunk_store.get_block_state(pos.x, pos.y, pos.z))
-            .occludes_neighbor_faces()
-    })
+fn end_portal_faces(game: &GameState, renderer: &Renderer) -> Vec<PortalFace> {
+    let frustum = renderer.frustum_planes();
+    game.end_portals.faces(
+        renderer.camera_render_position(),
+        |low, high| aabb_in_frustum(&low, &high, &frustum),
+        |pos| {
+            game.block_registry
+                .block_state_data(game.chunk_store.get_block_state(pos.x, pos.y, pos.z))
+                .occludes_neighbor_faces()
+        },
+    )
 }
 
 /// The render distance in chunks: the client's, capped by the server's.

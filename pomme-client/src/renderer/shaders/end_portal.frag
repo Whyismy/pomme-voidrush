@@ -4,6 +4,8 @@
 // layers of the portal's stars, each scrolled, turned and scaled by its own
 // amount, all projected from the screen position.
 
+#include "fog.glsl"
+
 layout(set = 1, binding = 0) uniform texture2D end_sky;
 layout(set = 1, binding = 1) uniform sampler end_sky_sampler;
 layout(set = 2, binding = 0) uniform texture2D end_portal;
@@ -16,6 +18,8 @@ layout(push_constant) uniform Push {
 
 layout(location = 0) in vec4 tex_proj;
 layout(location = 1) flat in int portal_layers;
+layout(location = 2) in float fog;
+layout(location = 3) flat in vec3 fog_tint;
 
 layout(location = 0) out vec4 out_color;
 
@@ -70,5 +74,5 @@ void main() {
     for (int i = 0; i < portal_layers; i++) {
         color += textureProj(sampler2D(end_portal, end_portal_sampler), tex_proj * end_portal_layer(float(i + 1))).rgb * COLORS[i];
     }
-    out_color = vec4(color, 1.0);
+    out_color = vec4(apply_fog(color, fog, fog_tint), 1.0);
 }

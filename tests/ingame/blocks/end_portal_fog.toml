@@ -1,0 +1,44 @@
+# End portals fade into the fog as the ground beside them does (vanilla
+# `rendertype_end_portal.fsh` ends in `apply_fog`).
+
+[[step]]
+wait_ms = 8000
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/time set 6000"
+
+[[step]]
+chat = "/tp @s 2213 -56 2200 0 14"
+
+[[step]]
+wait_ms = 5000
+
+[[step]]
+chat = "/fill 2204 -60 2200 2212 -60 2248 minecraft:end_portal"
+
+[[step]]
+chat = "/fill 2213 -60 2200 2221 -60 2248 minecraft:black_concrete"
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+expect = { block = "end_portal", at = [2210, -60, 2210] }
+
+[[step]]
+expect = { block = "black_concrete", at = [2216, -60, 2210] }
+
+[[step]]
+option = { render_distance = 2 }
+
+[[step]]
+wait_ms = 6000
+
+[[step]]
+expect = { terrain = "settled" }
+
+[[step]]
+screenshot = "fog"

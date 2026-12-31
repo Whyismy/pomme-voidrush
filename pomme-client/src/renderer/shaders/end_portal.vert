@@ -3,11 +3,9 @@
 // Vanilla `rendertype_end_portal.vsh`: the face in clip space, and its
 // screen position for the fragment shader's projected layers.
 
-layout(set = 0, binding = 0) uniform CameraUniform {
-    mat4 view_proj;
-    vec4 camera_pos;
-    vec4 fog_color;
-};
+#include "fog.glsl"
+
+#include "camera_ubo.glsl"
 
 // A face an instance: its block's corner and its side.
 layout(location = 0) in vec3 origin;
@@ -15,6 +13,8 @@ layout(location = 1) in uint side;
 
 layout(location = 0) out vec4 tex_proj;
 layout(location = 1) flat out int portal_layers;
+layout(location = 2) out float fog;
+layout(location = 3) flat out vec3 fog_tint;
 
 // `AbstractEndPortalRenderer`'s cube, by `Direction` (down, up, north, south,
 // west, east).
@@ -43,9 +43,11 @@ void main() {
         // The end portal is a slab.
         corner.y = mix(0.375, 0.75, corner.y);
     }
-    vec3 position = origin + corner;
     // Anchor-relative in, eye-relative for `view_proj`.
-    gl_Position = view_proj * vec4(position - camera_pos.xyz, 1.0);
+    vec3 rel = origin + corner - camera_pos.xyz;
+    gl_Position = view_proj * vec4(rel, 1.0);
     tex_proj = projection_from_position(gl_Position);
     portal_layers = gateway ? 16 : 15;
+    fog = total_fog_value(rel, fog_env, camera_pos.w, fog_color.w);
+    fog_tint = fog_color.rgb;
 }
